@@ -1,0 +1,62 @@
+//! Embedded assets: icons (`svg().path("icons/play.svg")`) and the fonts.
+
+use std::borrow::Cow;
+
+use anyhow::Result;
+use gpui::{AssetSource, SharedString};
+
+const ICONS: &[(&str, &[u8])] = &[
+    ("icons/play.svg", include_bytes!("../assets/icons/play.svg")),
+    ("icons/gear.svg", include_bytes!("../assets/icons/gear.svg")),
+    ("icons/check.svg", include_bytes!("../assets/icons/check.svg")),
+    ("icons/chevron-left.svg", include_bytes!("../assets/icons/chevron-left.svg")),
+    ("icons/refresh.svg", include_bytes!("../assets/icons/refresh.svg")),
+    ("icons/folder.svg", include_bytes!("../assets/icons/folder.svg")),
+    ("icons/search.svg", include_bytes!("../assets/icons/search.svg")),
+    ("icons/close.svg", include_bytes!("../assets/icons/close.svg")),
+    ("icons/plus.svg", include_bytes!("../assets/icons/plus.svg")),
+    ("icons/minus.svg", include_bytes!("../assets/icons/minus.svg")),
+    ("icons/external-link.svg", include_bytes!("../assets/icons/external-link.svg")),
+];
+
+pub const ICON_PLAY: &str = "icons/play.svg";
+pub const ICON_GEAR: &str = "icons/gear.svg";
+pub const ICON_CHECK: &str = "icons/check.svg";
+pub const ICON_CHEVRON_LEFT: &str = "icons/chevron-left.svg";
+pub const ICON_REFRESH: &str = "icons/refresh.svg";
+pub const ICON_FOLDER: &str = "icons/folder.svg";
+pub const ICON_SEARCH: &str = "icons/search.svg";
+pub const ICON_CLOSE: &str = "icons/close.svg";
+pub const ICON_PLUS: &str = "icons/plus.svg";
+pub const ICON_MINUS: &str = "icons/minus.svg";
+pub const ICON_EXTERNAL_LINK: &str = "icons/external-link.svg";
+
+pub struct Assets;
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        Ok(ICONS.iter().find(|(p, _)| *p == path).map(|(_, data)| Cow::Borrowed(*data)))
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        Ok(ICONS
+            .iter()
+            .filter(|(p, _)| p.starts_with(path))
+            .map(|(p, _)| SharedString::from(*p))
+            .collect())
+    }
+}
+
+/// Registers the embedded Plex fonts with the text system.
+pub fn register_fonts(cx: &gpui::App) {
+    let fonts: Vec<Cow<'static, [u8]>> = vec![
+        Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexSans-Regular.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexSans-Medium.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexSans-SemiBold.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexSansCondensed-SemiBold.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexSansCondensed-Bold.ttf")),
+    ];
+    if let Err(err) = cx.text_system().add_fonts(fonts) {
+        log::error!("could not register fonts: {err}");
+    }
+}

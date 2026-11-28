@@ -1,0 +1,446 @@
+//! Finding video players and opening an episode with one.
+
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use anyhow::{Context, Result, bail};
+
+use crate::model::PlayerChoice;
+
+/// A player found on this system.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedPlayer {
+    pub name: String,
+    pub program: String,
+    /// Arguments, where `{file}` stands for the episode.
+    pub args: Vec<String>,
+    /// The system's default for video files.
+    pub is_default: bool,
+}
+
+/// Players installed here: the default first, then by name.
+pub fn detect_players() -> Vec<DetectedPlayer> {
+    let mut players = detect_platform();
+    players.sort_by(|a, b| {
+        b.is_default.cmp(&a.is_default).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    players
+}
+
+/// Opens `file` with the chosen player, without waiting for it to close.
+pub fn launch(choice: &PlayerChoice, file: &Path) -> Result<()> {
+    match choice {
+        PlayerChoice::SystemDefault => open_with_default(file),
+        PlayerChoice::Command { name, program, args } => {
+            if program.trim().is_empty() {
+                bail!("No program is set for {name}.");
+            }
+            let file_str = file.to_string_lossy();
+            let mut has_placeholder = false;
+            let mut argv: Vec<std::ffi::OsString> = Vec::new();
+            for arg in args {
+                if arg.contains("{file}") {
+                    has_placeholder = true;
+                    argv.push(arg.replace("{file}", &file_str).into());
+                } else {
+                    argv.push(arg.into());
+                }
+            }
+            if !has_placeholder {
+                argv.push(file.as_os_str().to_owned());
+            }
+            let mut cmd = Command::new(program);
+            cmd.args(argv);
+            spawn_detached(cmd).with_context(|| format!("Could not start {name}"))
+        }
+    }
+}
+
+/// Opens `file` with whatever the system uses for it: `xdg-open` on Linux, the shell's `open`
+/// verb on Windows. (The UI may use GPUI's `open_with_system` instead.)
+pub fn open_with_default(file: &Path) -> Result<()> {
+    #[cfg(windows)]
+    let cmd = {
+        // `rundll32 url.dll,FileProtocolHandler <path>` takes the path as one argument with no
+        // cmd.exe quoting rules, and opens it with the file's default program.
+        let mut cmd = Command::new("rundll32");
+        cmd.arg("url.dll,FileProtocolHandler").arg(file);
+        cmd
+    };
+    #[cfg(not(windows))]
+    let cmd = {
+        let mut cmd = Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" });
+        cmd.arg(file);
+        cmd
+    };
+    spawn_detached(cmd).context("Could not open the file with the system's default program")
+}
+
+fn spawn_detached(mut cmd: Command) -> Result<()> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP: no console, and not tied to ours.
+        cmd.creation_flags(0x0000_0008 | 0x0000_0200);
+    }
+    let mut child = cmd.spawn()?;
+    // Reap it when it exits, so no zombie remains on Unix.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Linux: .desktop files
+
+/// What `[Desktop Entry]` of a .desktop file says that matters here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(windows, allow(dead_code))]
+struct DesktopEntry {
+    name: String,
+    program: String,
+    args: Vec<String>,
+}
+
+/// Parses a .desktop file; `None` unless it is a visible application that opens `video/*`.
+#[cfg_attr(windows, allow(dead_code))]
+fn parse_desktop(text: &str) -> Option<DesktopEntry> {
+    let mut in_entry = false;
+    let (mut kind, mut name, mut exec, mut mime) = (None, None, None, String::new());
+    let mut hidden = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let value = value.trim();
+        match key.trim() {
+            "Type" => kind = Some(value.to_string()),
+            "Name" => name = Some(value.to_string()),
+            "Exec" => exec = Some(value.to_string()),
+            "MimeType" => mime = value.to_string(),
+            "NoDisplay" | "Hidden" if value.eq_ignore_ascii_case("true") => hidden = true,
+            _ => {}
+        }
+    }
+    if hidden || kind.as_deref() != Some("Application") {
+        return None;
+    }
+    if !mime.split(';').any(|m| m.trim().starts_with("video/")) {
+        return None;
+    }
+    let mut tokens = tokenize_exec(&exec?);
+    if tokens.is_empty() {
+        return None;
+    }
+    let program = tokens.remove(0);
+    Some(DesktopEntry { name: name?, program, args: tokens })
+}
+
+/// Splits an `Exec=` line into words, honouring double quotes and backslash escapes, and
+/// resolves field codes: `%f %F %u %U` become `{file}`, `%%` becomes `%`, others are dropped.
+#[cfg_attr(windows, allow(dead_code))]
+fn tokenize_exec(exec: &str) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut started = false;
+    let mut quoted = false;
+    let mut chars = exec.chars().peekable();
+    let mut push = |cur: &mut String, started: &mut bool| {
+        if *started {
+            if !cur.is_empty() {
+                words.push(std::mem::take(cur));
+            }
+            *started = false;
+        }
+    };
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                started = true;
+            }
+            '\\' if quoted => {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+                started = true;
+            }
+            c if c.is_whitespace() && !quoted => push(&mut cur, &mut started),
+            '%' => match chars.next() {
+                Some('%') => {
+                    cur.push('%');
+                    started = true;
+                }
+                Some('f' | 'F' | 'u' | 'U') => {
+                    cur.push_str("{file}");
+                    started = true;
+                }
+                // Other codes (%i %c %k %d ...) have no value here.
+                _ => {}
+            },
+            c => {
+                cur.push(c);
+                started = true;
+            }
+        }
+    }
+    push(&mut cur, &mut started);
+    words
+}
+
+#[cfg(unix)]
+fn desktop_dirs() -> Vec<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let mut dirs = Vec::new();
+    match std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        Some(home) => dirs.push(PathBuf::from(home).join("applications")),
+        None => {
+            if let Some(home) = dirs::home_dir() {
+                dirs.push(home.join(".local/share/applications"));
+            }
+        }
+    }
+    let data_dirs = std::env::var("XDG_DATA_DIRS").ok().filter(|v| !v.is_empty());
+    let data_dirs = data_dirs.as_deref().unwrap_or("/usr/local/share:/usr/share");
+    dirs.extend(data_dirs.split(':').filter(|d| !d.is_empty()).map(|d| PathBuf::from(d).join("applications")));
+    dirs
+}
+
+#[cfg(unix)]
+fn detect_platform() -> Vec<DetectedPlayer> {
+    let default_id = Command::new("xdg-mime")
+        .args(["query", "default", "video/x-matroska"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut seen = std::collections::HashSet::new();
+    let mut players = Vec::new();
+    // User dir first: its entry wins over a system one with the same id.
+    for dir in desktop_dirs() {
+        scan_desktop_dir(&dir, &dir, &mut seen, &mut players, default_id.as_deref());
+    }
+    players
+}
+
+#[cfg(unix)]
+fn scan_desktop_dir(
+    root: &Path,
+    dir: &Path,
+    seen: &mut std::collections::HashSet<String>,
+    players: &mut Vec<DetectedPlayer>,
+    default_id: Option<&str>,
+) {
+    let Ok(read) = std::fs::read_dir(dir) else { return };
+    let mut paths: Vec<_> = read.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            scan_desktop_dir(root, &path, seen, players, default_id);
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
+            continue;
+        }
+        // The desktop-file id: the path under `applications/` with `/` as `-`.
+        let Ok(rel) = path.strip_prefix(root) else { continue };
+        let id = rel.to_string_lossy().replace('/', "-");
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let Some(entry) = parse_desktop(&text) else { continue };
+        players.push(DetectedPlayer {
+            name: entry.name,
+            program: entry.program,
+            args: entry.args,
+            is_default: default_id == Some(id.as_str()),
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Windows: known install paths
+
+#[cfg(windows)]
+fn detect_platform() -> Vec<DetectedPlayer> {
+    use std::path::PathBuf;
+
+    let env_dir = |name: &str| std::env::var_os(name).map(PathBuf::from);
+    let mut bases: Vec<PathBuf> = Vec::new();
+    bases.extend(env_dir("ProgramFiles"));
+    bases.extend(env_dir("ProgramFiles(x86)"));
+    bases.extend(env_dir("LOCALAPPDATA").map(|p| p.join("Programs")));
+
+    // (name, paths relative to each base)
+    let known: [(&str, &[&str]); 5] = [
+        ("mpv", &["mpv\\mpv.exe"]),
+        ("mpv.net", &["mpv.net\\mpvnet.exe"]),
+        ("VLC", &["VideoLAN\\VLC\\vlc.exe"]),
+        ("MPC-HC", &["MPC-HC\\mpc-hc64.exe", "MPC-HC\\mpc-hc.exe"]),
+        ("PotPlayer", &["DAUM\\PotPlayer\\PotPlayerMini64.exe"]),
+    ];
+    let mut players = Vec::new();
+    let add = |name: &str, path: PathBuf, players: &mut Vec<DetectedPlayer>| {
+        players.push(DetectedPlayer {
+            name: name.to_string(),
+            program: path.to_string_lossy().into_owned(),
+            args: vec!["{file}".to_string()],
+            is_default: false,
+        });
+    };
+    for (name, rels) in known {
+        if let Some(path) = bases.iter().flat_map(|b| rels.iter().map(move |r| b.join(r))).find(|p| p.is_file()) {
+            add(name, path, &mut players);
+        }
+    }
+    if let Some(path) = bases.iter().map(|b| b.join("MPC-BE x64\\mpc-be64.exe")).find(|p| p.is_file()) {
+        add("MPC-BE", path, &mut players);
+    }
+    // Scoop installs mpv under the user profile.
+    if !players.iter().any(|p| p.name == "mpv") {
+        if let Some(path) = env_dir("USERPROFILE").map(|p| p.join("scoop\\apps\\mpv\\current\\mpv.exe")).filter(|p| p.is_file()) {
+            add("mpv", path, &mut players);
+        }
+    }
+    // Anywhere on PATH.
+    if !players.iter().any(|p| p.name == "mpv") {
+        if let Some(path) = std::env::var_os("PATH")
+            .into_iter()
+            .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
+            .map(|d| d.join("mpv.exe"))
+            .find(|p| p.is_file())
+        {
+            add("mpv", path, &mut players);
+        }
+    }
+    players
+}
+
+#[cfg(not(any(unix, windows)))]
+fn detect_platform() -> Vec<DetectedPlayer> {
+    Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MPV: &str = "[Desktop Entry]
+Type=Application
+Name=mpv Media Player
+Name[es]=Reproductor mpv
+Exec=mpv --player-operation-mode=pseudo-gui -- %U
+MimeType=video/mp4;video/x-matroska;audio/mpeg;
+";
+
+    #[test]
+    fn parses_a_player() {
+        let e = parse_desktop(MPV).unwrap();
+        assert_eq!(e.name, "mpv Media Player");
+        assert_eq!(e.program, "mpv");
+        assert_eq!(e.args, ["--player-operation-mode=pseudo-gui", "--", "{file}"]);
+    }
+
+    #[test]
+    fn skips_hidden_non_video_and_non_apps() {
+        assert!(parse_desktop(&format!("{MPV}NoDisplay=true\n")).is_none());
+        assert!(parse_desktop(&format!("{MPV}Hidden=true\n")).is_none());
+        assert!(parse_desktop(&MPV.replace("Application", "Link")).is_none());
+        assert!(parse_desktop(&MPV.replace("video/mp4;video/x-matroska;", "audio/flac;")).is_none());
+        assert!(parse_desktop(&MPV.replace("MimeType", "X-Other")).is_none());
+    }
+
+    #[test]
+    fn only_the_main_group_counts() {
+        let text = "[Desktop Entry]
+Type=Application
+Name=VLC media player
+Exec=/usr/bin/vlc --started-from-file %U
+MimeType=video/mp4;
+
+[Desktop Action Play]
+Name=Other
+Exec=vlc --play
+NoDisplay=true
+";
+        let e = parse_desktop(text).unwrap();
+        assert_eq!(e.name, "VLC media player");
+        assert_eq!(e.program, "/usr/bin/vlc");
+    }
+
+    #[test]
+    fn flatpak_exec_works_as_is() {
+        let text = "[Desktop Entry]
+Type=Application
+Name=Celluloid
+Exec=flatpak run --branch=stable --arch=x86_64 --command=celluloid io.github.celluloid_player.Celluloid @@u %U @@
+MimeType=video/x-matroska;
+";
+        let e = parse_desktop(text).unwrap();
+        assert_eq!(e.program, "flatpak");
+        assert!(e.args.contains(&"{file}".to_string()));
+    }
+
+    #[test]
+    fn tokenizes_quotes_and_field_codes() {
+        assert_eq!(
+            tokenize_exec(r#""/opt/My Player/play" --title "A \"B\"" %f"#),
+            ["/opt/My Player/play", "--title", "A \"B\"", "{file}"]
+        );
+        assert_eq!(tokenize_exec("p %i %c %k --x=100%% %F"), ["p", "--x=100%", "{file}"]);
+        assert_eq!(tokenize_exec("p --name=\"a b\"%u"), ["p", "--name=a b{file}"]);
+        assert_eq!(tokenize_exec("  p   \"\"  q "), ["p", "q"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn user_entry_overrides_system_one_and_default_is_first() {
+        let base = std::env::temp_dir().join(format!("tana-players-test-{}", std::process::id()));
+        let user = base.join("user/applications");
+        let sys = base.join("sys/applications");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::create_dir_all(&sys).unwrap();
+        std::fs::write(user.join("mpv.desktop"), MPV.replace("mpv Media Player", "Mine")).unwrap();
+        std::fs::write(sys.join("mpv.desktop"), MPV).unwrap();
+        std::fs::write(sys.join("vlc.desktop"), MPV.replace("mpv Media Player", "VLC").replace("mpv", "vlc")).unwrap();
+        let mut seen = std::collections::HashSet::new();
+        let mut players = Vec::new();
+        for d in [&user, &sys] {
+            scan_desktop_dir(d, d, &mut seen, &mut players, Some("vlc.desktop"));
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+        assert_eq!(players.len(), 2);
+        assert!(players.iter().any(|p| p.name == "Mine" && !p.is_default));
+        assert!(players.iter().any(|p| p.name == "VLC" && p.is_default));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launch_appends_the_file_when_there_is_no_placeholder() {
+        let out = std::env::temp_dir().join(format!("tana-launch-test-{}", std::process::id()));
+        let choice = PlayerChoice::Command {
+            name: "sh".into(),
+            program: "sh".into(),
+            args: vec!["-c".into(), "printf %s \"$1\" > \"$0\"".into(), out.to_string_lossy().into_owned()],
+        };
+        // `$0` is the out path; the file is appended after it as `$1`.
+        launch(&choice, Path::new("/x/ep 1.mkv")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let text = std::fs::read_to_string(&out).unwrap_or_default();
+        let _ = std::fs::remove_file(&out);
+        assert_eq!(text, "/x/ep 1.mkv");
+    }
+}

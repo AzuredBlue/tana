@@ -1,0 +1,174 @@
+//! Reading and writing `user.json` and `cache.json`.
+//!
+//! Writes go to `<file>.tmp` and are renamed over the real file, so a crash never leaves half a
+//! file. A file that does not parse is moved to `<file>.corrupt` (never deleted) and the default
+//! is used, so a bad file cannot stop the app from starting.
+
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::model::{Cache, UserData};
+use crate::paths;
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name: OsString = path.file_name().map(OsString::from).unwrap_or_default();
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
+/// Reads a JSON file. Missing: the default. Unreadable or corrupt: a warning, the file moved
+/// aside to `<file>.corrupt`, and the default.
+pub fn load_json<T: DeserializeOwned + Default>(path: &Path) -> T {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return T::default(),
+        Err(e) => {
+            log::warn!("cannot read {}: {e}", path.display());
+            return T::default();
+        }
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            let aside = with_suffix(path, ".corrupt");
+            log::warn!("{} is corrupt ({e}); moving it to {}", path.display(), aside.display());
+            if let Err(e) = std::fs::rename(path, &aside) {
+                log::warn!("cannot move {} aside: {e}", path.display());
+            }
+            T::default()
+        }
+    }
+}
+
+/// Writes JSON atomically: temp file in the same folder, flushed, then renamed over the target.
+pub fn save_json<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = with_suffix(path, ".tmp");
+    let json = serde_json::to_vec_pretty(value)?;
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(&json)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+pub fn load_user_from(path: &Path) -> UserData {
+    load_json(path)
+}
+
+pub fn save_user_to(path: &Path, user: &UserData) -> anyhow::Result<()> {
+    save_json(path, user)
+}
+
+pub fn load_cache_from(path: &Path) -> Cache {
+    load_json(path)
+}
+
+pub fn save_cache_to(path: &Path, cache: &Cache) -> anyhow::Result<()> {
+    save_json(path, cache)
+}
+
+pub fn load_user() -> UserData {
+    load_user_from(&paths::user_file())
+}
+
+pub fn save_user(user: &UserData) -> anyhow::Result<()> {
+    save_user_to(&paths::user_file(), user)
+}
+
+pub fn load_cache() -> Cache {
+    load_cache_from(&paths::cache_file())
+}
+
+pub fn save_cache(cache: &Cache) -> anyhow::Result<()> {
+    save_cache_to(&paths::cache_file(), cache)
+}
+
+#[cfg(test)]
+pub(crate) mod testutil {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// A fresh empty folder under the system temp dir, removed on drop.
+    pub struct TempDir(pub PathBuf);
+
+    impl TempDir {
+        pub fn new() -> Self {
+            static N: AtomicU32 = AtomicU32::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "tana-test-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testutil::TempDir;
+    use super::*;
+    use crate::model::{FolderLink, LocalProgress, ListEntry, ListStatus};
+
+    #[test]
+    fn missing_file_gives_default() {
+        let dir = TempDir::new();
+        assert_eq!(load_user_from(&dir.0.join("user.json")), UserData::default());
+    }
+
+    #[test]
+    fn user_round_trip() {
+        let dir = TempDir::new();
+        let path = dir.0.join("sub").join("user.json");
+        let mut user = UserData::default();
+        user.settings.anilist_user = "someone".into();
+        user.links.insert(
+            "/a/b".into(),
+            FolderLink { media_id: Some(7), manual: true, offset: Some(-24), searched: true },
+        );
+        user.progress.insert("anilist:7".into(), LocalProgress { episode: 3, at: 99 });
+        save_user_to(&path, &user).unwrap();
+        assert!(!with_suffix(&path, ".tmp").exists());
+        assert_eq!(load_user_from(&path), user);
+    }
+
+    #[test]
+    fn cache_round_trip_and_overwrite() {
+        let dir = TempDir::new();
+        let path = dir.0.join("cache.json");
+        let mut cache = Cache::default();
+        cache.list.push(ListEntry { media_id: 1, status: ListStatus::Current, progress: 2, updated_at: 5 });
+        save_cache_to(&path, &cache).unwrap();
+        cache.list_user = "x".into();
+        save_cache_to(&path, &cache).unwrap();
+        let back = load_cache_from(&path);
+        assert_eq!(back.list, cache.list);
+        assert_eq!(back.list_user, "x");
+    }
+
+    #[test]
+    fn corrupt_file_is_moved_aside() {
+        let dir = TempDir::new();
+        let path = dir.0.join("user.json");
+        std::fs::write(&path, "{ not json").unwrap();
+        assert_eq!(load_user_from(&path), UserData::default());
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_to_string(dir.0.join("user.json.corrupt")).unwrap(), "{ not json");
+    }
+}

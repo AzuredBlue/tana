@@ -1,0 +1,933 @@
+//! Matching folders to AniList entries and joining everything into the shelf the UI draws.
+//!
+//! Pure functions: no network, no threads, no disk. The engine feeds in the last scan, the AniList
+//! cache and the user's data, and gets back links to save (`match_locally`,
+//! `apply_search_results`) or an immutable `Shelf` snapshot (`build_shelf`).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use crate::matcher::{ACCEPTABLE, CONFIDENT, TitleKey, best_match, score_media, title_key};
+use crate::model::{Cache, FolderLink, ListEntry, ListStatus, LocalProgress, Media, UserData};
+use crate::scan::{FolderScan, VideoFile};
+
+/// The key links are saved under: the folder's path.
+pub fn link_key(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Matching
+// ---------------------------------------------------------------------------------------------
+
+/// The names a folder goes by: its own, then the titles of its first one or two episodes.
+pub fn folder_name_keys(folder: &FolderScan) -> Vec<TitleKey> {
+    let mut keys = vec![title_key(&folder.name)];
+    let from_files = folder
+        .files
+        .iter()
+        .filter(|f| !f.in_subfolder && !f.parsed.extra && !f.parsed.title.is_empty())
+        .take(2);
+    for file in from_files {
+        let key = title_key(&file.parsed.title);
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
+/// What to search AniList for: the folder's name, or the title in its files when that is empty.
+pub fn search_query_for(folder: &FolderScan) -> String {
+    let cleaned = clean_name(&folder.name.replace(" / ", " "));
+    if !cleaned.is_empty() {
+        return cleaned;
+    }
+    folder
+        .files
+        .iter()
+        .find(|f| !f.parsed.title.is_empty())
+        .map(|f| f.parsed.title.clone())
+        .unwrap_or_default()
+}
+
+fn clean_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut depth = 0u32;
+    for c in name.chars() {
+        match c {
+            '[' | '{' => depth += 1,
+            ']' | '}' => depth = depth.saturating_sub(1),
+            _ if depth > 0 => {}
+            '_' => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+struct Proposal {
+    key: String,
+    media_id: i32,
+    score: f64,
+}
+
+/// Links folders to the media on the user's list, without any request.
+///
+/// - Manual links are never touched.
+/// - A folder with an earlier (search) link keeps it unless the list now has a better confident
+///   match.
+/// - Two folders never auto-link to the same media (nor to one a manual link holds): the better
+///   score keeps it and the other is left unmatched and due for a search.
+///
+/// Returns the folders that still need an AniList search: no media, not manual, not searched yet.
+pub fn match_locally(scans: &[FolderScan], cache: &Cache, user: &mut UserData) -> Vec<PathBuf> {
+    let list_media: Vec<&Media> =
+        cache.list.iter().filter_map(|e| cache.media.get(&e.media_id)).collect();
+
+    let manual_ids: HashSet<i32> = scans
+        .iter()
+        .filter_map(|s| user.links.get(&link_key(&s.path)))
+        .filter(|l| l.manual)
+        .filter_map(|l| l.media_id)
+        .collect();
+
+    let mut proposals: Vec<Proposal> = Vec::new();
+    for scan in scans {
+        let key = link_key(&scan.path);
+        let link = user.links.get(&key);
+        if link.is_some_and(|l| l.manual) {
+            continue;
+        }
+        let names = folder_name_keys(scan);
+        let from_list = best_match(&names, list_media.iter().copied(), CONFIDENT)
+            .map(|(m, score)| (m.id, score));
+        let existing = link.and_then(|l| l.media_id).map(|id| {
+            // A media not in the cache cannot be scored; keep it unless something beats it.
+            let score = cache.media.get(&id).map_or(1.0, |m| score_media(&names, m));
+            (id, score)
+        });
+        let chosen = match (from_list, existing) {
+            (Some(l), Some(e)) => Some(if l.1 > e.1 { l } else { e }),
+            (l, e) => l.or(e),
+        };
+        if let Some((media_id, score)) = chosen {
+            proposals.push(Proposal { key, media_id, score });
+        }
+    }
+
+    // Best score first; ties by path so the outcome is stable.
+    proposals.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.key.cmp(&b.key)));
+    let mut taken = manual_ids;
+    let mut winners: HashMap<String, i32> = HashMap::new();
+    let mut losers: HashSet<String> = HashSet::new();
+    for p in proposals {
+        if taken.insert(p.media_id) {
+            winners.insert(p.key, p.media_id);
+        } else {
+            losers.insert(p.key);
+        }
+    }
+
+    for (key, id) in winners {
+        let link = user.links.entry(key).or_default();
+        if link.media_id != Some(id) {
+            link.media_id = Some(id);
+            link.searched = false;
+        }
+    }
+    for key in losers {
+        if let Some(link) = user.links.get_mut(&key).filter(|l| l.media_id.is_some()) {
+            link.media_id = None;
+            link.searched = false;
+        }
+    }
+
+    scans
+        .iter()
+        .filter(|s| match user.links.get(&link_key(&s.path)) {
+            Some(l) => l.media_id.is_none() && !l.manual && !l.searched,
+            None => true,
+        })
+        .map(|s| s.path.clone())
+        .collect()
+}
+
+/// Takes the best of the media a search returned for a folder, if it fits well enough, and marks
+/// the folder searched either way. Media another folder in `scans` already holds are not
+/// candidates (links of folders no longer scanned, e.g. an unmounted drive, are ignored but kept).
+/// Manual links are left alone.
+pub fn apply_search_results(
+    folder: &FolderScan,
+    scans: &[FolderScan],
+    candidates: &[Media],
+    user: &mut UserData,
+) {
+    let key = link_key(&folder.path);
+    if user.links.get(&key).is_some_and(|l| l.manual) {
+        return;
+    }
+    let present: HashSet<String> = scans.iter().map(|s| link_key(&s.path)).collect();
+    let claimed: HashSet<i32> = user
+        .links
+        .iter()
+        .filter(|(path, _)| **path != key && present.contains(*path))
+        .filter_map(|(_, l)| l.media_id)
+        .collect();
+    let names = folder_name_keys(folder);
+    let pick = best_match(&names, candidates.iter().filter(|m| !claimed.contains(&m.id)), ACCEPTABLE)
+        .map(|(m, _)| m.id);
+    let link = user.links.entry(key).or_default();
+    if let Some(id) = pick {
+        link.media_id = Some(id);
+    }
+    link.searched = true;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Progress
+// ---------------------------------------------------------------------------------------------
+
+/// Records the last episode watched (AniList numbering) at `now`.
+pub fn set_progress(user: &mut UserData, key: &ShowKey, episode: u32, now: i64) {
+    user.progress.insert(key.as_store_key(), LocalProgress { episode, at: now });
+}
+
+// ---------------------------------------------------------------------------------------------
+// The shelf
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ShowKey {
+    Media(i32),
+    Folder(PathBuf),
+}
+
+impl ShowKey {
+    /// `anilist:<id>` or `folder:<path>`: the key progress is saved under.
+    pub fn as_store_key(&self) -> String {
+        match self {
+            ShowKey::Media(id) => format!("anilist:{id}"),
+            ShowKey::Folder(path) => format!("folder:{}", path.to_string_lossy()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgressSource {
+    Local,
+    AniList,
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Episode {
+    /// AniList's number (the offset applied).
+    pub number: u32,
+    /// Best first: highest version, then newest. Empty for an aired episode not downloaded.
+    pub files: Vec<VideoFile>,
+    pub aired: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Show {
+    pub key: ShowKey,
+    pub title: String,
+    pub media: Option<Media>,
+    pub folder: Option<FolderScan>,
+    pub list_status: Option<ListStatus>,
+    pub episodes: Vec<Episode>,
+    /// Openings, endings, recaps, ranges and files in subfolders.
+    pub extras: Vec<VideoFile>,
+    pub offset: i32,
+    pub progress: u32,
+    pub progress_source: ProgressSource,
+    pub next_episode: Option<u32>,
+    pub unwatched_downloaded: u32,
+    pub total_episodes: Option<u32>,
+    pub last_file_at: i64,
+    /// `<posters_dir>/<id>.jpg` when downloaded. Filled by the engine.
+    pub poster: Option<PathBuf>,
+    /// `<banners_dir>/<id>.jpg` when downloaded. Filled by the engine.
+    pub banner: Option<PathBuf>,
+}
+
+impl Show {
+    /// On the AniList Watching list but with no folder.
+    pub fn is_greyed(&self) -> bool {
+        self.folder.is_none() && self.list_status.is_some_and(ListStatus::is_watching)
+    }
+
+    /// The file to play for an episode.
+    pub fn best_file(&self, ep: u32) -> Option<&VideoFile> {
+        self.episodes.iter().find(|e| e.number == ep).and_then(|e| e.files.first())
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Shelf {
+    pub shows: Vec<Show>,
+    /// Folders with no media: matching found nothing yet.
+    pub unlinked_folders: Vec<PathBuf>,
+    pub built_at: i64,
+}
+
+impl Shelf {
+    /// The Watching tab: AniList CURRENT and REPEATING, linked or not. Shows with a downloaded
+    /// next episode first (newest file first), then up-to-date ones, then those with no folder.
+    pub fn watching(&self) -> Vec<&Show> {
+        let mut shows: Vec<&Show> = self
+            .shows
+            .iter()
+            .filter(|s| s.list_status.is_some_and(ListStatus::is_watching))
+            .collect();
+        let group = |s: &Show| match (&s.folder, s.next_episode) {
+            (Some(_), Some(_)) => 0,
+            (Some(_), None) => 1,
+            (None, _) => 2,
+        };
+        shows.sort_by(|a, b| {
+            group(a)
+                .cmp(&group(b))
+                .then_with(|| match group(a) {
+                    2 => std::cmp::Ordering::Equal,
+                    _ => b.last_file_at.cmp(&a.last_file_at),
+                })
+                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+        });
+        shows
+    }
+
+    /// The Library tab: every show with a folder, alphabetical.
+    pub fn library(&self) -> Vec<&Show> {
+        let mut shows: Vec<&Show> = self.shows.iter().filter(|s| s.folder.is_some()).collect();
+        shows.sort_by_key(|s| s.title.to_lowercase());
+        shows
+    }
+}
+
+/// The offset that makes a folder's episode numbers AniList's: when the show's length is known and
+/// every number is above it, the files count on from an earlier season ("- 25" for episode 1).
+fn auto_offset(numbers: &[u32], media: Option<&Media>) -> i32 {
+    let (Some(total), Some(&min)) = (media.and_then(|m| m.episodes), numbers.iter().min()) else {
+        return 0;
+    };
+    if numbers.iter().all(|&n| n > total) { 1 - min as i32 } else { 0 }
+}
+
+/// Joins the scan, the AniList cache and the user's data into the shelf.
+///
+/// One show per linked media (folder and list entry merged), one per folder with no media, and one
+/// per Watching list entry with no folder (greyed).
+pub fn build_shelf(scans: &[FolderScan], cache: &Cache, user: &UserData, now: i64) -> Shelf {
+    let entries: HashMap<i32, &ListEntry> = cache.list.iter().map(|e| (e.media_id, e)).collect();
+    let lang = user.settings.title_language;
+
+    let mut sorted: Vec<&FolderScan> = scans.iter().collect();
+    sorted.sort_by(|a, b| a.path.cmp(&b.path));
+
+    let mut shows = Vec::new();
+    let mut unlinked_folders = Vec::new();
+    let mut used: HashSet<i32> = HashSet::new();
+
+    for scan in sorted {
+        let link = user.links.get(&link_key(&scan.path));
+        let media = link
+            .and_then(|l| l.media_id)
+            .and_then(|id| cache.media.get(&id))
+            // A media two folders claim is shown once; the other folder is left unlinked.
+            .filter(|m| used.insert(m.id));
+        match media {
+            Some(media) => {
+                let entry = entries.get(&media.id).copied();
+                shows.push(make_show(ShowKey::Media(media.id), Some(media), Some(scan), entry, link, user, lang));
+            }
+            None => {
+                unlinked_folders.push(scan.path.clone());
+                shows.push(make_show(ShowKey::Folder(scan.path.clone()), None, Some(scan), None, link, user, lang));
+            }
+        }
+    }
+
+    for entry in &cache.list {
+        if !entry.status.is_watching() || used.contains(&entry.media_id) {
+            continue;
+        }
+        if let Some(media) = cache.media.get(&entry.media_id) {
+            shows.push(make_show(ShowKey::Media(media.id), Some(media), None, Some(entry), None, user, lang));
+        }
+    }
+
+    Shelf { shows, unlinked_folders, built_at: now }
+}
+
+fn make_show(
+    key: ShowKey,
+    media: Option<&Media>,
+    folder: Option<&FolderScan>,
+    entry: Option<&ListEntry>,
+    link: Option<&FolderLink>,
+    user: &UserData,
+    lang: crate::model::TitleLanguage,
+) -> Show {
+    // Numbered episodes are direct files with a number; the rest are extras.
+    let numbered: Vec<u32> = folder
+        .map(|f| {
+            f.files
+                .iter()
+                .filter(|v| !v.in_subfolder && !v.parsed.extra)
+                .filter_map(|v| v.parsed.episode)
+                .collect()
+        })
+        .unwrap_or_default();
+    let offset = link.and_then(|l| l.offset).unwrap_or_else(|| auto_offset(&numbered, media));
+
+    let mut by_number: BTreeMap<u32, Vec<VideoFile>> = BTreeMap::new();
+    let mut extras = Vec::new();
+    for file in folder.map(|f| f.files.as_slice()).unwrap_or_default() {
+        let number = match (file.in_subfolder || file.parsed.extra, file.parsed.episode) {
+            (false, Some(e)) => u32::try_from(e as i64 + offset as i64).ok().filter(|&n| n >= 1),
+            _ => None,
+        };
+        match number {
+            Some(n) => by_number.entry(n).or_default().push(file.clone()),
+            None => extras.push(file.clone()),
+        }
+    }
+    let mut episodes: BTreeMap<u32, Episode> = by_number
+        .into_iter()
+        .map(|(number, mut files)| {
+            files.sort_by(|a, b| {
+                b.parsed
+                    .version
+                    .cmp(&a.parsed.version)
+                    .then(b.modified.cmp(&a.modified))
+                    .then_with(|| a.file_name.cmp(&b.file_name))
+            });
+            (number, Episode { number, files, aired: true })
+        })
+        .collect();
+    // Aired episodes with no file show as missing.
+    if folder.is_some() {
+        for number in 1..=media.and_then(Media::aired_episodes).unwrap_or(0) {
+            episodes.entry(number).or_insert(Episode { number, files: Vec::new(), aired: true });
+        }
+    }
+    let episodes: Vec<Episode> = episodes.into_values().collect();
+
+    let local = user.progress.get(&key.as_store_key()).copied();
+    let (progress, progress_source) = match (local, entry) {
+        (Some(l), Some(e)) => {
+            if l.at >= e.updated_at {
+                (l.episode, ProgressSource::Local)
+            } else {
+                (e.progress, ProgressSource::AniList)
+            }
+        }
+        (Some(l), None) => (l.episode, ProgressSource::Local),
+        (None, Some(e)) => (e.progress, ProgressSource::AniList),
+        (None, None) => (0, ProgressSource::None),
+    };
+
+    // The episode after the last one watched, or, when that one isn't on disk (a folder that
+    // starts mid-season, or older episodes deleted), the first downloaded episode after it.
+    let next_episode = episodes
+        .iter()
+        .filter(|e| e.number > progress && !e.files.is_empty())
+        .map(|e| e.number)
+        .min();
+    let unwatched_downloaded =
+        episodes.iter().filter(|e| e.number > progress && !e.files.is_empty()).count() as u32;
+
+    let title = match (media, folder) {
+        (Some(m), _) => m.title(lang).to_string(),
+        (None, Some(f)) => f.name.clone(),
+        (None, None) => String::new(),
+    };
+
+    Show {
+        key,
+        title,
+        media: media.cloned(),
+        folder: folder.cloned(),
+        list_status: entry.map(|e| e.status),
+        episodes,
+        extras,
+        offset,
+        progress,
+        progress_source,
+        next_episode,
+        unwatched_downloaded,
+        total_episodes: media.and_then(|m| m.episodes),
+        last_file_at: folder.map_or(0, |f| f.modified),
+        poster: None,
+        banner: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse::parse_file_name;
+
+    fn media(id: i32, romaji: &str, english: Option<&str>) -> Media {
+        Media {
+            id,
+            title_romaji: romaji.into(),
+            title_english: english.map(Into::into),
+            ..Default::default()
+        }
+    }
+
+    fn file(name: &str, modified: i64) -> VideoFile {
+        VideoFile {
+            path: PathBuf::from("/lib").join(name),
+            file_name: name.into(),
+            size: 1,
+            modified,
+            parsed: parse_file_name(name),
+            in_subfolder: false,
+        }
+    }
+
+    fn folder(name: &str, files: &[(&str, i64)]) -> FolderScan {
+        let mut files: Vec<VideoFile> = files.iter().map(|(n, m)| file(n, *m)).collect();
+        files.sort_by_key(|f| (f.parsed.episode, f.parsed.version));
+        FolderScan {
+            path: PathBuf::from("/lib").join(name),
+            name: name.into(),
+            modified: files.iter().map(|f| f.modified).max().unwrap_or(0),
+            files,
+        }
+    }
+
+    fn ao_ashi_files() -> Vec<(&'static str, i64)> {
+        vec![
+            ("[SubsPlease] Ao Ashi S2 - 01 (1080p) [6DCF3E95].mkv", 100),
+            ("[SubsPlease] Ao Ashi S2 - 02 (1080p) [2D7BF5AF].mkv", 200),
+        ]
+    }
+
+    fn entry(id: i32, status: ListStatus, progress: u32, updated_at: i64) -> ListEntry {
+        ListEntry { media_id: id, status, progress, updated_at }
+    }
+
+    fn cache_with(media: Vec<Media>, list: Vec<ListEntry>) -> Cache {
+        let mut cache = Cache::default();
+        for m in media {
+            cache.media.insert(m.id, m);
+        }
+        cache.list = list;
+        cache
+    }
+
+    fn all_listed(media: Vec<Media>) -> Cache {
+        let list = media.iter().map(|m| entry(m.id, ListStatus::Planning, 0, 0)).collect();
+        cache_with(media, list)
+    }
+
+    fn linked(user: &UserData, f: &FolderScan) -> Option<i32> {
+        user.links.get(&link_key(&f.path)).and_then(|l| l.media_id)
+    }
+
+    // ---- matching ----
+
+    #[test]
+    fn aoashi_season_2_matches_season_2_not_season_1() {
+        let f = folder("Aoashi Season 2", &ao_ashi_files());
+        let cache = all_listed(vec![
+            media(1, "Ao Ashi", Some("Aoashi")),
+            media(2, "Ao Ashi Season 2", Some("Aoashi Season 2")),
+        ]);
+        let mut user = UserData::default();
+        let todo = match_locally(&[f.clone()], &cache, &mut user);
+        assert!(todo.is_empty());
+        assert_eq!(linked(&user, &f), Some(2));
+    }
+
+    #[test]
+    fn season_2_folder_does_not_match_a_season_1_entry() {
+        let f = folder("Aoashi Season 2", &ao_ashi_files());
+        let cache = all_listed(vec![media(1, "Ao Ashi", Some("Aoashi"))]);
+        let mut user = UserData::default();
+        let todo = match_locally(&[f.clone()], &cache, &mut user);
+        assert_eq!(linked(&user, &f), None);
+        assert_eq!(todo, vec![f.path.clone()]);
+    }
+
+    #[test]
+    fn blue_box_season_2_matches_by_english_title() {
+        let f = folder(
+            "Blue Box Season 2",
+            &[("Blue.Box.S02E05.Its.Back.1080p.NF.WEB-DL.DUAL.DDP5.1.H.264-VARYG.mkv", 1)],
+        );
+        let cache = all_listed(vec![
+            media(10, "Ao no Hako", Some("Blue Box")),
+            media(11, "Ao no Hako 2nd Season", Some("Blue Box Season 2")),
+        ]);
+        let mut user = UserData::default();
+        match_locally(&[f.clone()], &cache, &mut user);
+        assert_eq!(linked(&user, &f), Some(11));
+    }
+
+    #[test]
+    fn blue_box_season_2_matches_by_synonym() {
+        let f = folder("Blue Box Season 2", &[]);
+        let mut m = media(11, "Ao no Hako 2nd Season", None);
+        m.synonyms = vec!["Blue Box 2nd Season".into()];
+        let cache = all_listed(vec![media(10, "Ao no Hako", Some("Blue Box")), m]);
+        let mut user = UserData::default();
+        match_locally(&[f.clone()], &cache, &mut user);
+        assert_eq!(linked(&user, &f), Some(11));
+    }
+
+    #[test]
+    fn ranma_season_3_with_year() {
+        let f = folder(
+            "Ranma1-2 (2024) Season 3",
+            &[("Ranma.1-2.2024.S03E01.Training.Meals.1080p.NF.WEB-DL.DUAL.AAC2.0.H.264-VARYG.mkv", 1)],
+        );
+        let mut s3 = media(30, "Ranma 1/2 (2024) 3rd Season", Some("Ranma1/2 (2024) Season 3"));
+        s3.season_year = Some(2025);
+        let mut s1 = media(28, "Ranma 1/2 (2024)", Some("Ranma1/2 (2024)"));
+        s1.season_year = Some(2024);
+        let old = media(5, "Ranma 1/2", Some("Ranma 1/2"));
+        let cache = all_listed(vec![s1, s3, old]);
+        let mut user = UserData::default();
+        match_locally(&[f.clone()], &cache, &mut user);
+        assert_eq!(linked(&user, &f), Some(30));
+    }
+
+    #[test]
+    fn manual_links_are_never_touched_and_block_auto_links() {
+        let a = folder("Aoashi Season 2", &ao_ashi_files());
+        let b = folder("Elsewhere", &[]);
+        let cache = all_listed(vec![media(2, "Ao Ashi Season 2", Some("Aoashi Season 2"))]);
+        let mut user = UserData::default();
+        user.links.insert(
+            link_key(&b.path),
+            FolderLink { media_id: Some(2), manual: true, offset: Some(3), searched: false },
+        );
+        let todo = match_locally(&[a.clone(), b.clone()], &cache, &mut user);
+        // The manual link keeps the media, so the better-named folder does not get it.
+        assert_eq!(linked(&user, &b), Some(2));
+        assert_eq!(linked(&user, &a), None);
+        assert_eq!(todo, vec![a.path.clone()]);
+        assert_eq!(user.links[&link_key(&b.path)].offset, Some(3));
+    }
+
+    #[test]
+    fn two_folders_do_not_share_a_media() {
+        let a = folder("Aoashi Season 2", &ao_ashi_files());
+        let b = folder("Aoashi Season 2 (1)", &[]);
+        let cache = all_listed(vec![media(2, "Ao Ashi Season 2", Some("Aoashi Season 2"))]);
+        let mut user = UserData::default();
+        let todo = match_locally(&[a.clone(), b.clone()], &cache, &mut user);
+        assert_eq!(linked(&user, &a), Some(2));
+        assert_eq!(linked(&user, &b), None);
+        assert_eq!(todo, vec![b.path.clone()]);
+        // Stable on a second run.
+        let again = match_locally(&[a.clone(), b.clone()], &cache, &mut user);
+        assert_eq!(linked(&user, &a), Some(2));
+        assert_eq!(again, todo);
+    }
+
+    #[test]
+    fn existing_links_keep_offset_and_search_link_stays() {
+        let f = folder("Some Folder", &[]);
+        let cache = all_listed(vec![media(1, "Something Else", None)]);
+        let mut user = UserData::default();
+        user.links.insert(
+            link_key(&f.path),
+            FolderLink { media_id: Some(99), manual: false, offset: Some(-24), searched: true },
+        );
+        let todo = match_locally(&[f.clone()], &cache, &mut user);
+        assert!(todo.is_empty());
+        let link = &user.links[&link_key(&f.path)];
+        assert_eq!((link.media_id, link.offset), (Some(99), Some(-24)));
+    }
+
+    #[test]
+    fn list_match_replaces_a_link_and_resets_searched() {
+        let f = folder("Aoashi Season 2", &ao_ashi_files());
+        let cache = all_listed(vec![media(2, "Ao Ashi Season 2", Some("Aoashi Season 2"))]);
+        let mut user = UserData::default();
+        user.links.insert(
+            link_key(&f.path),
+            FolderLink { media_id: Some(77), manual: false, offset: Some(5), searched: true },
+        );
+        match_locally(&[f.clone()], &cache, &mut user);
+        let link = &user.links[&link_key(&f.path)];
+        assert_eq!((link.media_id, link.searched, link.offset), (Some(2), false, Some(5)));
+    }
+
+    #[test]
+    fn searched_folders_are_not_returned_again() {
+        let f = folder("Unknown Show", &[]);
+        let mut user = UserData::default();
+        let cache = Cache::default();
+        assert_eq!(match_locally(&[f.clone()], &cache, &mut user), vec![f.path.clone()]);
+        apply_search_results(&f, &[f.clone()], &[media(1, "Totally Different", None)], &mut user);
+        assert!(user.links[&link_key(&f.path)].searched);
+        assert!(match_locally(&[f.clone()], &cache, &mut user).is_empty());
+    }
+
+    #[test]
+    fn search_results_pick_the_acceptable_best_and_skip_claimed() {
+        let f = folder("Aoashi Season 2", &ao_ashi_files());
+        let mut user = UserData::default();
+        let found = [
+            media(1, "Ao Ashi", Some("Aoashi")),
+            media(2, "Ao Ashi Season 2", Some("Aoashi Season 2")),
+        ];
+        let g = folder("Aoashi Season 2 Copy", &[]);
+        let both = [f.clone(), g.clone()];
+        apply_search_results(&f, &both, &found, &mut user);
+        assert_eq!(linked(&user, &f), Some(2));
+
+        // Another folder cannot take a media that is already linked.
+        apply_search_results(&g, &both, &found, &mut user);
+        assert_eq!(linked(&user, &g), None);
+        assert!(user.links[&link_key(&g.path)].searched);
+
+        // A link of a folder that is gone (unmounted drive) does not block the media, and is kept.
+        let mut user2 = UserData::default();
+        user2.links.insert("/gone/Aoashi".into(), FolderLink { media_id: Some(2), ..Default::default() });
+        apply_search_results(&g, &[g.clone()], &found, &mut user2);
+        assert_eq!(linked(&user2, &g), Some(2));
+        assert_eq!(user2.links["/gone/Aoashi"].media_id, Some(2));
+    }
+
+    #[test]
+    fn search_query_is_the_cleaned_folder_name() {
+        let f = folder("[Group] Blue_Box Season 2 [1080p]", &[]);
+        assert_eq!(search_query_for(&f), "Blue Box Season 2");
+        let mut f = folder("[Group]", &[("[G] Real Title - 01 [1080p].mkv", 1)]);
+        f.name = "[Group]".into();
+        assert_eq!(search_query_for(&f), "Real Title");
+        let f = folder("Some Show / Season 2", &[]);
+        assert_eq!(search_query_for(&f), "Some Show Season 2");
+    }
+
+    #[test]
+    fn name_keys_include_file_titles_without_duplicates() {
+        let f = folder("Aoashi Season 2", &ao_ashi_files());
+        let keys = folder_name_keys(&f);
+        // Folder "aoashi" and the files' "ao ashi", both season 2; the two files agree.
+        assert_eq!(keys.len(), 2, "{keys:?}");
+        let f = folder("Blue Box Season 2", &[("Blue.Box.S02E05.Its.Back.1080p.mkv", 1)]);
+        let keys = folder_name_keys(&f);
+        assert!(keys.iter().any(|k| k.base == "blue box"));
+    }
+
+    // ---- offset ----
+
+    #[test]
+    fn offset_is_detected_when_numbers_run_on_from_an_earlier_season() {
+        let names: Vec<(String, i64)> = (49..=51)
+            .map(|n| (format!("[SubsPlease] Kusuriya no Hitorigoto - {n} (1080p) [AAAAAAAA].mkv"), n as i64))
+            .collect();
+        let refs: Vec<(&str, i64)> = names.iter().map(|(n, m)| (n.as_str(), *m)).collect();
+        let f = folder("The Apothecary Diaries Season 3", &refs);
+        let mut m = media(3, "Kusuriya no Hitorigoto 3", Some("The Apothecary Diaries Season 3"));
+        m.episodes = Some(24);
+        let cache = all_listed(vec![m]);
+        let mut user = UserData::default();
+        user.links.insert(link_key(&f.path), FolderLink { media_id: Some(3), ..Default::default() });
+        let shelf = build_shelf(&[f.clone()], &cache, &user, 0);
+        let show = &shelf.shows[0];
+        assert_eq!(show.offset, -48);
+        assert_eq!(show.episodes.iter().map(|e| e.number).collect::<Vec<_>>(), [1, 2, 3]);
+
+        // A manual offset wins.
+        user.links.get_mut(&link_key(&f.path)).unwrap().offset = Some(-47);
+        let shelf = build_shelf(&[f], &cache, &user, 0);
+        assert_eq!(shelf.shows[0].episodes[0].number, 2);
+    }
+
+    #[test]
+    fn no_offset_when_numbers_fit_or_length_is_unknown() {
+        let f = folder("Aoashi Season 2", &ao_ashi_files());
+        let mut m = media(2, "Ao Ashi Season 2", None);
+        let mut user = UserData::default();
+        user.links.insert(link_key(&f.path), FolderLink { media_id: Some(2), ..Default::default() });
+        let cache = all_listed(vec![m.clone()]);
+        assert_eq!(build_shelf(&[f.clone()], &cache, &user, 0).shows[0].offset, 0);
+        m.episodes = Some(12);
+        let cache = all_listed(vec![m]);
+        assert_eq!(build_shelf(&[f], &cache, &user, 0).shows[0].offset, 0);
+    }
+
+    // ---- shelf and progress ----
+
+    fn simple_show_setup() -> (FolderScan, Cache, UserData) {
+        let f = folder(
+            "Aoashi Season 2",
+            &[
+                ("[SubsPlease] Ao Ashi S2 - 01 (1080p) [6DCF3E95].mkv", 100),
+                ("[SubsPlease] Ao Ashi S2 - 02 (1080p) [2D7BF5AF].mkv", 200),
+                ("[SubsPlease] Ao Ashi S2 - 03 (1080p) [81A40CFE].mkv", 300),
+                ("[SubsPlease] Ao Ashi S2 - 03v2 (1080p) [81A40CFF].mkv", 250),
+                ("[SubsPlease] Ao Ashi S2 - NCOP1 (1080p) [81A40CFE].mkv", 50),
+            ],
+        );
+        let mut m = media(2, "Ao Ashi Season 2", Some("Aoashi Season 2"));
+        m.episodes = Some(24);
+        m.status = Some("RELEASING".into());
+        m.next_airing = Some((5, 1_000_000));
+        let cache = cache_with(vec![m], vec![entry(2, ListStatus::Current, 1, 1000)]);
+        let mut user = UserData::default();
+        user.links.insert(link_key(&f.path), FolderLink { media_id: Some(2), ..Default::default() });
+        (f, cache, user)
+    }
+
+    #[test]
+    fn show_has_numbered_episodes_extras_and_missing_aired_ones() {
+        let (f, cache, user) = simple_show_setup();
+        let shelf = build_shelf(&[f], &cache, &user, 42);
+        assert_eq!(shelf.built_at, 42);
+        assert_eq!(shelf.shows.len(), 1);
+        let show = &shelf.shows[0];
+        assert_eq!(show.key, ShowKey::Media(2));
+        assert_eq!(show.title, "Aoashi Season 2");
+        assert_eq!(show.extras.len(), 1);
+        // Episodes 1-4 aired (next is 5): 4 has no file.
+        let numbers: Vec<_> = show.episodes.iter().map(|e| (e.number, e.files.len())).collect();
+        assert_eq!(numbers, [(1, 1), (2, 1), (3, 2), (4, 0)]);
+        // Highest version first.
+        assert_eq!(show.best_file(3).unwrap().parsed.version, 2);
+        assert!(show.best_file(4).is_none());
+        assert_eq!(show.total_episodes, Some(24));
+        assert_eq!(show.last_file_at, 300);
+        assert!(!show.is_greyed());
+    }
+
+    #[test]
+    fn title_language_is_respected() {
+        let (f, cache, mut user) = simple_show_setup();
+        user.settings.title_language = crate::model::TitleLanguage::Romaji;
+        let shelf = build_shelf(&[f], &cache, &user, 0);
+        assert_eq!(shelf.shows[0].title, "Ao Ashi Season 2");
+    }
+
+    #[test]
+    fn anilist_progress_wins_when_newer_and_local_when_newer() {
+        let (f, cache, mut user) = simple_show_setup();
+        // AniList: progress 1 at t=1000. No local progress yet.
+        let show = build_shelf(&[f.clone()], &cache, &user, 0).shows.remove(0);
+        assert_eq!((show.progress, show.progress_source), (1, ProgressSource::AniList));
+        assert_eq!(show.next_episode, Some(2));
+        assert_eq!(show.unwatched_downloaded, 2);
+
+        // Local progress older than AniList's loses.
+        set_progress(&mut user, &ShowKey::Media(2), 3, 500);
+        let show = build_shelf(&[f.clone()], &cache, &user, 0).shows.remove(0);
+        assert_eq!((show.progress, show.progress_source), (1, ProgressSource::AniList));
+
+        // Newer local wins, even when lower (a reset in tana).
+        set_progress(&mut user, &ShowKey::Media(2), 0, 2000);
+        let show = build_shelf(&[f.clone()], &cache, &user, 0).shows.remove(0);
+        assert_eq!((show.progress, show.progress_source), (0, ProgressSource::Local));
+        assert_eq!(show.next_episode, Some(1));
+
+        // Watched everything downloaded; episode 4 is missing: nothing to play next.
+        set_progress(&mut user, &ShowKey::Media(2), 3, 3000);
+        let show = build_shelf(&[f], &cache, &user, 0).shows.remove(0);
+        assert_eq!((show.next_episode, show.unwatched_downloaded), (None, 0));
+    }
+
+    #[test]
+    fn next_episode_skips_to_the_first_downloaded_one() {
+        // A folder that starts mid-season (episode 1 not on disk), nothing watched yet.
+        let (mut f, cache, mut user) = simple_show_setup();
+        f.files.retain(|v| v.parsed.episode != Some(1));
+        set_progress(&mut user, &ShowKey::Media(2), 0, 2000);
+        let show = build_shelf(&[f], &cache, &user, 0).shows.remove(0);
+        assert_eq!(show.next_episode, Some(2));
+    }
+
+    #[test]
+    fn store_keys() {
+        assert_eq!(ShowKey::Media(5).as_store_key(), "anilist:5");
+        assert_eq!(ShowKey::Folder(PathBuf::from("/a/b")).as_store_key(), "folder:/a/b");
+    }
+
+    #[test]
+    fn unmatched_folder_and_greyed_entry() {
+        let (f, cache, user) = simple_show_setup();
+        let stray = folder("Mystery", &[("Mystery - 01.mkv", 5)]);
+        let mut cache = cache;
+        cache.media.insert(9, media(9, "Waiting Show", None));
+        cache.list.push(entry(9, ListStatus::Current, 4, 10));
+        cache.media.insert(8, media(8, "Planned Show", None));
+        cache.list.push(entry(8, ListStatus::Planning, 0, 10));
+
+        let shelf = build_shelf(&[f, stray.clone()], &cache, &user, 0);
+        assert_eq!(shelf.unlinked_folders, vec![stray.path.clone()]);
+        let mystery = shelf.shows.iter().find(|s| s.key == ShowKey::Folder(stray.path.clone())).unwrap();
+        assert_eq!(mystery.title, "Mystery");
+        assert_eq!(mystery.list_status, None);
+        assert_eq!(mystery.progress_source, ProgressSource::None);
+        assert_eq!(mystery.next_episode, Some(1));
+
+        let waiting = shelf.shows.iter().find(|s| s.key == ShowKey::Media(9)).unwrap();
+        assert!(waiting.is_greyed());
+        assert_eq!((waiting.progress, waiting.progress_source), (4, ProgressSource::AniList));
+        // Planning entries without a folder are not shown.
+        assert!(shelf.shows.iter().all(|s| s.key != ShowKey::Media(8)));
+    }
+
+    #[test]
+    fn linked_media_off_the_list_still_appears() {
+        let f = folder("Blue Box Season 2", &[("Blue.Box.S02E05.mkv", 1)]);
+        let cache = cache_with(vec![media(11, "Ao no Hako 2nd Season", Some("Blue Box Season 2"))], vec![]);
+        let mut user = UserData::default();
+        user.links.insert(link_key(&f.path), FolderLink { media_id: Some(11), ..Default::default() });
+        let shelf = build_shelf(&[f], &cache, &user, 0);
+        assert_eq!(shelf.shows[0].list_status, None);
+        assert_eq!(shelf.shows[0].key, ShowKey::Media(11));
+        assert!(shelf.unlinked_folders.is_empty());
+    }
+
+    #[test]
+    fn watching_and_library_ordering() {
+        let ep = |n: u32, t: i64| (format!("[G] Show - {n:02} [1080p].mkv"), t);
+        let mk = |name: &str, files: Vec<(String, i64)>| {
+            let refs: Vec<(&str, i64)> = files.iter().map(|(n, m)| (n.as_str(), *m)).collect();
+            folder(name, &refs)
+        };
+        // 1: unwatched, older file. 2: unwatched, newer file. 3: up to date. 4: no folder.
+        let f1 = mk("Bravo", vec![ep(1, 100)]);
+        let f2 = mk("alpha", vec![ep(1, 900)]);
+        let f3 = mk("Charlie", vec![ep(1, 950)]);
+        let mut cache = cache_with(
+            vec![
+                media(1, "Bravo", None),
+                media(2, "alpha", None),
+                media(3, "Charlie", None),
+                media(4, "Delta", None),
+                media(5, "Echo done", None),
+            ],
+            vec![
+                entry(1, ListStatus::Current, 0, 1),
+                entry(2, ListStatus::Repeating, 0, 1),
+                entry(3, ListStatus::Current, 1, 1),
+                entry(4, ListStatus::Current, 0, 1),
+                entry(5, ListStatus::Completed, 12, 1),
+            ],
+        );
+        cache.media.get_mut(&5).unwrap().episodes = Some(12);
+        let f5 = mk("Echo done", vec![ep(1, 10)]);
+        let mut user = UserData::default();
+        for (f, id) in [(&f1, 1), (&f2, 2), (&f3, 3), (&f5, 5)] {
+            user.links.insert(link_key(&f.path), FolderLink { media_id: Some(id), ..Default::default() });
+        }
+        let shelf = build_shelf(&[f1, f2, f3, f5], &cache, &user, 0);
+
+        let watching: Vec<_> = shelf.watching().iter().map(|s| s.title.clone()).collect();
+        assert_eq!(watching, ["alpha", "Bravo", "Charlie", "Delta"]);
+
+        let library: Vec<_> = shelf.library().iter().map(|s| s.title.clone()).collect();
+        assert_eq!(library, ["alpha", "Bravo", "Charlie", "Echo done"]);
+    }
+}

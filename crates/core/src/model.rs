@@ -1,0 +1,206 @@
+//! What tana keeps about shows, the user's list and their settings.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+/// One AniList anime, with what the shelf and the show page show.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Media {
+    pub id: i32,
+    pub title_romaji: String,
+    pub title_english: Option<String>,
+    pub title_native: Option<String>,
+    #[serde(default)]
+    pub synonyms: Vec<String>,
+    pub format: Option<String>,
+    pub status: Option<String>,
+    pub episodes: Option<u32>,
+    pub season: Option<String>,
+    pub season_year: Option<i32>,
+    pub start_year: Option<i32>,
+    pub cover_url: Option<String>,
+    /// AniList's dominant cover colour, `#rrggbb`.
+    pub cover_color: Option<String>,
+    pub banner_url: Option<String>,
+    pub description: Option<String>,
+    #[serde(default)]
+    pub genres: Vec<String>,
+    pub average_score: Option<u32>,
+    /// The next episode to air and when (epoch seconds).
+    pub next_airing: Option<(u32, i64)>,
+    pub site_url: Option<String>,
+    /// When this was fetched, epoch seconds.
+    #[serde(default)]
+    pub fetched_at: i64,
+}
+
+impl Media {
+    pub fn title(&self, lang: TitleLanguage) -> &str {
+        match lang {
+            TitleLanguage::English => self.title_english.as_deref().unwrap_or(&self.title_romaji),
+            TitleLanguage::Romaji => &self.title_romaji,
+        }
+    }
+
+    /// Episodes that have aired so far, when AniList knows.
+    pub fn aired_episodes(&self) -> Option<u32> {
+        match (&self.status, self.next_airing) {
+            (_, Some((next, _))) => Some(next.saturating_sub(1)),
+            (Some(s), None) if s == "FINISHED" => self.episodes,
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ListStatus {
+    Current,
+    Repeating,
+    Planning,
+    Completed,
+    Paused,
+    Dropped,
+}
+
+impl ListStatus {
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "CURRENT" => Self::Current,
+            "REPEATING" => Self::Repeating,
+            "PLANNING" => Self::Planning,
+            "COMPLETED" => Self::Completed,
+            "PAUSED" => Self::Paused,
+            "DROPPED" => Self::Dropped,
+            _ => return None,
+        })
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Current => "Watching",
+            Self::Repeating => "Rewatching",
+            Self::Planning => "Planning",
+            Self::Completed => "Completed",
+            Self::Paused => "Paused",
+            Self::Dropped => "Dropped",
+        }
+    }
+
+    pub fn is_watching(self) -> bool {
+        matches!(self, Self::Current | Self::Repeating)
+    }
+}
+
+/// One row of the user's AniList list.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ListEntry {
+    pub media_id: i32,
+    pub status: ListStatus,
+    pub progress: u32,
+    /// When the entry last changed on AniList, epoch seconds.
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum TitleLanguage {
+    #[default]
+    English,
+    Romaji,
+}
+
+/// What Play opens an episode with.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum PlayerChoice {
+    /// Whatever the system opens video files with.
+    #[default]
+    SystemDefault,
+    /// A player found on the system or picked by the user: the program and arguments, where
+    /// `{file}` stands for the episode (added at the end when absent).
+    Command { name: String, program: String, args: Vec<String> },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Settings {
+    pub library_dirs: Vec<PathBuf>,
+    pub anilist_user: String,
+    pub player: PlayerChoice,
+    pub title_language: TitleLanguage,
+    /// Minutes between list syncs while the window is in use.
+    pub sync_minutes: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            library_dirs: Vec::new(),
+            anilist_user: String::new(),
+            player: PlayerChoice::SystemDefault,
+            title_language: TitleLanguage::English,
+            sync_minutes: 5,
+        }
+    }
+}
+
+/// How a folder on disk is tied to AniList.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct FolderLink {
+    /// The AniList entry, or none when nothing fits (or the user unlinked it).
+    pub media_id: Option<i32>,
+    /// Set by the user: never re-matched automatically.
+    pub manual: bool,
+    /// Added to the episode number in a file name to get AniList's number. A second season that
+    /// counts on from the first ("- 25" for its episode 1) needs -24. `None`: worked out from the
+    /// files.
+    pub offset: Option<i32>,
+    /// Matching already looked for this folder and found nothing; it is not searched again
+    /// until the folder's name changes or the user asks.
+    pub searched: bool,
+}
+
+/// How far the user is in a show, as tracked by tana.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LocalProgress {
+    /// The last episode watched (AniList's numbering).
+    pub episode: u32,
+    /// When it was set, epoch seconds. Compared with AniList's `updated_at` to pick the newer.
+    pub at: i64,
+}
+
+/// Everything tana saves about the user's choices.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct UserData {
+    pub settings: Settings,
+    /// By folder path.
+    pub links: BTreeMap<String, FolderLink>,
+    /// By show key (`anilist:<id>` or `folder:<path>`).
+    pub progress: BTreeMap<String, LocalProgress>,
+}
+
+/// What tana remembers from AniList between runs.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Cache {
+    pub media: HashMap<i32, Media>,
+    pub list: Vec<ListEntry>,
+    /// Whose list `list` is.
+    pub list_user: String,
+    pub list_synced_at: i64,
+    /// When the list last came from a full sync (with media).
+    pub list_full_at: i64,
+    pub media_refreshed_at: i64,
+    /// Search results by simplified query: the media ids AniList returned, best first.
+    pub searches: HashMap<String, Vec<i32>>,
+}
+
+pub fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
