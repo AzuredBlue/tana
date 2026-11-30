@@ -30,8 +30,9 @@ xattr = { path = "vendor/xattr" }
 
 [profile.release]
 strip = true
-lto = "thin"
-codegen-units = 4
+lto = "fat"
+codegen-units = 1
+panic = "abort"
 
 # The UI framework is large; optimise dependencies even in debug builds so the
 # app is usable while developing.
