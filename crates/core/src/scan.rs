@@ -36,6 +36,21 @@ pub struct FolderScan {
     pub modified: i64,
 }
 
+impl FolderScan {
+    /// A film found loose in a library folder is a show whose path is the video file itself.
+    pub fn is_single_file(&self) -> bool {
+        self.files.len() == 1 && self.files[0].path == self.path
+    }
+
+    /// The folder to show in a file manager: the path, or the folder holding it for a single file.
+    pub fn containing_dir(&self) -> &Path {
+        match self.path.parent() {
+            Some(parent) if self.is_single_file() => parent,
+            _ => &self.path,
+        }
+    }
+}
+
 fn is_hidden(name: &str) -> bool {
     name.starts_with('.')
 }
@@ -290,6 +305,10 @@ mod tests {
         let scans = scan_library(&[dir.0.clone()]);
         assert_eq!(scans.len(), 2);
         assert!(scans[0].path.is_file());
+        assert!(scans[0].is_single_file());
+        assert_eq!(scans[0].containing_dir(), dir.0.as_path());
+        assert!(!scans[1].is_single_file());
+        assert_eq!(scans[1].containing_dir(), scans[1].path.as_path());
         assert_eq!(scans[0].files.len(), 1);
         assert_eq!(scans[1].name, "Yomi no Tsugai");
     }

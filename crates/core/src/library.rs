@@ -301,6 +301,9 @@ pub struct Shelf {
     pub shows: Vec<Show>,
     /// Folders with no media: matching found nothing yet.
     pub unlinked_folders: Vec<PathBuf>,
+    /// Library folders that are not there (an unmounted drive): their shows are missing from the
+    /// shelf, and the engine looks again when the window regains focus. Filled by the engine.
+    pub missing_dirs: Vec<PathBuf>,
     pub built_at: i64,
 }
 
@@ -390,7 +393,7 @@ pub fn build_shelf(scans: &[FolderScan], cache: &Cache, user: &UserData, now: i6
         }
     }
 
-    Shelf { shows, unlinked_folders, built_at: now }
+    Shelf { shows, unlinked_folders, missing_dirs: Vec::new(), built_at: now }
 }
 
 fn make_show(

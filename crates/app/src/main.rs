@@ -400,7 +400,7 @@ impl TanaApp {
 
     /// "Open folder" in the card menu: the show's folder in the file manager.
     fn open_show_folder(&mut self, key: &ShowKey, cx: &mut Context<Self>) {
-        if let Some(path) = self.show(key).and_then(|s| s.folder.as_ref()).map(|f| f.path.clone()) {
+        if let Some(path) = self.show(key).and_then(|s| s.folder.as_ref()).map(|f| f.containing_dir().to_path_buf()) {
             cx.open_with_system(&path);
         }
     }

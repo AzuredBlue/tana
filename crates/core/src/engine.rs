@@ -326,6 +326,8 @@ struct Engine {
     shelf_dirty: bool,
     user_dirty: bool,
     cache_dirty: bool,
+    /// The last scan found a library folder missing (an unmounted drive).
+    scan_missed_dirs: bool,
     missing_check: bool,
     missing_tried: HashSet<i32>,
     search_queue: Vec<PathBuf>,
@@ -417,6 +419,7 @@ impl Engine {
             shelf_dirty: false,
             user_dirty: false,
             cache_dirty: false,
+            scan_missed_dirs: false,
             missing_check: false,
             missing_tried: HashSet::new(),
             search_queue: Vec::new(),
@@ -551,6 +554,11 @@ impl Engine {
             Command::SetFocused(focused) => {
                 self.focused = focused;
                 self.reschedule_sync();
+                if focused && self.scan_missed_dirs {
+                    // A drive that was not mounted may be now: scan again and watch it.
+                    self.start_watcher();
+                    self.rescan_folders();
+                }
                 if focused
                     && self.sync_retry.is_none()
                     && !self.user.settings.anilist_user.trim().is_empty()
@@ -729,6 +737,11 @@ impl Engine {
 
     // ---- scan, watcher, matching ----
 
+    /// Library folders that are not there right now.
+    fn missing_dirs(&self) -> Vec<PathBuf> {
+        self.user.settings.library_dirs.iter().filter(|d| !d.is_dir()).cloned().collect()
+    }
+
     fn start_watcher(&mut self) {
         self.watcher = None;
         if !self.watch_enabled || self.user.settings.library_dirs.is_empty() {
@@ -748,6 +761,7 @@ impl Engine {
     }
 
     fn rescan_folders(&mut self) {
+        self.scan_missed_dirs = !self.missing_dirs().is_empty();
         self.scans = scan::scan_library(&self.user.settings.library_dirs);
         self.rematch();
     }
@@ -1138,6 +1152,7 @@ impl Engine {
 
     fn emit_shelf(&mut self) {
         let mut shelf = library::build_shelf(&self.scans, &self.cache, &self.user, now());
+        shelf.missing_dirs = self.missing_dirs();
         for show in &mut shelf.shows {
             if let Some(media) = &show.media {
                 // A poster wider than wanted stays hidden until it is shrunk (never decoded big).
@@ -1373,6 +1388,20 @@ mod tests {
         h.handle.send(Command::Search { query: "Unknown Thing".into() });
         h.wait(|e| matches!(e, Event::SearchResults { .. }).then_some(()));
         assert_eq!(h.searches(), 1);
+    }
+
+    #[test]
+    fn an_unmounted_library_folder_is_reported_and_read_again_on_focus() {
+        let h = Harness::start("me", &[], frieren_fake());
+        let shelf = h.wait_shelf(|_| true);
+        assert_eq!(shelf.missing_dirs, [h.lib.clone()]);
+        // The drive comes back while tana is open; coming back to the window finds it.
+        let dir = h.lib.join(FRIEREN.0);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(FRIEREN.1), b"abc").unwrap();
+        h.handle.send(Command::SetFocused(true));
+        let shelf = h.wait_shelf(|s| s.missing_dirs.is_empty() && s.shows.iter().any(|s| s.folder.is_some()));
+        assert!(shelf.missing_dirs.is_empty());
     }
 
     #[test]
