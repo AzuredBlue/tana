@@ -4,6 +4,7 @@
 //! cache and the user's data, and gets back links to save (`match_locally`,
 //! `apply_search_results`) or an immutable `Shelf` snapshot (`build_shelf`).
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -340,9 +341,11 @@ impl ShelfSection {
 impl Shelf {
     /// The shelf as sections of indices into `shows`; empty sections are left out.
     ///
-    /// - Up next: the show last watched first, then the newest file.
-    /// - Up to date: the soonest next airing first.
-    /// - Not downloaded: Watching-list entries without a folder.
+    /// The first three sections are ordered like goanime's list (see `goanime_order`).
+    ///
+    /// - Up next: the show last watched first.
+    /// - Up to date: the soonest next airing first, unknown last.
+    /// - Not downloaded: Watching-list entries without a folder, behind-first then caught up.
     /// - Not on your list: folders that are not CURRENT or REPEATING on the list, and unmatched
     ///   ones, alphabetical.
     ///
@@ -367,26 +370,11 @@ impl Shelf {
             buckets[bucket].push(ix);
         }
         let now = crate::model::now();
-        let title = |ix: &usize| self.shows[*ix].title.to_lowercase();
-        buckets[0].sort_by(|a, b| {
-            let (a, b) = (&self.shows[*a], &self.shows[*b]);
-            b.last_watched_at
-                .cmp(&a.last_watched_at)
-                .then(b.last_file_at.cmp(&a.last_file_at))
-                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
-        });
-        let airs = |ix: &usize| {
-            self.shows[*ix]
-                .media
-                .as_ref()
-                .and_then(|m| m.next_airing)
-                .map(|(_, at)| at)
-                .filter(|at| *at > now)
-                .unwrap_or(i64::MAX)
-        };
-        buckets[1].sort_by(|a, b| airs(a).cmp(&airs(b)).then_with(|| title(a).cmp(&title(b))));
-        buckets[2].sort_by_key(title);
-        buckets[3].sort_by_key(title);
+        let by_goanime = |a: &usize, b: &usize| goanime_order(&self.shows[*a], &self.shows[*b], now);
+        for bucket in &mut buckets[..3] {
+            bucket.sort_by(by_goanime);
+        }
+        buckets[3].sort_by_key(|ix| self.shows[*ix].title.to_lowercase());
         let kinds = [
             ShelfSection::UpNext,
             ShelfSection::UpToDate,
@@ -395,6 +383,47 @@ impl Shelf {
         ];
         kinds.into_iter().zip(buckets).filter(|(_, ix)| !ix.is_empty()).collect()
     }
+}
+
+/// Whether there is nothing left to watch, like goanime's `CaughtUp` (progress >= next episode - 1).
+/// A show whose aired count is unknown counts as caught up, as an unknown next episode does there.
+/// A folder's `next_episode` also covers downloaded files, so it decides when there is one.
+fn caught_up(show: &Show) -> bool {
+    if show.folder.is_some() {
+        return show.next_episode.is_none();
+    }
+    show.media.as_ref().and_then(Media::aired_episodes).is_none_or(|aired| show.progress >= aired)
+}
+
+/// goanime's `SortEntries`, used by every bucket but "Not on your list":
+/// 1. Shows with something to watch first, the most recently touched (`last_watched_at`) first.
+///    When neither was ever touched, the newest file stands in.
+/// 2. Then caught-up shows, the soonest next airing first and unknown (or stale) airing times
+///    last.
+/// 3. Ties go to the more recently touched, then to the lowercased title.
+fn goanime_order(a: &Show, b: &Show, now: i64) -> Ordering {
+    let airs = |s: &Show| {
+        s.media.as_ref().and_then(|m| m.next_airing).map(|(_, at)| at).filter(|at| *at > now)
+    };
+    let (a_done, b_done) = (caught_up(a), caught_up(b));
+    let airing = match (a_done && b_done, airs(a), airs(b)) {
+        (true, Some(x), Some(y)) => x.cmp(&y),
+        (true, Some(_), None) => Ordering::Less,
+        (true, None, Some(_)) => Ordering::Greater,
+        _ => Ordering::Equal,
+    };
+    a_done
+        .cmp(&b_done)
+        .then(airing)
+        .then(b.last_watched_at.cmp(&a.last_watched_at))
+        .then_with(|| {
+            if a.last_watched_at == 0 && b.last_watched_at == 0 {
+                b.last_file_at.cmp(&a.last_file_at)
+            } else {
+                Ordering::Equal
+            }
+        })
+        .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
 }
 
 /// The offset that makes a folder's episode numbers AniList's: when the show's length is known and
@@ -1331,7 +1360,7 @@ mod tests {
                 .map(|(_, ix)| ix.iter().map(|i| shelf.shows[*i].title.clone()).collect())
                 .unwrap_or_default()
         };
-        // Equal watch times: the newest file first.
+        // Equal watch times: the title.
         assert_eq!(titles(ShelfSection::UpNext), ["alpha", "Bravo"]);
         assert_eq!(titles(ShelfSection::UpToDate), ["Charlie"]);
         assert_eq!(titles(ShelfSection::NotDownloaded), ["Delta"]);
@@ -1354,6 +1383,120 @@ mod tests {
         let (_, up_next) = &shelf.sections()[0];
         let titles: Vec<_> = up_next.iter().map(|i| shelf.shows[*i].title.as_str()).collect();
         assert_eq!(titles, ["Bravo", "alpha"]);
+    }
+
+    // ---- goanime's ordering ----
+
+    /// Far in the future, so the airing times are never stale.
+    const SOON: i64 = 32_000_000_000;
+
+    fn airing(mut m: Media, next: Option<(u32, i64)>) -> Media {
+        m.next_airing = next;
+        m
+    }
+
+    /// Builds a shelf of linked folders (`(folder name, media, entry)`) plus list-only entries.
+    fn shelf_of(folders: Vec<(&str, Media, ListEntry)>, listed_only: Vec<(Media, ListEntry)>) -> Shelf {
+        let mut cache = Cache::default();
+        let mut user = UserData::default();
+        let mut scans = Vec::new();
+        for (name, m, e) in folders {
+            let f = folder(name, &[("[G] Show - 01 [1080p].mkv", 100), ("[G] Show - 02 [1080p].mkv", 100)]);
+            user.links.insert(link_key(&f.path), FolderLink { media_id: Some(m.id), ..Default::default() });
+            scans.push(f);
+            cache.list.push(e);
+            cache.media.insert(m.id, m);
+        }
+        for (m, e) in listed_only {
+            cache.list.push(e);
+            cache.media.insert(m.id, m);
+        }
+        build_shelf(&scans, &cache, &user, 0)
+    }
+
+    fn titles_in(shelf: &Shelf, section: ShelfSection) -> Vec<String> {
+        shelf
+            .sections()
+            .into_iter()
+            .find(|(s, _)| *s == section)
+            .map(|(_, ix)| ix.iter().map(|i| shelf.shows[*i].title.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn up_next_orders_by_last_watched_then_title() {
+        let shelf = shelf_of(
+            vec![
+                ("Yomi no Tsugai", media(1, "Yomi no Tsugai", None), entry(1, ListStatus::Current, 0, 300)),
+                ("Aoashi 2nd Season", media(2, "Aoashi 2nd Season", None), entry(2, ListStatus::Current, 0, 900)),
+                ("Blue Box Season 2", media(3, "Blue Box Season 2", None), entry(3, ListStatus::Current, 0, 300)),
+            ],
+            vec![],
+        );
+        assert_eq!(
+            titles_in(&shelf, ShelfSection::UpNext),
+            ["Aoashi 2nd Season", "Blue Box Season 2", "Yomi no Tsugai"]
+        );
+    }
+
+    #[test]
+    fn up_to_date_orders_by_airing_with_unknown_last() {
+        // Everything is watched (progress 2 of the 2 files). Yomi has no airing time.
+        let shelf = shelf_of(
+            vec![
+                ("Aoashi 2nd Season", airing(media(1, "Aoashi 2nd Season", None), None), entry(1, ListStatus::Current, 2, 900)),
+                ("Blue Box Season 2", airing(media(2, "Blue Box Season 2", None), Some((3, SOON + 500))), entry(2, ListStatus::Current, 2, 100)),
+                ("Yomi no Tsugai", airing(media(3, "Yomi no Tsugai", None), Some((3, SOON))), entry(3, ListStatus::Current, 2, 500)),
+            ],
+            vec![],
+        );
+        assert_eq!(
+            titles_in(&shelf, ShelfSection::UpToDate),
+            ["Yomi no Tsugai", "Blue Box Season 2", "Aoashi 2nd Season"]
+        );
+    }
+
+    #[test]
+    fn up_to_date_ties_break_by_last_watched_then_title() {
+        let shelf = shelf_of(
+            vec![
+                ("Yomi no Tsugai", airing(media(1, "Yomi no Tsugai", None), Some((3, SOON))), entry(1, ListStatus::Current, 2, 100)),
+                ("Blue Box Season 2", airing(media(2, "Blue Box Season 2", None), Some((3, SOON))), entry(2, ListStatus::Current, 2, 100)),
+                ("Aoashi 2nd Season", airing(media(3, "Aoashi 2nd Season", None), Some((3, SOON))), entry(3, ListStatus::Current, 2, 100)),
+                ("Frieren", airing(media(4, "Frieren", None), Some((3, SOON))), entry(4, ListStatus::Current, 2, 700)),
+                ("Zeta", media(5, "Zeta", None), entry(5, ListStatus::Current, 2, 100)),
+                ("Beta", media(6, "Beta", None), entry(6, ListStatus::Current, 2, 400)),
+            ],
+            vec![],
+        );
+        assert_eq!(
+            titles_in(&shelf, ShelfSection::UpToDate),
+            ["Frieren", "Aoashi 2nd Season", "Blue Box Season 2", "Yomi no Tsugai", "Beta", "Zeta"]
+        );
+    }
+
+    #[test]
+    fn not_downloaded_has_two_tiers() {
+        // Aired so far: 4 episodes (next is 5).
+        let aired = |id, name: &str, at| airing(media(id, name, None), Some((5, at)));
+        let shelf = shelf_of(
+            vec![],
+            vec![
+                // Caught up, airs later.
+                (aired(1, "Yomi no Tsugai", SOON + 100), entry(1, ListStatus::Current, 4, 999)),
+                // Caught up, airs sooner.
+                (aired(2, "Blue Box Season 2", SOON), entry(2, ListStatus::Current, 4, 1)),
+                // Caught up, no airing time known.
+                (media(3, "Aoashi 2nd Season", None), entry(3, ListStatus::Current, 0, 500)),
+                // Behind: by last watched, newest first.
+                (aired(4, "Zeta", SOON), entry(4, ListStatus::Current, 2, 200)),
+                (aired(5, "Beta", SOON), entry(5, ListStatus::Current, 3, 800)),
+            ],
+        );
+        assert_eq!(
+            titles_in(&shelf, ShelfSection::NotDownloaded),
+            ["Beta", "Zeta", "Blue Box Season 2", "Yomi no Tsugai", "Aoashi 2nd Season"]
+        );
     }
 
     #[test]
