@@ -1142,7 +1142,7 @@ impl Engine {
             if let Some(media) = &show.media {
                 // A poster wider than wanted stays hidden until it is shrunk (never decoded big).
                 show.poster = match self.poster_fit(media.id) {
-                    Some(images::PosterFit::TooBig) | None => None,
+                    Some(images::PosterFit::TooBig | images::PosterFit::Reshape) | None => None,
                     Some(_) => self.image_path(media.id, ImageKind::Poster),
                 };
                 show.banner = self.image_path(media.id, ImageKind::Banner);

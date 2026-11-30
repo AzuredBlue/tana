@@ -30,6 +30,10 @@ pub fn poster_width_for_scale(scale: f32) -> u32 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PosterFit {
     Fine,
+    /// Not 2:3 (an older cache, or a cover with another shape): centre-crop it in place. Cards
+    /// draw posters in a 2:3 frame with rounded corners, which only show when the image fills
+    /// the frame exactly.
+    Reshape,
     /// More than 25% wider than wanted: shrink it in place.
     TooBig,
     /// Narrower than 75% of what the screen shows, and AniList has more: download it again.
@@ -42,8 +46,10 @@ pub fn poster_fit(path: &Path, width: u32) -> PosterFit {
     let Ok(reader) = ImageReader::open(path).and_then(|r| r.with_guessed_format()) else {
         return PosterFit::Fine;
     };
-    let Ok((w, _)) = reader.into_dimensions() else { return PosterFit::Fine };
-    if w * 4 > width * 5 {
+    let Ok((w, h)) = reader.into_dimensions() else { return PosterFit::Fine };
+    if (2 * i64::from(h) - 3 * i64::from(w)).abs() > 2 {
+        PosterFit::Reshape
+    } else if w * 4 > width * 5 {
         PosterFit::TooBig
     } else if w * 4 < width.min(POSTER_SOURCE_WIDTH) * 3 {
         PosterFit::TooSmall
@@ -78,9 +84,9 @@ pub fn ensure_poster(
     if path.exists() {
         match poster_fit(&path, width) {
             PosterFit::Fine => return Ok(Some(path)),
-            PosterFit::TooBig => {
+            PosterFit::TooBig | PosterFit::Reshape => {
                 let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-                let jpeg = resize_to_jpeg(&bytes, width, false)?;
+                let jpeg = poster_to_jpeg(&bytes, width, false)?;
                 write_atomic(&path, &jpeg)?;
                 return Ok(Some(path));
             }
@@ -88,12 +94,12 @@ pub fn ensure_poster(
             PosterFit::TooSmall => {}
         }
     }
-    ensure(agent, media.id, media.cover_url.as_deref(), dir, width, false, true)
+    ensure(agent, media.id, media.cover_url.as_deref(), dir, width, false, true, true)
 }
 
 /// Same for the banner, 1600 px wide at most (never enlarged).
 pub fn ensure_banner(agent: Option<&ureq::Agent>, media: &Media, dir: &Path) -> Result<Option<PathBuf>> {
-    ensure(agent, media.id, media.banner_url.as_deref(), dir, BANNER_MAX_WIDTH, false, false)
+    ensure(agent, media.id, media.banner_url.as_deref(), dir, BANNER_MAX_WIDTH, false, false, false)
 }
 
 fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
@@ -111,6 +117,7 @@ fn ensure(
     width: u32,
     enlarge: bool,
     replace: bool,
+    poster: bool,
 ) -> Result<Option<PathBuf>> {
     let path = dir.join(format!("{id}.jpg"));
     if path.exists() && !replace {
@@ -126,7 +133,12 @@ fn ensure(
         }
     };
     let bytes = download(agent, url)?;
-    let jpeg = resize_to_jpeg(&bytes, width, enlarge).with_context(|| format!("image for {id}"))?;
+    let jpeg = if poster {
+        poster_to_jpeg(&bytes, width, enlarge)
+    } else {
+        resize_to_jpeg(&bytes, width, enlarge)
+    }
+    .with_context(|| format!("image for {id}"))?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     write_atomic(&path, &jpeg)?;
     Ok(Some(path))
@@ -146,6 +158,27 @@ fn download(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>> {
 /// `enlarge`), and encodes JPEG.
 pub fn resize_to_jpeg(bytes: &[u8], width: u32, enlarge: bool) -> Result<Vec<u8>> {
     let img = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?.decode()?;
+    encode_resized(img, width, enlarge)
+}
+
+/// Like [`resize_to_jpeg`], but first centre-crops to 2:3, so the file fills a poster frame
+/// exactly (the height is `width * 1.5`, rounded).
+pub fn poster_to_jpeg(bytes: &[u8], width: u32, enlarge: bool) -> Result<Vec<u8>> {
+    let img = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?.decode()?;
+    let (w, h) = (img.width(), img.height());
+    // The largest 2:3 box that fits: full height when the image is wider, full width otherwise.
+    let (cw, ch): (u32, u32) = if u64::from(w) * 3 > u64::from(h) * 2 {
+        let cw = ((u64::from(h) * 2 / 3) as u32).max(1);
+        (cw, ((u64::from(cw) * 3 + 1) / 2) as u32)
+    } else {
+        (w, (((u64::from(w) * 3) / 2) as u32).clamp(1, h))
+    };
+    let (cw, ch) = (cw.min(w), ch.min(h));
+    let img = img.crop_imm((w - cw) / 2, (h - ch) / 2, cw, ch);
+    encode_resized(img, width, enlarge)
+}
+
+fn encode_resized(img: DynamicImage, width: u32, enlarge: bool) -> Result<Vec<u8>> {
     let img = if img.width() > width || (enlarge && img.width() < width) {
         let src_w = u64::from(img.width()).max(1);
         let height = ((u64::from(img.height()) * u64::from(width) + src_w / 2) / src_w).max(1) as u32;
@@ -204,20 +237,36 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tana-images-fit-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("1.jpg");
-        std::fs::write(&file, resize_to_jpeg(&png(360, 509), 360, false).unwrap()).unwrap();
+        std::fs::write(&file, resize_to_jpeg(&png(360, 540), 360, false).unwrap()).unwrap();
         assert_eq!(poster_fit(&file, 240), PosterFit::TooBig);
         assert_eq!(poster_fit(&file, 360), PosterFit::Fine);
         assert_eq!(poster_fit(&file, 480), PosterFit::Fine);
         assert_eq!(poster_fit(&dir.join("missing.jpg"), 240), PosterFit::Fine);
-        std::fs::write(&file, resize_to_jpeg(&png(200, 283), 200, false).unwrap()).unwrap();
+        std::fs::write(&file, resize_to_jpeg(&png(200, 300), 200, false).unwrap()).unwrap();
         assert_eq!(poster_fit(&file, 480), PosterFit::TooSmall);
         assert_eq!(poster_fit(&file, 240), PosterFit::Fine);
         // A too-big file is shrunk in place without any network.
-        std::fs::write(&file, resize_to_jpeg(&png(360, 509), 360, false).unwrap()).unwrap();
+        std::fs::write(&file, resize_to_jpeg(&png(360, 540), 360, false).unwrap()).unwrap();
         let media = Media { id: 1, ..Default::default() };
         assert_eq!(ensure_poster(None, &media, &dir, 240).unwrap(), Some(file.clone()));
-        assert_eq!(size(&std::fs::read(&file).unwrap()), (240, 339));
+        assert_eq!(size(&std::fs::read(&file).unwrap()), (240, 360));
+        // A file that is not 2:3 is centre-cropped in place, also without network.
+        std::fs::write(&file, resize_to_jpeg(&png(240, 342), 240, false).unwrap()).unwrap();
+        assert_eq!(poster_fit(&file, 240), PosterFit::Reshape);
+        assert_eq!(ensure_poster(None, &media, &dir, 240).unwrap(), Some(file.clone()));
+        assert_eq!(size(&std::fs::read(&file).unwrap()), (228, 342));
+        assert_eq!(poster_fit(&file, 240), PosterFit::Fine);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn posters_are_cropped_to_two_thirds() {
+        assert_eq!(size(&poster_to_jpeg(&png(900, 1272), POSTER_WIDTH, false).unwrap()), (240, 360));
+        // Wider than 2:3 loses its sides; a narrow one loses top and bottom.
+        assert_eq!(size(&poster_to_jpeg(&png(1000, 900), POSTER_WIDTH, false).unwrap()), (240, 360));
+        assert_eq!(size(&poster_to_jpeg(&png(300, 600), POSTER_WIDTH, false).unwrap()), (240, 360));
+        // Never enlarged unless asked; a 200 x 283 file loses its sides to become 188 x 282.
+        assert_eq!(size(&poster_to_jpeg(&png(200, 283), POSTER_WIDTH, false).unwrap()), (188, 282));
     }
 
     #[test]
