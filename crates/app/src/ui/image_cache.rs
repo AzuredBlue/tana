@@ -1,8 +1,9 @@
 //! A bounded LRU image cache, after gpui's examples/image_gallery.rs (Apache-2.0).
 //!
-//! Wrap the part of the tree that shows posters: `image_cache(lru_image_cache("posters", 120))
-//! .child(...)`. Posters beyond the capacity are dropped (and their GPU textures released), so
-//! memory stays bounded however large the library is.
+//! Wrap the part of the tree that shows posters: `image_cache(lru_image_cache("posters", 30))
+//! .child(...)`. Images beyond the capacity are dropped (and their GPU textures released), so
+//! memory stays bounded however large the library is. The cache lives while its element is
+//! rendered: a cache around the show page releases the banner when the page closes.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -11,8 +12,6 @@ use gpui::{
     App, AppContext, Asset as _, AssetLogger, Context, ElementId, Entity, ImageAssetLoader, ImageCache,
     ImageCacheItem, ImageCacheProvider, Window, hash,
 };
-
-pub const POSTER_CACHE_CAPACITY: usize = 120;
 
 pub fn lru_image_cache(id: impl Into<ElementId>, max_items: usize) -> LruImageCacheProvider {
     LruImageCacheProvider { id: id.into(), max_items }
@@ -30,10 +29,12 @@ impl ImageCacheProvider for LruImageCacheProvider {
                 window.with_element_state::<Entity<LruImageCache>, _>(
                     global_id,
                     |state, _window| {
-                        let mut cache = state
+                        let cache = state
                             .unwrap_or_else(|| cx.new(|cx| LruImageCache::new(self.max_items, cx)));
+                        // A resized window changes the capacity in place; the next `load`
+                        // evicts down to it.
                         if cache.read(cx).max_items != self.max_items {
-                            cache = cx.new(|cx| LruImageCache::new(self.max_items, cx));
+                            cache.update(cx, |c, _| c.max_items = self.max_items);
                         }
                         (cache.clone(), cache)
                     },
@@ -87,12 +88,13 @@ impl ImageCache for LruImageCache {
 
         let fut = AssetLogger::<ImageAssetLoader>::load(resource.clone(), cx);
         let task = cx.background_executor().spawn(fut).shared();
-        if self.usages.len() >= self.max_items
-            && let Some(oldest) = self.usages.pop()
-            && let Some(mut item) = self.cache.remove(&oldest)
-            && let Some(Ok(image)) = item.get()
-        {
-            cx.drop_image(image, Some(window));
+        while self.usages.len() >= self.max_items.max(1) {
+            let Some(oldest) = self.usages.pop() else { break };
+            if let Some(mut item) = self.cache.remove(&oldest)
+                && let Some(Ok(image)) = item.get()
+            {
+                cx.drop_image(image, Some(window));
+            }
         }
         self.cache.insert(key, ImageCacheItem::Loading(task.clone()));
         self.usages.insert(0, key);

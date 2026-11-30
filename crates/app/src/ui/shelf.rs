@@ -37,6 +37,19 @@ pub fn grid_layout(window_width: Pixels) -> GridLayout {
     GridLayout { columns, card_width: px(card_width) }
 }
 
+/// How far past the viewport the list renders rows (so scrolling never shows blanks).
+const LIST_OVERDRAW: f32 = 300.0;
+
+/// Posters worth keeping decoded: the rows the list renders (viewport plus overdraw both sides)
+/// plus one spare row. Never fewer than the rows drawn, or posters would be dropped and decoded
+/// again every frame.
+pub fn poster_cache_capacity(viewport: gpui::Size<Pixels>) -> usize {
+    let layout = grid_layout(viewport.width);
+    let row = f32::from(layout.card_width) * 1.5 + CAPTION_HEIGHT + GAP_Y;
+    let rows = ((f32::from(viewport.height) + 2.0 * LIST_OVERDRAW) / row).ceil() as usize + 1;
+    (layout.columns * (rows + 1)).max(24)
+}
+
 /// One list item: a section heading, or a row of cards (indices into `Shelf::shows`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum ShelfItem {
@@ -60,7 +73,7 @@ pub fn build_items(sections: Vec<(&'static str, Vec<usize>)>, columns: usize) ->
 
 /// A fresh list state sized for `items`. Call `reset` on it when the items change shape.
 pub fn new_list_state(item_count: usize) -> ListState {
-    ListState::new(item_count, gpui::ListAlignment::Top, px(600.))
+    ListState::new(item_count, gpui::ListAlignment::Top, px(LIST_OVERDRAW))
 }
 
 /// The scrolling list. `hovered` is the card showing its controls.

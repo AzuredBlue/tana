@@ -25,9 +25,11 @@ use tana_core::players::DetectedPlayer;
 
 use crate::assets::{Assets, ICON_GEAR, ICON_REFRESH};
 use crate::ui::card::{CardAction, CardHandlers};
-use crate::ui::image_cache::{POSTER_CACHE_CAPACITY, lru_image_cache};
+use crate::ui::image_cache::lru_image_cache;
 use crate::ui::input::{InputEvent, TextInput};
-use crate::ui::shelf::{build_items, empty_state, grid_layout, new_list_state, shelf_list};
+use crate::ui::shelf::{
+    build_items, empty_state, grid_layout, new_list_state, poster_cache_capacity, shelf_list,
+};
 use crate::ui::widgets::{
     Dismiss, FocusFilter, TabItem, button_primary, icon_button, sheet, tabs, toast_area,
 };
@@ -59,6 +61,8 @@ pub(crate) enum Sheet {
 }
 
 const TOAST_SECS: u64 = 4;
+/// The show page decodes its banner and its poster; nothing else.
+const SHOW_CACHE_CAPACITY: usize = 3;
 
 pub(crate) struct TanaApp {
     pub(crate) engine: engine::EngineHandle,
@@ -78,6 +82,7 @@ pub(crate) struct TanaApp {
     toasts: Vec<(u64, SharedString)>,
     next_toast: u64,
     focus: FocusHandle,
+    traced_shelf: bool,
 
     // Show page.
     pub(crate) banners: HashMap<i32, PathBuf>,
@@ -104,7 +109,8 @@ impl TanaApp {
         let on_event = move |event: Event| {
             let _ = tx.unbounded_send(event);
         };
-        let engine = spawn_engine(on_event);
+        let poster_width = tana_core::images::poster_width_for_scale(window.scale_factor());
+        let engine = spawn_engine(on_event, poster_width);
         cx.spawn(async move |this, cx| {
             while let Some(event) = rx.next().await {
                 if this.update(cx, |app, cx| app.on_event(event, cx)).is_err() {
@@ -204,6 +210,7 @@ impl TanaApp {
             toasts: Vec::new(),
             next_toast: 0,
             focus,
+            traced_shelf: false,
             banners: HashMap::new(),
             synopsis_open: false,
             sheet_scroll: ScrollHandle::new(),
@@ -229,6 +236,9 @@ impl TanaApp {
         match event {
             Event::Shelf(shelf) => {
                 let first = self.shelf.shows.is_empty();
+                if first {
+                    trace::mark("first shelf event");
+                }
                 self.shelf = shelf;
                 if first && !self.shelf.shows.is_empty() {
                     self.tab = if self.shelf.watching().is_empty() && !self.shelf.library().is_empty()
@@ -733,18 +743,25 @@ pub(crate) fn relative_time(at: i64) -> String {
 }
 
 /// The real engine, or (debug builds) one rooted at `$TANA_ROOT` for trying a fresh install.
-fn spawn_engine(on_event: impl Fn(Event) + Send + 'static) -> engine::EngineHandle {
+fn spawn_engine(on_event: impl Fn(Event) + Send + 'static, poster_width: u32) -> engine::EngineHandle {
     #[cfg(debug_assertions)]
     if let Some(root) = std::env::var_os("TANA_ROOT") {
         let dirs = engine::Dirs::under(std::path::Path::new(&root));
         let api = Box::new(tana_core::anilist::AniList::new());
-        return engine::spawn_with(engine::Config::new(dirs, api), on_event);
+        let mut config = engine::Config::new(dirs, api);
+        config.poster_width = poster_width;
+        return engine::spawn_with(config, on_event);
     }
-    engine::spawn(on_event)
+    engine::spawn(on_event, poster_width)
 }
 
 impl Render for TanaApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.traced_shelf && !self.shelf.shows.is_empty() {
+            self.traced_shelf = true;
+            trace::mark("render with shelf");
+            window.on_next_frame(|_, _| trace::mark("next frame after shelf render"));
+        }
         let page = match &self.route {
             Route::Shelf => {
                 let top_bar = self.top_bar(cx);
@@ -759,7 +776,12 @@ impl Render for TanaApp {
             }
             Route::Show(key) => {
                 let key = key.clone();
-                self.render_show(&key, cx)
+                // Its own small cache: the banner (and the page's poster) are released when the
+                // page closes, instead of waiting for the shelf's cache to evict them.
+                image_cache(lru_image_cache("show-page", SHOW_CACHE_CAPACITY))
+                    .size_full()
+                    .child(self.render_show(&key, cx))
+                    .into_any_element()
             }
         };
 
@@ -789,7 +811,7 @@ impl Render for TanaApp {
             .text_color(theme::washi())
             .child(
                 div().flex_1().min_h_0().child(
-                    image_cache(lru_image_cache("posters", POSTER_CACHE_CAPACITY))
+                    image_cache(lru_image_cache("posters", poster_cache_capacity(window.viewport_size())))
                         .size_full()
                         .child(page),
                 ),
@@ -800,10 +822,15 @@ impl Render for TanaApp {
 }
 
 fn main() {
+    trace::init();
+    tune_malloc();
     env_logger::init();
+    trace::mark("main entered");
 
     Application::new().with_assets(Assets).run(|cx: &mut App| {
+        trace::mark("gpui app running");
         assets::register_fonts(cx);
+        trace::mark("fonts registered");
         ui::input::bind_keys(cx);
         cx.bind_keys([
             KeyBinding::new("escape", Dismiss, Some("Shelf")),
@@ -833,6 +860,65 @@ fn main() {
             |window, cx| cx.new(|cx| TanaApp::new(window, cx)),
         )
         .expect("could not open the window");
+        trace::mark("window opened");
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(Duration::from_secs(4)).await;
+            trace::heap("at 4 s");
+        })
+        .detach();
         cx.activate(true);
     });
+}
+
+/// glibc's defaults suit servers, not a desktop app with a dozen idle threads: every thread that
+/// allocates gets its own arena, and after one big free the mmap threshold grows, so decoded
+/// images land in the heap and leave holes. Two arenas and a fixed threshold keep the images in
+/// their own mappings, which go back to the OS when freed.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn tune_malloc() {
+    // SAFETY: mallopt only sets allocator parameters; it runs before other threads exist.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 128 * 1024);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn tune_malloc() {}
+
+/// `TANA_TRACE_STARTUP=1`: prints how long after `main` each startup step happened.
+pub(crate) mod trace {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+
+    static START: OnceLock<(Instant, bool)> = OnceLock::new();
+
+    pub fn init() {
+        let on = std::env::var_os("TANA_TRACE_STARTUP").is_some_and(|v| v != "0");
+        let _ = START.set((Instant::now(), on));
+    }
+
+    /// glibc's view of the heap: bytes in use vs bytes the arenas hold from the OS.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub fn heap(what: &str) {
+        if let Some((_, true)) = START.get() {
+            // SAFETY: mallinfo2 only reads allocator statistics.
+            let m = unsafe { libc::mallinfo2() };
+            eprintln!(
+                "[startup heap {what}] in use {} KB, free in arenas {} KB, arenas {} KB, mmapped {} KB",
+                m.uordblks / 1024,
+                m.fordblks / 1024,
+                m.arena / 1024,
+                m.hblkhd / 1024
+            );
+        }
+    }
+
+    pub fn mark(what: &str) {
+        if let Some((start, true)) = START.get() {
+            eprintln!("[startup {:>7.1} ms] {what}", start.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
 }

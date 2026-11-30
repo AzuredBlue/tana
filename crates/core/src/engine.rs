@@ -161,7 +161,7 @@ impl Dirs {
 }
 
 pub type Launcher = Arc<dyn Fn(&PlayerChoice, &Path) -> anyhow::Result<()> + Send + Sync>;
-pub type ImageFetcher = Arc<dyn Fn(&Media, ImageKind, &Path) -> anyhow::Result<Option<PathBuf>> + Send + Sync>;
+pub type ImageFetcher = Arc<dyn Fn(&Media, ImageKind, &Path, u32) -> anyhow::Result<Option<PathBuf>> + Send + Sync>;
 
 /// Everything [`spawn_with`] needs; [`Config::new`] fills in the real player and image download.
 pub struct Config {
@@ -169,6 +169,8 @@ pub struct Config {
     pub api: Box<dyn AniListApi>,
     pub launcher: Launcher,
     pub fetch_image: ImageFetcher,
+    /// Width in device pixels the posters are kept at (see `images::poster_width_for_scale`).
+    pub poster_width: u32,
     /// Watch the library folders for changes.
     pub watch: bool,
 }
@@ -180,10 +182,11 @@ impl Config {
             dirs,
             api,
             launcher: Arc::new(|choice, file| players::launch(choice, file)),
-            fetch_image: Arc::new(move |media, kind, dir| match kind {
-                ImageKind::Poster => images::ensure_poster(Some(&agent), media, dir),
+            fetch_image: Arc::new(move |media, kind, dir, width| match kind {
+                ImageKind::Poster => images::ensure_poster(Some(&agent), media, dir, width),
                 ImageKind::Banner => images::ensure_banner(Some(&agent), media, dir),
             }),
+            poster_width: images::POSTER_WIDTH,
             watch: true,
         }
     }
@@ -191,11 +194,13 @@ impl Config {
 
 /// Starts the engine on the real folders and the real AniList. The first `Shelf` (from the cache
 /// and a scan, before any network) arrives right after.
-pub fn spawn(on_event: impl Fn(Event) + Send + 'static) -> EngineHandle {
+pub fn spawn(on_event: impl Fn(Event) + Send + 'static, poster_width: u32) -> EngineHandle {
     if let Err(e) = paths::ensure_dirs() {
         log::warn!("cannot create tana's folders: {e}");
     }
-    spawn_with(Config::new(Dirs::system(), Box::new(AniList::new())), on_event)
+    let mut config = Config::new(Dirs::system(), Box::new(AniList::new()));
+    config.poster_width = poster_width;
+    spawn_with(config, on_event)
 }
 
 /// Same with injected folders, AniList backend, player launcher and image download.
@@ -224,6 +229,7 @@ enum Msg {
 struct ImageJob {
     media: Media,
     kind: ImageKind,
+    width: u32,
 }
 
 /// Query text AniList searches are cached under.
@@ -298,11 +304,14 @@ struct Engine {
     // Images.
     image_tx: Sender<ImageJob>,
     image_tried: HashSet<(i32, ImageKind)>,
+    poster_width: u32,
+    /// Posters whose file was checked against `poster_width` (the check reads the JPEG header).
+    poster_ok: HashSet<i32>,
 }
 
 impl Engine {
     fn new(config: Config, on_event: Box<dyn Fn(Event) + Send>, tx: Sender<Msg>) -> Self {
-        let Config { dirs, api, launcher, fetch_image, watch } = config;
+        let Config { dirs, api, launcher, fetch_image, poster_width, watch } = config;
         for dir in [&dirs.posters_dir, &dirs.banners_dir] {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -335,7 +344,7 @@ impl Engine {
                         ImageKind::Poster => &posters,
                         ImageKind::Banner => &banners,
                     };
-                    let path = match fetch(&job.media, job.kind, dir) {
+                    let path = match fetch(&job.media, job.kind, dir, job.width) {
                         Ok(p) => p,
                         Err(e) => {
                             log::warn!("image for {} failed: {e:#}", job.media.id);
@@ -384,6 +393,8 @@ impl Engine {
             second_queue: Vec::new(),
             image_tx,
             image_tried: HashSet::new(),
+            poster_width,
+            poster_ok: HashSet::new(),
         }
     }
 
@@ -492,6 +503,9 @@ impl Engine {
         match msg {
             Msg::ImageDone { media_id, kind, path } => {
                 if let Some(path) = path {
+                    if kind == ImageKind::Poster {
+                        self.poster_ok.insert(media_id);
+                    }
                     self.emit(Event::ImageReady { media_id, kind, path });
                     self.shelf_dirty = true;
                 }
@@ -1026,12 +1040,29 @@ impl Engine {
             ImageKind::Poster => &media.cover_url,
             ImageKind::Banner => &media.banner_url,
         };
-        if url.is_none() || self.image_path(media.id, kind).is_some() {
+        if url.is_none() {
             return;
         }
-        if self.image_tried.insert((media.id, kind)) {
-            let _ = self.image_tx.send(ImageJob { media: media.clone(), kind });
+        let done = match kind {
+            ImageKind::Poster => self.poster_fit(media.id) == Some(images::PosterFit::Fine),
+            ImageKind::Banner => self.image_path(media.id, kind).is_some(),
+        };
+        if !done && self.image_tried.insert((media.id, kind)) {
+            let _ = self.image_tx.send(ImageJob { media: media.clone(), kind, width: self.poster_width });
         }
+    }
+
+    /// How the cached poster file compares with the wanted width; `None` when there is no file.
+    fn poster_fit(&mut self, id: i32) -> Option<images::PosterFit> {
+        let path = self.image_path(id, ImageKind::Poster)?;
+        if self.poster_ok.contains(&id) {
+            return Some(images::PosterFit::Fine);
+        }
+        let fit = images::poster_fit(&path, self.poster_width);
+        if fit == images::PosterFit::Fine {
+            self.poster_ok.insert(id);
+        }
+        Some(fit)
     }
 
     fn want_banner(&mut self, media_id: i32) {
@@ -1048,7 +1079,11 @@ impl Engine {
         let mut shelf = library::build_shelf(&self.scans, &self.cache, &self.user, now());
         for show in &mut shelf.shows {
             if let Some(media) = &show.media {
-                show.poster = self.image_path(media.id, ImageKind::Poster);
+                // A poster wider than wanted stays hidden until it is shrunk (never decoded big).
+                show.poster = match self.poster_fit(media.id) {
+                    Some(images::PosterFit::TooBig) | None => None,
+                    Some(_) => self.image_path(media.id, ImageKind::Poster),
+                };
                 show.banner = self.image_path(media.id, ImageKind::Banner);
             }
         }
@@ -1167,7 +1202,7 @@ mod tests {
             let mut config = Config::new(dirs, Box::new(fake.clone()));
             config.watch = false;
             config.launcher = Arc::new(|_, _| Ok(()));
-            config.fetch_image = Arc::new(|_, _, _| Ok(None));
+            config.fetch_image = Arc::new(|_, _, _, _| Ok(None));
             let handle = spawn_with(config, move |e| {
                 let _ = tx.send(e);
             });

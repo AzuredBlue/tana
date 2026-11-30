@@ -23,7 +23,7 @@ fn main() {
     let _ = std::fs::remove_dir_all(&root);
     let mut config = Config::new(Dirs::under(&root), Box::new(AniList::new()));
     config.watch = false;
-    config.fetch_image = std::sync::Arc::new(|_, _, _| Ok(None));
+    config.fetch_image = std::sync::Arc::new(|_, _, _, _| Ok(None));
 
     let (tx, rx) = mpsc::channel();
     let handle = spawn_with(config, move |e| {

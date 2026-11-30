@@ -5603,6 +5603,7 @@ dependencies = [
  "env_logger",
  "futures",
  "gpui",
+ "libc",
  "log",
  "tana-core",
  "unicode-segmentation",
