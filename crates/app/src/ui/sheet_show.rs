@@ -33,7 +33,8 @@ fn thumb(path: Option<PathBuf>, width: f32) -> gpui::Div {
         .overflow_hidden()
         .bg(theme::kon_raised());
     match path.filter(|p| p.exists()) {
-        Some(path) => frame.child(img(path).size_full().object_fit(ObjectFit::Cover)),
+        Some(path) => frame
+            .child(img(path).size_full().object_fit(ObjectFit::Cover).rounded(px(3.))),
         None => frame,
     }
 }

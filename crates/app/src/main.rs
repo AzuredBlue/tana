@@ -79,6 +79,8 @@ pub(crate) struct TanaApp {
     list_sig: Option<(Tab, String, usize, usize)>,
     list_shelf_ptr: usize,
     hovered: Option<ShowKey>,
+    /// The card whose gear menu is open.
+    menu: Option<ShowKey>,
     toasts: Vec<(u64, SharedString)>,
     next_toast: u64,
     focus: FocusHandle,
@@ -204,6 +206,7 @@ impl TanaApp {
             list_sig: None,
             list_shelf_ptr: 0,
             hovered: None,
+            menu: None,
             toasts: Vec::new(),
             next_toast: 0,
             focus,
@@ -305,6 +308,16 @@ impl TanaApp {
                 .map(|s| s.key.clone());
                 self.hovered = first;
             }
+            // The same, with the card's gear menu open.
+            "menu" => {
+                let first = match self.tab {
+                    Tab::Watching => self.shelf.watching(),
+                    Tab::Library => self.shelf.library(),
+                }
+                .first()
+                .map(|s| s.key.clone());
+                self.menu = first;
+            }
             "show" => self.open_show(&show, cx),
             "show-settings" => self.open_show_settings(&show, cx),
             "show-folder" => self.open_folder_settings(&show, cx),
@@ -362,6 +375,31 @@ impl TanaApp {
     pub(crate) fn play_show(&mut self, key: &ShowKey, _cx: &mut Context<Self>) {
         if let Some(episode) = self.show(key).and_then(|s| s.next_episode) {
             self.engine.send(Command::Play { key: key.clone(), episode });
+        }
+    }
+
+    fn open_card_menu(&mut self, key: &ShowKey, cx: &mut Context<Self>) {
+        self.menu = Some(key.clone());
+        cx.notify();
+    }
+
+    fn close_card_menu(&mut self, _key: &ShowKey, cx: &mut Context<Self>) {
+        if self.menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// "Open folder" in the card menu: the show's folder in the file manager.
+    fn open_show_folder(&mut self, key: &ShowKey, cx: &mut Context<Self>) {
+        if let Some(path) = self.show(key).and_then(|s| s.folder.as_ref()).map(|f| f.path.clone()) {
+            cx.open_with_system(&path);
+        }
+    }
+
+    /// "Mark episode N watched" in the card menu: the same command as the show page's check.
+    fn mark_next_watched(&mut self, key: &ShowKey, _cx: &mut Context<Self>) {
+        if let Some(episode) = self.show(key).and_then(|s| s.next_episode) {
+            self.engine.send(Command::SetProgress { key: key.clone(), episode });
         }
     }
 
@@ -487,7 +525,9 @@ impl TanaApp {
     /// the sheet, or goes back from the show page, or (shelf, filter focused) clears the filter
     /// and returns focus to the shelf.
     fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
-        if self.sheet.is_some() {
+        if self.menu.take().is_some() {
+            cx.notify();
+        } else if self.sheet.is_some() {
             self.close_sheet(cx);
             window.focus(&self.focus);
         } else if matches!(self.route, Route::Show(_)) {
@@ -520,6 +560,10 @@ impl TanaApp {
             on_open: action(Self::open_show),
             on_play: action(Self::play_show),
             on_settings: action(Self::open_show_settings),
+            on_menu: action(Self::open_card_menu),
+            on_menu_close: action(Self::close_card_menu),
+            on_open_folder: action(Self::open_show_folder),
+            on_mark_next: action(Self::mark_next_watched),
             on_link_folder: action(Self::open_folder_settings),
             on_hover: Rc::new(move |key, hovered, _window, cx| {
                 hover_this
@@ -692,6 +736,7 @@ impl TanaApp {
                 self.shelf.clone(),
                 layout,
                 self.hovered.clone(),
+                self.menu.clone(),
                 self.handlers(cx),
             )
             .into_any_element()

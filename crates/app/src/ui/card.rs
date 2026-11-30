@@ -6,9 +6,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, App, BoxShadow, Div, ElementId, InteractiveElement, IntoElement,
-    ObjectFit, ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled,
-    StyledImage, Window, div, ease_out_quint, img, point, px, svg,
+    Animation, AnimationExt, App, BoxShadow, Corner, Div, ElementId, InteractiveElement,
+    IntoElement, ObjectFit, ParentElement, Pixels, SharedString, StatefulInteractiveElement,
+    Styled, StyledImage, Window, anchored, deferred, div, ease_out_quint, img, point, px, svg,
 };
 use gpui::prelude::FluentBuilder as _;
 use tana_core::library::{Show, ShowKey};
@@ -26,8 +26,16 @@ pub struct CardHandlers {
     pub on_open: CardAction,
     /// Play button: play the next episode (never opens the page).
     pub on_play: CardAction,
-    /// Gear button: open the show's settings.
+    /// Menu entry "Show settings": open the show's settings sheet.
     pub on_settings: CardAction,
+    /// Gear button: open the card's menu.
+    pub on_menu: CardAction,
+    /// Click outside the menu, or any entry: close it.
+    pub on_menu_close: CardAction,
+    /// Menu entry "Open folder": the show's folder in the file manager.
+    pub on_open_folder: CardAction,
+    /// Menu entry "Mark episode N watched".
+    pub on_mark_next: CardAction,
     /// "Link folder" on a greyed card: open settings at the folder section.
     pub on_link_folder: CardAction,
     /// Pointer entered (`true`) or left (`false`) the card.
@@ -56,7 +64,11 @@ fn next_action(show: &Show) -> String {
         return "Not matched".into();
     }
     if let Some(ep) = show.next_episode {
-        return format!("Episode {ep} next");
+        // The downloaded count rides in the caption (kisetsu has no badge on the poster).
+        return match show.unwatched_downloaded {
+            0 | 1 => format!("Episode {ep} next"),
+            n => format!("Episode {ep} next, {n} ready"),
+        };
     }
     if let Some((ep, at)) = show.media.as_ref().and_then(|m| m.next_airing) {
         let secs = at - tana_core::model::now();
@@ -106,7 +118,102 @@ pub fn placeholder(title: SharedString) -> Div {
         )
 }
 
-pub fn poster_card(show: &Show, width: Pixels, hovered: bool, handlers: &CardHandlers) -> impl IntoElement {
+/// One row of the card menu. Runs `action`, closing the menu first.
+fn menu_row(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    key: &ShowKey,
+    handlers: &CardHandlers,
+    action: &CardAction,
+) -> impl IntoElement {
+    let (key, action, close) = (key.clone(), action.clone(), handlers.on_menu_close.clone());
+    div()
+        .id(id)
+        .h(px(34.))
+        .px(px(10.))
+        .flex()
+        .items_center()
+        .rounded(px(4.))
+        .text_size(theme::TEXT_BODY)
+        .text_color(theme::washi())
+        .cursor_pointer()
+        .hover(|s| s.bg(theme::kon_raised2()))
+        .child(label.into())
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            close(&key, window, cx);
+            action(&key, window, cx);
+        })
+}
+
+/// The flyout opened by the gear: surface ground, soft edge, kisetsu's shadow. Anchored to the
+/// poster's top-right edge and drawn above the neighbouring cards; GPUI flips it to the left
+/// when there is no room at the window's edge.
+fn card_menu(show: &Show, handlers: &CardHandlers, poster_width: Pixels) -> gpui::AnyElement {
+    let key = &show.key;
+    let close_key = key.clone();
+    let close = handlers.on_menu_close.clone();
+    let mut menu = div()
+        .id("card-menu")
+        .occlude()
+        .w(px(210.))
+        .p(px(4.))
+        .flex()
+        .flex_col()
+        .rounded(px(8.))
+        .bg(theme::kon())
+        .border_1()
+        .border_color(theme::line_soft())
+        .shadow(vec![BoxShadow {
+            color: gpui::black().opacity(0.5),
+            offset: point(px(0.), px(12.)),
+            blur_radius: px(28.),
+            spread_radius: px(0.),
+        }])
+        .on_mouse_down_out(move |_, window, cx| close(&close_key, window, cx))
+        // A click on the menu's padding must not reach the card and open the show page.
+        .on_click(|_, _, cx| cx.stop_propagation());
+    if show.is_greyed() {
+        menu = menu.child(menu_row("m-link", "Link folder\u{2026}", key, handlers, &handlers.on_link_folder));
+    } else {
+        menu = menu.child(menu_row("m-page", "Folder view", key, handlers, &handlers.on_open));
+    }
+    menu = menu.child(menu_row("m-settings", "Show settings\u{2026}", key, handlers, &handlers.on_settings));
+    if show.folder.is_some() {
+        menu = menu.child(menu_row("m-folder", "Open folder", key, handlers, &handlers.on_open_folder));
+    }
+    if let Some(ep) = show.next_episode {
+        menu = menu.child(menu_row(
+            "m-watched",
+            format!("Mark episode {ep} watched"),
+            key,
+            handlers,
+            &handlers.on_mark_next,
+        ));
+    }
+    div()
+        .absolute()
+        .top_0()
+        .left(poster_width)
+        .child(deferred(
+            anchored().anchor(Corner::TopLeft).child(menu.with_animation(
+                "menu-fade",
+                Animation::new(HOVER_FADE),
+                |el, delta| el.opacity(delta),
+            )),
+        ))
+        .into_any_element()
+}
+
+pub fn poster_card(
+    show: &Show,
+    width: Pixels,
+    hovered: bool,
+    menu_open: bool,
+    handlers: &CardHandlers,
+) -> impl IntoElement {
+    // The controls stay while the menu is open, even with the pointer over the menu.
+    let hovered = hovered || menu_open;
     let key = show.key.clone();
     let greyed = show.is_greyed();
     let title: SharedString = show.title.clone().into();
@@ -132,6 +239,7 @@ pub fn poster_card(show: &Show, width: Pixels, hovered: bool, handlers: &CardHan
     };
 
     let mut poster = div()
+        .id("poster")
         .relative()
         .size_full()
         .child(
@@ -162,34 +270,12 @@ pub fn poster_card(show: &Show, width: Pixels, hovered: bool, handlers: &CardHan
                 .child(art),
         );
 
-    if show.unwatched_downloaded > 0 {
-        poster = poster.child(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .min_w(px(26.))
-                .h(px(26.))
-                .px(px(8.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_tl(theme::RADIUS_POSTER)
-                .rounded_br(theme::RADIUS_POSTER)
-                .bg(theme::fuji())
-                .text_color(theme::ink())
-                .text_size(theme::TEXT_SECONDARY)
-                .font(theme::tabular(gpui::FontWeight::SEMIBOLD))
-                .child(show.unwatched_downloaded.to_string()),
-        );
-    }
-
     if hovered {
         // The controls are only built while hovered, so the fade starts each time the pointer
         // enters and costs nothing once it has finished.
         let mut controls = div().absolute().inset_0();
-        let settings_key = key.clone();
-        let on_settings = handlers.on_settings.clone();
+        let menu_key = key.clone();
+        let on_menu = handlers.on_menu.clone();
         controls = controls.child(
             div()
                 .id("settings")
@@ -207,7 +293,7 @@ pub fn poster_card(show: &Show, width: Pixels, hovered: bool, handlers: &CardHan
                 .child(svg().path(ICON_GEAR).size(px(16.)).text_color(theme::washi()))
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
-                    on_settings(&settings_key, window, cx);
+                    on_menu(&menu_key, window, cx);
                 }),
         );
 
@@ -224,34 +310,26 @@ pub fn poster_card(show: &Show, width: Pixels, hovered: bool, handlers: &CardHan
                     ),
                 ),
             );
-        } else if let Some(ep) = show.next_episode {
-            let play_key = key.clone();
-            let on_play = handlers.on_play.clone();
+        } else if show.next_episode.is_some() {
+            // A big translucent circle in the middle of the poster; the caption says which
+            // episode it plays. It only shows the target: a click anywhere on the poster plays
+            // (the poster's own handler below).
             controls = controls.child(
-                div()
-                    .id("play")
-                    .absolute()
-                    .bottom(px(8.))
-                    .right(px(8.))
-                    .h(px(32.))
-                    .pl(px(10.))
-                    .pr(px(12.))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .rounded(theme::RADIUS_CONTROL)
-                    .bg(theme::fuji())
-                    .text_color(theme::ink())
-                    .text_size(theme::TEXT_BODY)
-                    .font(theme::tabular(gpui::FontWeight::SEMIBOLD))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme::fuji_soft()))
-                    .child(svg().path(ICON_PLAY).size(px(12.)).text_color(theme::ink()))
-                    .child(ep.to_string())
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        on_play(&play_key, window, cx);
-                    }),
+                div().absolute().inset_0().flex().items_center().justify_center().child(
+                    div()
+                        .id("play")
+                        .size(px(72.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(theme::ai().opacity(0.55))
+                        .border_2()
+                        .border_color(theme::washi().opacity(0.4))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::ai().opacity(0.78)).border_color(theme::washi().opacity(0.85)))
+                        .child(svg().path(ICON_PLAY).size(px(28.)).text_color(theme::washi())),
+                ),
             );
         }
         poster = poster.child(controls.with_animation(
@@ -326,6 +404,18 @@ pub fn poster_card(show: &Show, width: Pixels, hovered: bool, handlers: &CardHan
 
     let open_key = key.clone();
     let on_open = handlers.on_open.clone();
+    // A click anywhere on the poster plays the next episode. Without one to play (greyed, or up
+    // to date) it falls through to the card and opens the show page, as the caption does.
+    let poster = if !greyed && show.next_episode.is_some() {
+        let play_key = key.clone();
+        let on_play = handlers.on_play.clone();
+        poster.on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            on_play(&play_key, window, cx);
+        })
+    } else {
+        poster
+    };
     let hover_key = key;
     let on_hover = handlers.on_hover.clone();
     div()
@@ -333,7 +423,14 @@ pub fn poster_card(show: &Show, width: Pixels, hovered: bool, handlers: &CardHan
         .w(width)
         .flex_none()
         .cursor_pointer()
-        .child(div().relative().w(width).h(poster_h).child(poster))
+        .child(
+            div()
+                .relative()
+                .w(width)
+                .h(poster_h)
+                .child(poster)
+                .children(menu_open.then(|| card_menu(show, handlers, width))),
+        )
         .child(caption)
         .on_hover(move |hovered, window, cx| on_hover(&hover_key, *hovered, window, cx))
         .on_click(move |_, window, cx| on_open(&open_key, window, cx))

@@ -48,6 +48,9 @@ pub fn plain_text(html: &str) -> String {
         .replace("&amp;", "&")
         .replace("&quot;", "\"")
         .replace("&#039;", "'")
+        // GPUI's line wrapper treats ASCII ' as part of a word but U+2019 as a break opportunity
+        // ("he" / "'s" on two lines), so the typographic apostrophe is drawn as the plain one.
+        .replace('\u{2019}', "'")
         .replace("&lt;", "<")
         .replace("&gt;", ">");
     let mut result = String::with_capacity(out.len());
@@ -189,6 +192,7 @@ impl TanaApp {
                     img(path)
                         .size_full()
                         .object_fit(ObjectFit::Cover)
+                        .rounded(theme::RADIUS_POSTER)
                         .with_fallback(move || placeholder(fallback.clone().into()).into_any_element())
                         .into_any_element()
                 }
@@ -675,6 +679,11 @@ mod tests {
     fn strips_html_from_descriptions() {
         let text = plain_text("A <i>quiet</i> story.<br><br>It&#039;s &quot;good&quot;.<br>");
         assert_eq!(text, "A quiet story.\nIt's \"good\".");
+    }
+
+    #[test]
+    fn curly_apostrophes_stay_inside_words() {
+        assert_eq!(plain_text("if he\u{2019}s ever"), "if he's ever");
     }
 
     #[test]

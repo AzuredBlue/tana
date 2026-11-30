@@ -76,13 +76,15 @@ pub fn new_list_state(item_count: usize) -> ListState {
     ListState::new(item_count, gpui::ListAlignment::Top, px(LIST_OVERDRAW))
 }
 
-/// The scrolling list. `hovered` is the card showing its controls.
+/// The scrolling list. `hovered` is the card showing its controls, `menu` the one with its menu
+/// open.
 pub fn shelf_list(
     state: ListState,
     items: Rc<Vec<ShelfItem>>,
     shelf: Arc<Shelf>,
     layout: GridLayout,
     hovered: Option<ShowKey>,
+    menu: Option<ShowKey>,
     handlers: CardHandlers,
 ) -> impl IntoElement {
     let card_width = layout.card_width;
@@ -119,7 +121,8 @@ pub fn shelf_list(
             .children(row.iter().map(|&i| {
                 let show = &shelf.shows[i];
                 let is_hovered = hovered.as_ref() == Some(&show.key);
-                poster_card(show, card_width, is_hovered, &handlers)
+                let menu_open = menu.as_ref() == Some(&show.key);
+                poster_card(show, card_width, is_hovered, menu_open, &handlers)
             }))
             .into_any_element(),
     })
