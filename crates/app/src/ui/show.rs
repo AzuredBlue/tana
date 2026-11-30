@@ -5,21 +5,25 @@ use std::path::PathBuf;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Context, ElementId, Entity, FontWeight, Hsla, InteractiveElement, IntoElement, ObjectFit,
+    AnyElement, Context, Corner, ElementId, Entity, FontWeight, Hsla, InteractiveElement, IntoElement, ObjectFit,
     ParentElement, Stateful, StatefulInteractiveElement, Styled, StyledImage, div, img,
-    linear_color_stop, linear_gradient, px, svg,
+    anchored, deferred, linear_color_stop, linear_gradient, px, svg,
 };
 use tana_core::engine::Command;
 use tana_core::library::{Episode, Show, ShowKey};
 use tana_core::scan::VideoFile;
 
-use crate::assets::{ICON_CHECK, ICON_CHEVRON_LEFT, ICON_FOLDER, ICON_GEAR, ICON_PLAY};
+use crate::assets::{
+    ICON_CHECK, ICON_CHECK_ALL, ICON_CHEVRON_LEFT, ICON_FOLDER, ICON_GEAR, ICON_MORE, ICON_PLAY,
+    ICON_RESET,
+};
 use crate::theme;
 use crate::ui::card::{placeholder, poster_path};
 use crate::ui::image_cache::LruImageCache;
+use crate::ui::menu::{flyout, menu_item};
 use crate::ui::titlebar;
 use crate::ui::widgets::{
-    button_primary, button_secondary, ellipsize_middle, heading, human_size,
+    button_primary, button_secondary, ellipsize_middle, heading, human_size, icon_button_tip,
 };
 use crate::TanaApp;
 
@@ -234,9 +238,9 @@ impl TanaApp {
                     .flex_col()
                     .child(
                         div()
-                            .text_size(theme::TEXT_CARD_TITLE)
+                            .text_size(px(15.))
                             .line_height(px(22.))
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(FontWeight::SEMIBOLD)
                             .child(value),
                     )
                     .child(
@@ -398,7 +402,7 @@ impl TanaApp {
             .child({
                 let key = key.clone();
                 overlay_button("show-settings", ICON_GEAR, "Show settings".into())
-                    .on_click(cx.listener(move |app, _, _, cx| app.open_show_settings(&key, cx)))
+                    .on_click(cx.listener(move |app, _, _, cx| app.toggle_show_panel(&key, cx)))
             })
             .children(titlebar::controls(window, true));
 
@@ -409,21 +413,29 @@ impl TanaApp {
             std::hash::Hasher::finish(&hasher) as usize,
         ));
 
+        // The settings panel docks to the right of the page, below the overlay bar.
+        let panel = self.show_panel.then(|| self.show_panel_view(&key, cx));
+
         div()
             .relative()
             .size_full()
+            .flex()
+            .flex_row()
             .child(
-                div().id(scroll_id).size_full().overflow_y_scroll().child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .pb(px(64.))
-                        .child(banner_block)
-                        .child(header)
-                        .children(synopsis_block)
-                        .child(episodes),
+                div().relative().flex_1().min_w_0().h_full().child(
+                    div().id(scroll_id).size_full().overflow_y_scroll().child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .pb(px(64.))
+                            .child(banner_block)
+                            .child(header)
+                            .children(synopsis_block)
+                            .child(episodes),
+                    ),
                 ),
             )
+            .children(panel)
             .child(overlay)
             .into_any_element()
     }
@@ -449,11 +461,12 @@ impl TanaApp {
                 .into_any_element();
         };
 
-        let path = folder.path.clone();
+        // A film's folder is where its one file sits.
+        let path = folder.containing_dir().to_path_buf();
         let header = div()
             .flex()
             .items_center()
-            .gap(px(16.))
+            .gap(px(8.))
             .pb(px(12.))
             .child(heading("Episodes"))
             .child(
@@ -462,14 +475,16 @@ impl TanaApp {
                     .min_w_0()
                     .truncate()
                     .text_right()
+                    .pr(px(8.))
                     .text_size(theme::TEXT_SECONDARY)
                     .text_color(theme::nezumi())
                     .child(ellipsize_middle(&path.to_string_lossy(), 64)),
             )
             .child(
-                button_secondary("open-folder", "Open folder", Some(ICON_FOLDER))
+                icon_button_tip("open-folder", ICON_FOLDER, "Open folder")
                     .on_click(move |_, _, cx| cx.open_with_system(&path)),
-            );
+            )
+            .child(self.episodes_menu_button(show, key, cx));
         section = section.child(header).child(divider());
 
         let mut rows: Vec<AnyElement> = Vec::new();
@@ -511,6 +526,72 @@ impl TanaApp {
             }
         }
         section.into_any_element()
+    }
+
+    /// The "more" button of the episode list's header. Its menu keeps words: both entries change
+    /// the whole show's progress, and a bare double check or arrow next to each other is too easy
+    /// to misread for that.
+    fn episodes_menu_button(
+        &mut self,
+        show: &Show,
+        key: &ShowKey,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let button = icon_button_tip("episodes-more", ICON_MORE, "More").on_click(cx.listener(
+            |app, _, _, cx| {
+                // The press that closes an open menu is also a click on this button.
+                let just_closed = app
+                    .episodes_menu_closed_at
+                    .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(250));
+                app.episodes_menu = !app.episodes_menu && !just_closed;
+                cx.notify();
+            },
+        ));
+        let mut wrapper = div().relative().flex_none().child(button);
+        if self.episodes_menu {
+            let max = show
+                .total_episodes
+                .unwrap_or_else(|| show.episodes.iter().map(|e| e.number).max().unwrap_or(0));
+            let this = cx.entity().downgrade();
+            let act = move |episode: u32, message: &'static str, key: ShowKey| {
+                let this = this.clone();
+                move |_window: &mut gpui::Window, cx: &mut gpui::App| {
+                    this.update(cx, |app, cx| {
+                        app.episodes_menu = false;
+                        app.engine.send(Command::SetProgress { key: key.clone(), episode });
+                        app.toast(message, cx);
+                    })
+                    .ok();
+                }
+            };
+            let close = cx.entity().downgrade();
+            let rows = vec![
+                menu_item(
+                    "mark-all",
+                    ICON_CHECK_ALL,
+                    "Mark all watched",
+                    act(max, "Marked all episodes watched", key.clone()),
+                ),
+                menu_item("reset-progress", ICON_RESET, "Reset progress", act(0, "Progress reset", key.clone())),
+            ];
+            let menu = flyout("episodes-menu", 200., rows, move |_window, cx| {
+                close
+                    .update(cx, |app, cx| {
+                        app.episodes_menu = false;
+                        app.episodes_menu_closed_at = Some(std::time::Instant::now());
+                        cx.notify();
+                    })
+                    .ok();
+            });
+            wrapper = wrapper.child(
+                div()
+                    .absolute()
+                    .top(px(36.))
+                    .right_0()
+                    .child(deferred(anchored().anchor(Corner::TopRight).child(menu))),
+            );
+        }
+        wrapper.into_any_element()
     }
 
     /// One episode: its main row, then any other files for it, indented.

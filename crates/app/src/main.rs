@@ -41,12 +41,6 @@ pub(crate) enum Route {
     Show(ShowKey),
 }
 
-/// What the open sheet is about.
-pub(crate) enum Sheet {
-    App,
-    Show(ShowKey),
-}
-
 const TOAST_SECS: u64 = 4;
 /// The show page decodes its banner and its poster; nothing else.
 const SHOW_CACHE_CAPACITY: usize = 3;
@@ -58,7 +52,8 @@ pub(crate) struct TanaApp {
     settings_loaded: bool,
     status: SyncStatus,
     pub(crate) route: Route,
-    pub(crate) sheet: Option<Sheet>,
+    /// The app settings sheet is open.
+    pub(crate) sheet_open: bool,
     filter: Entity<TextInput>,
     filter_text: String,
     list_state: ListState,
@@ -81,9 +76,18 @@ pub(crate) struct TanaApp {
     pub(crate) banners: HashMap<i32, PathBuf>,
     pub(crate) synopsis_open: bool,
 
-    // Sheets.
-    pub(crate) sheet_scroll: ScrollHandle,
+    /// The show settings panel docked on the show page is open.
+    pub(crate) show_panel: bool,
+    /// Its "Episode numbers" row shows the stepper.
+    pub(crate) numbers_open: bool,
+    pub(crate) panel_scroll: ScrollHandle,
     pub(crate) scroll_to_folder: bool,
+    /// The "more" menu in the episode list's header is open.
+    pub(crate) episodes_menu: bool,
+    pub(crate) episodes_menu_closed_at: Option<std::time::Instant>,
+
+    // The app settings sheet.
+    pub(crate) sheet_scroll: ScrollHandle,
     pub(crate) search_input: Entity<TextInput>,
     pub(crate) search_results: Option<Vec<Media>>,
     search_gen: u64,
@@ -150,7 +154,7 @@ impl TanaApp {
         })
         .detach();
 
-        let search_input = TextInput::new(cx, "Search AniList");
+        let search_input = TextInput::with_icon(cx, "Search AniList", assets::ICON_SEARCH);
         cx.subscribe_in(&search_input, window, |this, _, event: &InputEvent, _window, cx| {
             match event {
                 InputEvent::Changed(text) => this.search_changed(text.clone(), cx),
@@ -189,7 +193,7 @@ impl TanaApp {
             settings_loaded: false,
             status: SyncStatus::default(),
             route: Route::Shelf,
-            sheet: None,
+            sheet_open: false,
             filter,
             filter_text: String::new(),
             list_state: new_list_state(0),
@@ -205,8 +209,13 @@ impl TanaApp {
             show_images: None,
             banners: HashMap::new(),
             synopsis_open: false,
-            sheet_scroll: ScrollHandle::new(),
+            show_panel: false,
+            numbers_open: false,
+            panel_scroll: ScrollHandle::new(),
             scroll_to_folder: false,
+            episodes_menu: false,
+            episodes_menu_closed_at: None,
+            sheet_scroll: ScrollHandle::new(),
             search_input,
             search_results: None,
             search_gen: 0,
@@ -231,13 +240,13 @@ impl TanaApp {
                     trace::mark("first shelf event");
                 }
                 self.shelf = shelf;
-                // A show that disappeared (folder removed) closes its page and sheet.
+                // A show that disappeared (folder removed) closes its page and panel.
                 if let Route::Show(key) = &self.route
                     && self.show(key).is_none()
                 {
                     self.route = Route::Shelf;
                     self.show_images = None;
-                    self.sheet = None;
+                    self.show_panel = false;
                 }
                 #[cfg(debug_assertions)]
                 self.debug_boot(cx);
@@ -287,11 +296,18 @@ impl TanaApp {
             // The same, with the card's gear menu open.
             "menu" => self.menu = self.first_card(),
             "show" => self.open_show(&show, cx),
-            "show-settings" => self.open_show_settings(&show, cx),
+            // The show page with its settings panel docked.
+            "show-panel" => self.open_show_settings(&show, cx),
+            // The same, scrolled to the folder row (what "Link folder" does).
             "show-folder" => self.open_folder_settings(&show, cx),
-            "show-page-settings" => {
-                self.open_show(&show, cx);
+            // The same, with the episode numbers expanded.
+            "show-numbers" => {
                 self.open_show_settings(&show, cx);
+                self.numbers_open = true;
+            }
+            "episodes-menu" => {
+                self.open_show(&show, cx);
+                self.episodes_menu = true;
             }
             "show-search" => {
                 self.open_show_settings(&show, cx);
@@ -338,6 +354,8 @@ impl TanaApp {
             self.engine.send(Command::WantBanner { media_id });
         }
         self.synopsis_open = false;
+        self.show_panel = false;
+        self.episodes_menu = false;
         self.route = Route::Show(key.clone());
         cx.notify();
     }
@@ -345,6 +363,8 @@ impl TanaApp {
     pub(crate) fn back_to_shelf(&mut self, cx: &mut Context<Self>) {
         self.route = Route::Shelf;
         self.show_images = None;
+        self.show_panel = false;
+        self.episodes_menu = false;
         cx.notify();
     }
 
@@ -379,28 +399,45 @@ impl TanaApp {
         }
     }
 
+    /// "Show settings" (the card menu, the show page's gear): the show page with the settings
+    /// panel docked beside the episodes.
     pub(crate) fn open_show_settings(&mut self, key: &ShowKey, cx: &mut Context<Self>) {
+        self.open_show(key, cx);
+        self.show_panel = true;
         self.search_input.update(cx, |i, cx| i.set_text("", cx));
         self.search_results = None;
         self.scroll_to_folder = false;
-        self.sheet = Some(Sheet::Show(key.clone()));
+        // The episode numbers show up front only when something is set or detected.
+        self.numbers_open = self.show(key).is_some_and(|s| s.offset != 0 || s.offset_manual);
         cx.notify();
     }
 
+    /// "Link folder" on a greyed card: the same, scrolled to the folder row.
     pub(crate) fn open_folder_settings(&mut self, key: &ShowKey, cx: &mut Context<Self>) {
         self.open_show_settings(key, cx);
         self.scroll_to_folder = true;
     }
 
+    /// The show page's gear: opens or closes the panel.
+    pub(crate) fn toggle_show_panel(&mut self, key: &ShowKey, cx: &mut Context<Self>) {
+        if self.show_panel {
+            self.show_panel = false;
+            cx.notify();
+        } else {
+            self.open_show_settings(key, cx);
+        }
+    }
+
     pub(crate) fn open_app_settings(&mut self, cx: &mut Context<Self>) {
+        // Players are looked for when the sheet opens, not at startup.
         self.engine.send(Command::DetectPlayers);
-        self.sheet = Some(Sheet::App);
+        self.sheet_open = true;
         cx.notify();
     }
 
     pub(crate) fn close_sheet(&mut self, cx: &mut Context<Self>) {
         self.commit_username(self.user_input.read(cx).text().to_string(), cx);
-        if self.sheet.take().is_some() {
+        if std::mem::take(&mut self.sheet_open) {
             cx.notify();
         }
     }
@@ -503,9 +540,14 @@ impl TanaApp {
     fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
         if self.menu.take().is_some() {
             cx.notify();
-        } else if self.sheet.is_some() {
+        } else if std::mem::take(&mut self.episodes_menu) {
+            cx.notify();
+        } else if self.sheet_open {
             self.close_sheet(cx);
             window.focus(&self.focus);
+        } else if std::mem::take(&mut self.show_panel) {
+            window.focus(&self.focus);
+            cx.notify();
         } else if matches!(self.route, Route::Show(_)) {
             self.back_to_shelf(cx);
             window.focus(&self.focus);
@@ -778,10 +820,10 @@ impl Render for TanaApp {
             }
         };
 
-        let sheet_view = self.sheet_title().map(|title| {
+        let sheet_view = self.sheet_open.then(|| {
             let this = cx.entity().downgrade();
-            let body = self.sheet_body(cx);
-            sheet(title, body, self.sheet_scroll.clone(), move |_window, cx| {
+            let body = self.app_sheet_body(cx);
+            sheet("Settings", body, self.sheet_scroll.clone(), move |_window, cx| {
                 this.update(cx, |app, cx| app.close_sheet(cx)).ok();
             })
         });
