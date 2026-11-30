@@ -297,6 +297,19 @@ impl Show {
         self.folder.is_none() && self.list_status.is_some_and(ListStatus::is_watching)
     }
 
+    /// Something is left to watch, like goanime's `!CaughtUp()`: an aired episode past the
+    /// progress (whether downloaded or not), or a downloaded one when AniList's count is unknown.
+    pub fn is_behind(&self) -> bool {
+        let aired = self.media.as_ref().and_then(Media::aired_episodes);
+        aired.is_some_and(|aired| self.progress < aired) || self.next_episode.is_some()
+    }
+
+    /// The first aired episode after the progress when it is not downloaded: the show is behind
+    /// but has nothing to play.
+    pub fn next_missing(&self) -> Option<u32> {
+        (self.is_behind() && self.next_episode.is_none()).then_some(self.progress + 1)
+    }
+
     /// The file to play for an episode.
     pub fn best_file(&self, ep: u32) -> Option<&VideoFile> {
         self.episodes.iter().find(|e| e.number == ep).and_then(|e| e.files.first())
@@ -317,7 +330,7 @@ pub struct Shelf {
 /// The sections of the one shelf, in the order they are shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShelfSection {
-    /// A downloaded episode waits to be watched.
+    /// An aired episode waits to be watched (downloaded or not).
     UpNext,
     /// Caught up with what is downloaded.
     UpToDate,
@@ -362,15 +375,14 @@ impl Shelf {
                 2
             } else if has_list && !show.list_status.is_some_and(ListStatus::is_watching) {
                 3
-            } else if show.next_episode.is_some() {
+            } else if show.is_behind() {
                 0
             } else {
                 1
             };
             buckets[bucket].push(ix);
         }
-        let now = crate::model::now();
-        let by_goanime = |a: &usize, b: &usize| goanime_order(&self.shows[*a], &self.shows[*b], now);
+        let by_goanime = |a: &usize, b: &usize| goanime_order(&self.shows[*a], &self.shows[*b]);
         for bucket in &mut buckets[..3] {
             bucket.sort_by(by_goanime);
         }
@@ -386,25 +398,20 @@ impl Shelf {
 }
 
 /// Whether there is nothing left to watch, like goanime's `CaughtUp` (progress >= next episode - 1).
-/// A show whose aired count is unknown counts as caught up, as an unknown next episode does there.
-/// A folder's `next_episode` also covers downloaded files, so it decides when there is one.
+/// It goes by the episodes AniList says have aired, not by the files: an aired episode that is not
+/// downloaded yet is still something to watch.
 fn caught_up(show: &Show) -> bool {
-    if show.folder.is_some() {
-        return show.next_episode.is_none();
-    }
-    show.media.as_ref().and_then(Media::aired_episodes).is_none_or(|aired| show.progress >= aired)
+    !show.is_behind()
 }
 
 /// goanime's `SortEntries`, used by every bucket but "Not on your list":
 /// 1. Shows with something to watch first, the most recently touched (`last_watched_at`) first.
 ///    When neither was ever touched, the newest file stands in.
-/// 2. Then caught-up shows, the soonest next airing first and unknown (or stale) airing times
+/// 2. Then caught-up shows, the soonest next airing first and unknown airing times
 ///    last.
 /// 3. Ties go to the more recently touched, then to the lowercased title.
-fn goanime_order(a: &Show, b: &Show, now: i64) -> Ordering {
-    let airs = |s: &Show| {
-        s.media.as_ref().and_then(|m| m.next_airing).map(|(_, at)| at).filter(|at| *at > now)
-    };
+fn goanime_order(a: &Show, b: &Show) -> Ordering {
+    let airs = |s: &Show| s.media.as_ref().and_then(|m| m.next_airing).map(|(_, at)| at);
     let (a_done, b_done) = (caught_up(a), caught_up(b));
     let airing = match (a_done && b_done, airs(a), airs(b)) {
         (true, Some(x), Some(y)) => x.cmp(&y),
@@ -1497,6 +1504,136 @@ mod tests {
             titles_in(&shelf, ShelfSection::NotDownloaded),
             ["Beta", "Zeta", "Blue Box Season 2", "Yomi no Tsugai", "Aoashi 2nd Season"]
         );
+    }
+
+    #[test]
+    fn an_aired_episode_not_downloaded_yet_counts_as_something_to_watch() {
+        // Seitokai ni mo Ana wa Aru!: 8 episodes aired; only 01 and 02 are on disk and watched,
+        // so episode 3 is aired and missing. goanime lists it with the shows that are behind.
+        let shelf = shelf_of(
+            vec![
+                (
+                    "Seitokai ni mo Ana wa Aru!",
+                    airing(media(1, "Seitokai ni mo Ana wa Aru!", None), Some((9, SOON))),
+                    entry(1, ListStatus::Current, 2, 100),
+                ),
+                (
+                    "Yomi no Tsugai",
+                    airing(media(2, "Yomi no Tsugai", None), Some((3, SOON))),
+                    entry(2, ListStatus::Current, 2, 900),
+                ),
+            ],
+            vec![],
+        );
+        assert_eq!(titles_in(&shelf, ShelfSection::UpNext), ["Seitokai ni mo Ana wa Aru!"]);
+        assert_eq!(titles_in(&shelf, ShelfSection::UpToDate), ["Yomi no Tsugai"]);
+        let seitokai = &shelf.shows[0];
+        assert_eq!(seitokai.next_episode, None);
+        assert_eq!(seitokai.next_missing(), Some(3));
+        assert_eq!(shelf.shows[1].next_missing(), None);
+    }
+
+    #[test]
+    fn a_show_behind_on_aired_episodes_sorts_before_a_caught_up_one_updated_later() {
+        let shelf = shelf_of(
+            vec![
+                (
+                    "Blue Box Season 2",
+                    airing(media(1, "Blue Box Season 2", None), Some((5, SOON))),
+                    entry(1, ListStatus::Current, 2, 100),
+                ),
+                (
+                    "Aoashi 2nd Season",
+                    airing(media(2, "Aoashi 2nd Season", None), Some((3, SOON))),
+                    entry(2, ListStatus::Current, 2, 900),
+                ),
+            ],
+            vec![],
+        );
+        assert_eq!(titles_in(&shelf, ShelfSection::UpNext), ["Blue Box Season 2"]);
+        assert_eq!(titles_in(&shelf, ShelfSection::UpToDate), ["Aoashi 2nd Season"]);
+    }
+
+    /// Shelf order against goanime's, on real data, with no network.
+    ///
+    /// `TANA_GOANIME_CACHE` is goanime's cache.json (its `ANILIST` snapshot becomes tana's cache),
+    /// `TANA_TEST_LIBRARY` the library folder. With `TANA_GOANIME_ORDER` (a file whose lines are
+    /// `position<TAB>media id<TAB>title`, goanime's `Filter(entries, false)`), the relative order
+    /// of the folder shows and of the Not downloaded ones must equal goanime's. Run:
+    /// `TANA_GOANIME_CACHE=.. TANA_TEST_LIBRARY=.. [TANA_GOANIME_ORDER=..] cargo test -p tana-core
+    /// -- --ignored --nocapture shelf_order_matches_goanime`. (Not named `real_`, so the
+    /// `real_` runs do not need these variables.)
+    #[test]
+    #[ignore]
+    fn shelf_order_matches_goanime_cache() {
+        let var = |name: &str| std::env::var_os(name).unwrap_or_else(|| panic!("set {name}"));
+        let snapshot: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(var("TANA_GOANIME_CACHE")).unwrap()).unwrap();
+        let mut cache = Cache::default();
+        for e in snapshot["ANILIST"]["entries"].as_array().unwrap() {
+            let id = e["anilistId"].as_i64().unwrap() as i32;
+            let text = |k: &str| e[k].as_str().filter(|s| !s.is_empty()).map(String::from);
+            let num = |k: &str| e[k].as_i64().unwrap_or(0);
+            let (next, at) = (num("nextEpisode") as u32, num("airingAt"));
+            let mut m = media(id, e["title"].as_str().unwrap(), e["english"].as_str());
+            m.title_native = text("native");
+            m.synonyms = e["synonyms"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            m.format = text("format");
+            m.status = text("status");
+            m.season = text("season");
+            m.season_year = Some(num("seasonYear") as i32).filter(|y| *y > 0);
+            m.episodes = Some(num("episodes") as u32).filter(|n| *n > 0);
+            // goanime keeps the next episode and its air time; a finished show has neither.
+            m.next_airing = (next > 0 && at > 0).then_some((next, at));
+            cache.media.insert(id, m);
+            cache.list.push(ListEntry {
+                media_id: id,
+                // goanime says WATCHING where AniList says CURRENT.
+                status: match e["listStatus"].as_str().unwrap() {
+                    "WATCHING" => ListStatus::Current,
+                    other => ListStatus::parse(other).unwrap(),
+                },
+                progress: num("progress") as u32,
+                updated_at: num("updatedAt"),
+            });
+        }
+        cache.list_user = "me".into();
+        let mut user = user_with_list("me");
+        let scans = crate::scan::scan_library(&[PathBuf::from(var("TANA_TEST_LIBRARY"))]);
+        match_locally(&scans, &cache, &mut user);
+        let shelf = build_shelf(&scans, &cache, &user, 0);
+
+        // (section, media id, title, has a folder), for the Watching and Repeating entries.
+        let mut tana = Vec::new();
+        for (section, ix) in shelf.sections() {
+            for i in ix {
+                let show = &shelf.shows[i];
+                if let (ShowKey::Media(id), Some(s)) = (&show.key, show.list_status) {
+                    if s.is_watching() {
+                        tana.push((section, *id, show.title.clone(), show.folder.is_some()));
+                    }
+                }
+            }
+        }
+        for (pos, (section, id, title, _)) in tana.iter().enumerate() {
+            println!("{:>2}  {:<14} {id:>7}  {title}", pos + 1, section.title());
+        }
+
+        let Some(path) = std::env::var_os("TANA_GOANIME_ORDER") else { return };
+        let goanime: Vec<i32> = std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|l| l.split('\t').nth(1).unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(goanime.len(), tana.len(), "every Watching entry is on the shelf");
+        for with_folder in [true, false] {
+            let tana_ids: Vec<i32> = tana.iter().filter(|t| t.3 == with_folder).map(|t| t.1).collect();
+            let goanime_ids: Vec<i32> = goanime.iter().copied().filter(|id| tana_ids.contains(id)).collect();
+            assert_eq!(tana_ids, goanime_ids, "relative order (with a folder: {with_folder})");
+        }
     }
 
     #[test]

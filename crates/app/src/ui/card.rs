@@ -74,6 +74,9 @@ fn next_action(show: &Show) -> String {
             n => format!("Episode {ep} next, {n} ready"),
         };
     }
+    if let Some(ep) = show.next_missing() {
+        return format!("Episode {ep} not downloaded");
+    }
     if let Some((ep, at)) = show.media.as_ref().and_then(|m| m.next_airing) {
         let secs = at - tana_core::model::now();
         if secs > 0 {
