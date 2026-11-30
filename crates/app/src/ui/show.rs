@@ -261,7 +261,10 @@ impl TanaApp {
                 let key = key.clone();
                 button_primary("play", format!("Play episode {episode}"), Some(ICON_PLAY))
                     .h(px(40.))
-                    .px(px(18.))
+                    // The triangle's box has 4 px of air at its left: less padding there makes
+                    // the visible left and right margins equal.
+                    .pl(px(14.))
+                    .pr(px(18.))
                     .bg(accent)
                     .on_click(cx.listener(move |app, _, _, _| {
                         app.engine.send(Command::Play { key: key.clone(), episode });

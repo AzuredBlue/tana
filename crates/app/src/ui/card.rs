@@ -353,12 +353,9 @@ pub fn poster_card(
                         .shadow(on_art_shadow())
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::button_on_art_hover()))
-                        // Nudged right 2 px: a triangle's weight sits left of its box centre.
-                        .child(
-                            div().pl(px(4.)).child(
-                                svg().path(ICON_PLAY).size(px(24.)).text_color(theme::washi()),
-                            ),
-                        ),
+                        // No nudge: play.svg already sits its triangle's centroid on the centre
+                        // of its box (the box is off to the left of the triangle's bounds).
+                        .child(svg().path(ICON_PLAY).size(px(24.)).text_color(theme::washi())),
                 ),
             );
         }
