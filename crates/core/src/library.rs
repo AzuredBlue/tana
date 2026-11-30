@@ -21,15 +21,21 @@ pub fn link_key(path: &Path) -> String {
 // ---------------------------------------------------------------------------------------------
 
 /// The names a folder goes by: its own, then the titles of its first one or two episodes.
+/// A file title that names no season or year takes the folder's ("Frieren Season 2" holding
+/// "Sousou no Frieren - 01" is season 2, not season 1).
 pub fn folder_name_keys(folder: &FolderScan) -> Vec<TitleKey> {
-    let mut keys = vec![title_key(&folder.name)];
+    let folder_key = title_key(&folder.name);
+    let (season, year) = (folder_key.season, folder_key.year);
+    let mut keys = vec![folder_key];
     let from_files = folder
         .files
         .iter()
         .filter(|f| !f.in_subfolder && !f.parsed.extra && !f.parsed.title.is_empty())
         .take(2);
     for file in from_files {
-        let key = title_key(&file.parsed.title);
+        let mut key = title_key(&file.parsed.title);
+        key.season = key.season.or(season);
+        key.year = key.year.or(year);
         if !keys.contains(&key) {
             keys.push(key);
         }
@@ -553,6 +559,23 @@ mod tests {
         let todo = match_locally(&[f.clone()], &cache, &mut user);
         assert_eq!(linked(&user, &f), None);
         assert_eq!(todo, vec![f.path.clone()]);
+    }
+
+    #[test]
+    fn folder_season_applies_to_file_titles_without_one() {
+        // The files carry no season, so on their own they fit season 1 exactly.
+        let f = folder(
+            "Frieren Season 2",
+            &[("[SubsPlease] Sousou no Frieren - 01 (1080p) [ABCDEF12].mkv", 1)],
+        );
+        let cache = all_listed(vec![
+            media(1, "Sousou no Frieren", Some("Frieren: Beyond Journey's End")),
+            media(2, "Sousou no Frieren 2nd Season", Some("Frieren: Beyond Journey's End Season 2")),
+        ]);
+        let mut user = UserData::default();
+        let todo = match_locally(&[f.clone()], &cache, &mut user);
+        assert!(todo.is_empty());
+        assert_eq!(linked(&user, &f), Some(2));
     }
 
     #[test]
