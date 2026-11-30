@@ -173,7 +173,7 @@ impl TanaApp {
             cx.subscribe_in(input, window, move |this, _, event: &InputEvent, _window, cx| {
                 match event {
                     InputEvent::Submitted(text) => this.commit_username(text.clone(), cx),
-                        InputEvent::Changed(_) => {}
+                    InputEvent::Changed(_) => {}
                 }
             })
             .detach();
