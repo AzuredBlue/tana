@@ -1098,8 +1098,8 @@ impl Engine {
 
     fn queue_image(&mut self, media: &Media, kind: ImageKind) {
         let url = match kind {
-            ImageKind::Poster => &media.cover_url,
-            ImageKind::Banner => &media.banner_url,
+            ImageKind::Poster => images::poster_source(media, self.poster_width),
+            ImageKind::Banner => media.banner_url.as_deref(),
         };
         if url.is_none() {
             return;

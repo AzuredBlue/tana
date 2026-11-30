@@ -374,6 +374,7 @@ fn parse_media(v: &Value) -> Option<Media> {
         season_year: v["seasonYear"].as_i64().map(|n| n as i32),
         start_year: v["startDate"]["year"].as_i64().map(|n| n as i32),
         cover_url: text(&v["coverImage"]["extraLarge"]).or_else(|| text(&v["coverImage"]["large"])),
+        cover_large: text(&v["coverImage"]["large"]),
         cover_color: text(&v["coverImage"]["color"]),
         banner_url: text(&v["bannerImage"]),
         description: v["description"].as_str().map(clean_description).filter(|s| !s.is_empty()),
@@ -471,6 +472,7 @@ mod tests {
         assert_eq!(m.duration, Some(24));
         assert_eq!(m.start_year, Some(2023));
         assert_eq!(m.cover_url.as_deref(), Some("https://s4.anilist.co/x.jpg"));
+        assert_eq!(m.cover_large.as_deref(), Some("https://s4.anilist.co/l.jpg"));
         assert_eq!(m.cover_color.as_deref(), Some("#e4a15d"));
         assert_eq!(m.banner_url, None);
         assert_eq!(m.next_airing, Some((29, 1700000000)));

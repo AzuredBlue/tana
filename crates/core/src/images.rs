@@ -21,6 +21,16 @@ pub const POSTER_WIDTH: u32 = 240;
 const POSTER_SOURCE_WIDTH: u32 = 440;
 pub const BANNER_MAX_WIDTH: u32 = 1600;
 
+/// Up to this poster width (scale 1.1) AniList's `large` cover (230 px) is sharp enough; above
+/// it the extra-large one (460 px) is fetched.
+const LARGE_COVER_MAX_WIDTH: u32 = 264;
+
+/// The cover to download for a poster `width` pixels wide.
+pub fn poster_source(media: &Media, width: u32) -> Option<&str> {
+    let (large, extra) = (media.cover_large.as_deref(), media.cover_url.as_deref());
+    if width <= LARGE_COVER_MAX_WIDTH { large.or(extra) } else { extra.or(large) }
+}
+
 /// Poster width for a display scale factor (2.0 on a HiDPI screen).
 pub fn poster_width_for_scale(scale: f32) -> u32 {
     ((POSTER_WIDTH as f32 * scale.clamp(1.0, 2.0)).round() as u32).max(POSTER_WIDTH)
@@ -90,11 +100,11 @@ pub fn ensure_poster(
                 write_atomic(&path, &jpeg)?;
                 return Ok(Some(path));
             }
-            PosterFit::TooSmall if media.cover_url.is_none() => return Ok(Some(path)),
+            PosterFit::TooSmall if poster_source(media, width).is_none() => return Ok(Some(path)),
             PosterFit::TooSmall => {}
         }
     }
-    ensure(agent, media.id, media.cover_url.as_deref(), dir, width, false, true, true)
+    ensure(agent, media.id, poster_source(media, width), dir, width, false, true, true)
 }
 
 /// Same for the banner, 1600 px wide at most (never enlarged).
@@ -230,6 +240,22 @@ mod tests {
         assert_eq!(poster_width_for_scale(1.5), 360);
         assert_eq!(poster_width_for_scale(2.0), 480);
         assert_eq!(poster_width_for_scale(0.5), 240);
+    }
+
+    #[test]
+    fn the_large_cover_serves_a_1x_screen_and_the_extra_large_one_the_rest() {
+        let both = Media {
+            cover_url: Some("xl".into()),
+            cover_large: Some("l".into()),
+            ..Default::default()
+        };
+        assert_eq!(poster_source(&both, poster_width_for_scale(1.0)), Some("l"));
+        assert_eq!(poster_source(&both, poster_width_for_scale(1.1)), Some("l"));
+        assert_eq!(poster_source(&both, poster_width_for_scale(1.5)), Some("xl"));
+        // An old cache has only the extra-large URL.
+        let old = Media { cover_url: Some("xl".into()), ..Default::default() };
+        assert_eq!(poster_source(&old, POSTER_WIDTH), Some("xl"));
+        assert_eq!(poster_source(&Media::default(), POSTER_WIDTH), None);
     }
 
     #[test]

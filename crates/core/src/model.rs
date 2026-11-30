@@ -24,6 +24,10 @@ pub struct Media {
     pub season_year: Option<i32>,
     pub start_year: Option<i32>,
     pub cover_url: Option<String>,
+    /// AniList's `large` cover (about 230 px wide): enough for a 1x screen, and a fifth of the
+    /// download and decode of `cover_url`.
+    #[serde(default)]
+    pub cover_large: Option<String>,
     /// AniList's dominant cover colour, `#rrggbb`.
     pub cover_color: Option<String>,
     pub banner_url: Option<String>,
