@@ -29,7 +29,6 @@ const EMIT_GAP: Duration = Duration::from_millis(250);
 /// Wait after a change before saving.
 const SAVE_DELAY: Duration = Duration::from_secs(1);
 const FULL_SYNC_EVERY: i64 = 24 * 3600;
-const BACKGROUND_SYNC_SECS: i64 = 30 * 60;
 const FOCUS_STALE_SECS: i64 = 120;
 const MEDIA_REFRESH_EVERY: i64 = 3600;
 
@@ -256,6 +255,16 @@ fn second_query(folder: &FolderScan) -> Option<String> {
 
 fn retry_delay(fails: u32) -> i64 {
     (60i64 << fails.min(4)).min(900)
+}
+
+/// When the next automatic list sync is due (epoch seconds). AniList is only polled while the
+/// window is focused: unfocused, nothing is scheduled (focusing again syncs if the last one is
+/// stale). A pending retry counts as a sync.
+fn next_sync_due(has_user: bool, focused: bool, retry: Option<i64>, last: i64, sync_minutes: u32) -> Option<i64> {
+    if !has_user || !focused {
+        return None;
+    }
+    retry.or(Some(last + i64::from(sync_minutes.max(1)) * 60))
 }
 
 fn secs_until(t: i64, now_s: i64) -> Duration {
@@ -713,23 +722,14 @@ impl Engine {
 
     // ---- AniList: list sync ----
 
-    fn interval_secs(&self) -> i64 {
-        if self.focused {
-            i64::from(self.user.settings.sync_minutes.max(1)) * 60
-        } else {
-            BACKGROUND_SYNC_SECS
-        }
-    }
-
     fn reschedule_sync(&mut self) {
-        self.sync_due = if self.user.settings.anilist_user.trim().is_empty() {
-            None
-        } else if let Some(retry) = self.sync_retry {
-            Some(retry)
-        } else {
-            let base = self.last_attempt.unwrap_or(self.cache.list_synced_at);
-            Some(base + self.interval_secs())
-        };
+        self.sync_due = next_sync_due(
+            !self.user.settings.anilist_user.trim().is_empty(),
+            self.focused,
+            self.sync_retry,
+            self.last_attempt.unwrap_or(self.cache.list_synced_at),
+            self.user.settings.sync_minutes,
+        );
     }
 
     /// Records a failed call and returns when to try again (none for errors only the user can fix).
@@ -1366,6 +1366,18 @@ mod tests {
             user.links[&library::link_key(&folder)].clone()
         };
         assert!(link.manual && link.media_id.is_none());
+    }
+
+    #[test]
+    fn sync_is_scheduled_only_while_focused() {
+        // Focused: last sync + interval, or the retry when one is pending.
+        assert_eq!(next_sync_due(true, true, None, 1000, 5), Some(1300));
+        assert_eq!(next_sync_due(true, true, Some(1100), 1000, 5), Some(1100));
+        assert_eq!(next_sync_due(true, true, None, 1000, 0), Some(1060));
+        // Unfocused or no username: nothing, not even a retry.
+        assert_eq!(next_sync_due(true, false, None, 1000, 5), None);
+        assert_eq!(next_sync_due(true, false, Some(1100), 1000, 5), None);
+        assert_eq!(next_sync_due(false, true, None, 1000, 5), None);
     }
 
     #[test]
