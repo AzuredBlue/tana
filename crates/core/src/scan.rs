@@ -108,42 +108,79 @@ fn make_scan(path: PathBuf, name: String, mut files: Vec<VideoFile>) -> FolderSc
     FolderScan { path, name, files, modified }
 }
 
-/// Scans every library folder. Children that are hidden or hold no videos are skipped.
+/// How many folders deep a library is searched for shows (a category, a pack, a season).
+const MAX_NEST: usize = 4;
+
+/// Scans every library folder, sorted by path. Folders that are hidden or hold no videos are
+/// skipped.
+///
+/// - A folder with videos of its own is a show; videos in its subfolders are extras.
+/// - A folder with none gives one show per subfolder with videos ("Pack / Season 2"), however
+///   deep (`Series/Fire Force S01-S02/Fire Force S02/`).
+/// - A video that is no episode of anything, because it sits loose in a library folder or among
+///   unrelated films (`Movies/`), is a show of its own: a film. The show's path is the file.
 pub fn scan_library(roots: &[PathBuf]) -> Vec<FolderScan> {
     let mut out = Vec::new();
     for root in roots {
-        scan_root_shows(root, &mut out);
+        let mut found = Vec::new();
+        let mut loose = Vec::new();
+        collect_videos(root, false, 0, false, &mut loose);
+        found.extend(loose.into_iter().map(film_scan));
+        for child in subdirs(root) {
+            scan_dir(&child, name_of(&child), 1, &mut found);
+        }
+        found.sort_by(|a, b| a.path.cmp(&b.path));
+        out.extend(found);
     }
     out
 }
 
-/// All videos of a show folder: its own, then those in its subfolders as extras.
-fn show_files(dir: &Path) -> Vec<VideoFile> {
-    let mut files = Vec::new();
-    collect_videos(dir, true, 0, false, &mut files);
-    files
+/// A video that is a show by itself.
+fn film_scan(file: VideoFile) -> FolderScan {
+    let name = file.path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let path = file.path.clone();
+    make_scan(path, name, vec![file])
 }
 
-fn scan_root_shows(root: &Path, out: &mut Vec<FolderScan>) {
-    for child in subdirs(root) {
-        let name = name_of(&child);
-        let files = show_files(&child);
-        if files.is_empty() {
-            continue;
-        }
-        if files.iter().any(|f| !f.in_subfolder) {
-            out.push(make_scan(child, name, files));
-            continue;
-        }
-        // No videos directly in the folder: each subfolder with videos is a show.
-        for sub in subdirs(&child) {
-            let files = show_files(&sub);
-            if !files.is_empty() {
+/// Two or more videos with no episode numbers and different titles: unrelated films, not the
+/// episodes of one show.
+fn unrelated_films(direct: &[VideoFile]) -> bool {
+    if direct.len() < 2 || direct.iter().any(|f| f.parsed.episode.is_some() || f.parsed.extra) {
+        return false;
+    }
+    let mut titles: Vec<String> = direct.iter().map(|f| crate::matcher::simplify(&f.parsed.title)).collect();
+    titles.sort();
+    titles.dedup();
+    titles.len() >= 2
+}
+
+fn scan_dir(dir: &Path, name: String, depth: usize, out: &mut Vec<FolderScan>) {
+    let mut files = Vec::new();
+    collect_videos(dir, false, 0, false, &mut files);
+    if files.is_empty() {
+        // A pack or a category: its subfolders are the shows.
+        if depth < MAX_NEST {
+            for sub in subdirs(dir) {
                 let display = format!("{name} / {}", name_of(&sub));
-                out.push(make_scan(sub, display, files));
+                scan_dir(&sub, display, depth + 1, out);
             }
         }
+        return;
     }
+    if unrelated_films(&files) {
+        out.extend(files.into_iter().map(film_scan));
+        if depth < MAX_NEST {
+            for sub in subdirs(dir) {
+                scan_dir(&sub, name_of(&sub), depth + 1, out);
+            }
+        }
+        return;
+    }
+    // A show folder: what is in its subfolders is extra.
+    for sub in subdirs(dir) {
+        collect_videos(&sub, true, 1, true, &mut files);
+    }
+    out.push(make_scan(dir.to_path_buf(), name, files));
 }
 
 #[cfg(test)]
@@ -217,6 +254,71 @@ mod tests {
         assert_eq!(scans[1].path, parent.join("Season 2"));
         assert_eq!(scans[1].files.len(), 2);
         assert!(scans[1].files[1].in_subfolder);
+    }
+
+    #[test]
+    fn a_folder_of_unrelated_films_is_one_show_per_film() {
+        let dir = TempDir::new();
+        let movies = dir.0.join("Movies");
+        touch(&movies.join("[RAI] The Garden of Words (BDRip 1080p Hi10 FLAC) [19F46A7A].mkv"), 5);
+        touch(&movies.join("[Okay-Subs] The Boy and the Heron (2023) (UHD BD 1108p) [CC33DF8A].mkv"), 6);
+        touch(&movies.join("Josee.the.Tiger.and.the.Fish.2020.1080p.BluRay.Opus2.0.H.265-LYS1TH3A").join(
+            "Josee.the.Tiger.and.the.Fish.2020.1080p.BluRay.Opus5.1.H.265-LYS1TH3A.mkv",
+        ), 7);
+        let scans = scan_library(&[dir.0.clone()]);
+        let names: Vec<_> = scans.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Josee.the.Tiger.and.the.Fish.2020.1080p.BluRay.Opus2.0.H.265-LYS1TH3A",
+                "[Okay-Subs] The Boy and the Heron (2023) (UHD BD 1108p) [CC33DF8A]",
+                "[RAI] The Garden of Words (BDRip 1080p Hi10 FLAC) [19F46A7A]",
+            ]
+        );
+        let heron = &scans[1];
+        assert_eq!(heron.path, movies.join("[Okay-Subs] The Boy and the Heron (2023) (UHD BD 1108p) [CC33DF8A].mkv"));
+        assert_eq!(heron.files.len(), 1);
+        assert!(!heron.files[0].in_subfolder);
+        assert_eq!(heron.files[0].size, 6);
+    }
+
+    #[test]
+    fn video_files_in_a_library_folder_are_films() {
+        let dir = TempDir::new();
+        touch(&dir.0.join("The Lord of the Rings The Two Towers (2002) Theatrical Cut [1080p x265 10bit FS76 Joy].mkv"), 1);
+        touch(&dir.0.join("Yomi no Tsugai").join("[SubsPlease] Yomi no Tsugai - 03 (1080p) [C212B7B5].mkv"), 1);
+        let scans = scan_library(&[dir.0.clone()]);
+        assert_eq!(scans.len(), 2);
+        assert!(scans[0].path.is_file());
+        assert_eq!(scans[0].files.len(), 1);
+        assert_eq!(scans[1].name, "Yomi no Tsugai");
+    }
+
+    #[test]
+    fn season_folders_two_levels_down_hold_their_own_episodes() {
+        let dir = TempDir::new();
+        let pack = dir.0.join("Series").join("Fire Force S01-S02 1080p Dual Audio BDRip 10 bits DD x265-EMBER");
+        let s2 = pack.join("Fire Force S02 1080p Dual Audio BDRip 10 bits DD x265-EMBER");
+        touch(&s2.join("Fire Force S02E01 1080p.mkv"), 1);
+        touch(&s2.join("Fire Force S02E02 1080p.mkv"), 1);
+        touch(&s2.join("Extras").join("Fire Force NCOP.mkv"), 1);
+        let scans = scan_library(&[dir.0.clone()]);
+        assert_eq!(scans.len(), 1);
+        assert_eq!(scans[0].path, s2);
+        assert_eq!(scans[0].files.iter().filter(|f| !f.in_subfolder).count(), 2);
+        assert!(scans[0].name.ends_with("Fire Force S02 1080p Dual Audio BDRip 10 bits DD x265-EMBER"));
+    }
+
+    #[test]
+    fn one_title_with_odd_numbering_stays_one_show() {
+        let dir = TempDir::new();
+        let show = dir.0.join("[Okay-Subs] Uma Musume Pretty Derby - BNW no Chikai (BD 1080p)");
+        for n in 1..=3 {
+            touch(&show.join(format!("[Okay-Subs] Uma Musume Pretty Derby - S00E0{n} (BD 1080p) [276A20D{n}].mkv")), 1);
+        }
+        let scans = scan_library(&[dir.0.clone()]);
+        assert_eq!(scans.len(), 1);
+        assert_eq!(scans[0].files.len(), 3);
     }
 
     #[test]
