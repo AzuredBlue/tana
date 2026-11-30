@@ -465,7 +465,8 @@ mod tests {
             std::env::var_os("TANA_TEST_LIBRARY").expect("set TANA_TEST_LIBRARY to an anime folder"),
         );
         let mut seen = 0;
-        for dir in std::fs::read_dir(root).unwrap().flatten() {
+        // Skip loose files at the top (Windows leaves a desktop.ini there).
+        for dir in std::fs::read_dir(root).unwrap().flatten().filter(|d| d.path().is_dir()) {
             let mut last = 0;
             let mut names: Vec<_> = std::fs::read_dir(dir.path())
                 .unwrap()
