@@ -572,6 +572,16 @@ impl TanaApp {
         });
     }
 
+    pub(crate) fn add_search_root(&mut self, cx: &mut Context<Self>) {
+        self.pick_path(true, cx, |app, path, cx| {
+            app.change_settings(cx, |s| {
+                if !s.search_roots.contains(&path) {
+                    s.search_roots.push(path);
+                }
+            });
+        });
+    }
+
     // ---- AniList search (show settings) ----
 
     fn search_changed(&mut self, text: String, cx: &mut Context<Self>) {

@@ -72,7 +72,7 @@ pub fn simplify(s: &str) -> String {
     out
 }
 
-pub fn title_key(title: &str) -> TitleKey {
+fn strip_title(title: &str) -> (String, Option<u32>, Option<i32>) {
     let mut year = None;
     let without_year = YEAR
         .replace_all(title, |caps: &regex::Captures| {
@@ -99,15 +99,22 @@ pub fn title_key(title: &str) -> TitleKey {
         })
         .into_owned();
 
-    let mut base = simplify(&without_season);
+    (simplify(&without_season), season.filter(|&s| s > 0), year)
+}
+
+pub fn title_key(title: &str) -> TitleKey {
+    let (mut base, season, year) = strip_title(title);
     if base.is_empty() {
         base = simplify(title);
     }
-    TitleKey {
-        base,
-        season: season.filter(|&s| s > 0),
-        year,
-    }
+    TitleKey { base, season, year }
+}
+
+/// Whether `title` carries no show name of its own once season and year markers are removed
+/// (for example `"Season 2"`, `"2nd Season"`, `"Part 2"`).
+pub fn is_season_only(title: &str) -> bool {
+    let (base, season, _) = strip_title(title);
+    base.is_empty() && season.is_some()
 }
 
 /// Sørensen–Dice over character bigrams, ignoring spaces; 1.0 for identical strings.

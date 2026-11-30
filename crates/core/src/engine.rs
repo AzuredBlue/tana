@@ -6,7 +6,7 @@
 //! Network work is done in small steps (one search batch per turn) and commands are always read
 //! first, so a slow or rate-limited AniList never blocks the UI's requests.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -296,6 +296,20 @@ fn min_opt(a: Option<Duration>, b: Duration) -> Option<Duration> {
     Some(a.map_or(b, |a| a.min(b)))
 }
 
+fn display_path(path: &Path) -> PathBuf {
+    let Ok(canon) = std::fs::canonicalize(path) else {
+        return path.to_path_buf();
+    };
+    #[cfg(windows)]
+    if let Some(s) = canon.to_str()
+        && let Some(rest) = s.strip_prefix(r"\\?\")
+        && rest.as_bytes().get(1) == Some(&b':')
+    {
+        return PathBuf::from(rest);
+    }
+    canon
+}
+
 struct Engine {
     on_event: Box<dyn Fn(Event) + Send>,
     tx: Sender<Msg>,
@@ -306,7 +320,10 @@ struct Engine {
 
     user: UserData,
     cache: Cache,
+    library_scans: Vec<FolderScan>,
     scans: Vec<FolderScan>,
+    search_dirs_cache: Option<Vec<scan::CandidateDir>>,
+    extra_scan_cache: HashMap<String, Vec<FolderScan>>,
     watcher: Option<LibraryWatcher>,
     shelf: Arc<Shelf>,
     focused: bool,
@@ -403,7 +420,10 @@ impl Engine {
             watch_enabled: watch,
             user,
             cache,
+            library_scans: Vec::new(),
             scans: Vec::new(),
+            search_dirs_cache: None,
+            extra_scan_cache: HashMap::new(),
             watcher: None,
             shelf: Arc::new(Shelf::default()),
             focused: true,
@@ -696,7 +716,16 @@ impl Engine {
     }
 
     fn link_manual(&mut self, folder: PathBuf, media_id: Option<i32>) {
-        let link = self.user.links.entry(library::link_key(&folder)).or_default();
+        let key = library::link_key(&folder);
+        if media_id.is_some()
+            && !self.library_scans.iter().any(|s| library::link_key(&s.path) == key)
+            && folder.is_dir()
+        {
+            let display = library::display_name_for_path(&folder);
+            let scanned = scan::scan_folder(&folder, display.as_deref());
+            self.extra_scan_cache.insert(key.clone(), scanned);
+        }
+        let link = self.user.links.entry(key).or_default();
         link.media_id = media_id;
         link.manual = true;
         link.searched = true;
@@ -713,6 +742,10 @@ impl Engine {
         if old.library_dirs != new.library_dirs {
             self.start_watcher();
             self.rescan_folders();
+        } else if old.search_roots != new.search_roots {
+            self.search_dirs_cache = None;
+            self.extra_scan_cache.clear();
+            self.rematch();
         }
         if old.anilist_user != new.anilist_user {
             self.cache.list.clear();
@@ -762,7 +795,9 @@ impl Engine {
 
     fn rescan_folders(&mut self) {
         self.scan_missed_dirs = !self.missing_dirs().is_empty();
-        self.scans = scan::scan_library(&self.user.settings.library_dirs);
+        self.library_scans = scan::scan_library(&self.user.settings.library_dirs);
+        self.search_dirs_cache = None;
+        self.extra_scan_cache.clear();
         self.rematch();
     }
 
@@ -777,7 +812,71 @@ impl Engine {
 
     fn relink(&mut self) {
         let before = self.user.links.clone();
-        let unmatched = library::match_locally(&self.scans, &self.cache, &mut self.user);
+        let mut scans = self.library_scans.clone();
+        let mut seen_paths: HashSet<String> =
+            scans.iter().map(|s| library::link_key(&s.path)).collect();
+
+        // Keep manually linked folders outside `library_dirs` scanned and eligible to claim media.
+        let manual_external: Vec<String> = self
+            .user
+            .links
+            .iter()
+            .filter(|(k, l)| {
+                l.manual
+                    && l.media_id.is_some_and(|id| self.cache.media.contains_key(&id))
+                    && !seen_paths.contains(*k)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in manual_external {
+            let scanned = self.extra_scan_cache.entry(key.clone()).or_insert_with(|| {
+                let path = display_path(Path::new(&key));
+                scan::scan_folder(&path, library::display_name_for_path(&path).as_deref())
+            });
+            for scan in scanned.iter() {
+                if library::link_key(&scan.path) == key && seen_paths.insert(key.clone()) {
+                    scans.push(scan.clone());
+                }
+            }
+        }
+
+        let unmatched = library::match_locally(&scans, &self.cache, &mut self.user);
+
+        // For watching list entries still missing a folder, walk the wider search roots by name.
+        let missing = library::missing_watching_media(&scans, &self.cache, &self.user);
+        if !missing.is_empty() {
+            let roots = library::effective_search_roots(&self.user.settings);
+            if !roots.is_empty() {
+                let candidates = self.search_dirs_cache.get_or_insert_with(|| {
+                    scan::list_candidate_dirs(&roots, &self.user.settings.library_dirs)
+                });
+                let proposals = library::rank_search_candidates(candidates, &missing, &self.user);
+                let mut taken = HashSet::new();
+                for p in proposals {
+                    if taken.contains(&p.media_id) {
+                        continue;
+                    }
+                    let key = library::link_key(&p.path);
+                    let scanned = self
+                        .extra_scan_cache
+                        .entry(key)
+                        .or_insert_with(|| scan::scan_folder(&p.path, p.display_name.as_deref()));
+                    for (scan, id) in library::accept_scanned_search_match(
+                        scanned,
+                        &missing,
+                        &taken,
+                        &mut self.user,
+                    ) {
+                        if seen_paths.insert(library::link_key(&scan.path)) {
+                            taken.insert(id);
+                            scans.push(scan);
+                        }
+                    }
+                }
+            }
+        }
+
+        self.scans = scans;
         let list_mode = !self.user.settings.anilist_user.trim().is_empty();
         self.search_queue = if list_mode { Vec::new() } else { unmatched };
         if self.user.links != before {
@@ -869,6 +968,7 @@ impl Engine {
                 self.on_ok(true);
                 self.emit_status();
                 if changed || full {
+                    self.search_dirs_cache = None;
                     self.fetch_missing();
                     self.rematch();
                 }
@@ -1573,5 +1673,154 @@ mod tests {
     #[test]
     fn query_simplifying() {
         assert_eq!(simplify_query("  Re:Zero – Season 2! "), "re zero season 2");
+    }
+
+    #[test]
+    fn search_roots_find_missing_list_show_and_never_add_unrelated_or_search_anilist() {
+        let tmp = TempDir::new();
+        let seasonal = tmp.0.join("Seasonal");
+        let series = tmp.0.join("Series");
+        std::fs::create_dir_all(seasonal.join("Frieren")).unwrap();
+        std::fs::write(
+            seasonal.join("Frieren").join("[SubsPlease] Frieren - 01 (1080p).mkv"),
+            b"abc",
+        )
+        .unwrap();
+
+        let nichijou_dir = series.join("Nichijou (2011) [BD 1080p]");
+        std::fs::create_dir_all(&nichijou_dir).unwrap();
+        std::fs::write(nichijou_dir.join("[Commie] Nichijou - 01 [BD 1080p].mkv"), b"abc").unwrap();
+
+        let unrelated_dir = series.join("Unrelated Old Show (2015) [1080p]");
+        std::fs::create_dir_all(&unrelated_dir).unwrap();
+        std::fs::write(unrelated_dir.join("Unrelated Old Show - 01.mkv"), b"abc").unwrap();
+
+        let fake = frieren_fake();
+        {
+            let mut s = fake.state.lock().unwrap();
+            let mut nichijou = media(20, "Nichijou");
+            nichijou.season_year = Some(2011);
+            s.media.insert(20, nichijou);
+            s.list.push(ListEntry {
+                media_id: 20,
+                status: ListStatus::Current,
+                progress: 0,
+                updated_at: 2000,
+            });
+        }
+
+        let dirs = Dirs::under(&tmp.0);
+        let mut data = UserData::default();
+        data.settings.library_dirs = vec![seasonal];
+        data.settings.anilist_user = "me".into();
+        store::save_user_to(&dirs.user_file, &data).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let mut config = Config::new(dirs, Box::new(fake.clone()));
+        config.watch = false;
+        config.fetch_image = Arc::new(|_, _, _, _| Ok(None));
+        let handle = spawn_with(config, move |e| {
+            let _ = tx.send(e);
+        });
+        let h = Harness { handle, rx, fake, lib: tmp.0.clone(), _tmp: tmp };
+
+        let shelf = h.wait_shelf(|s| {
+            s.shows.iter().any(|show| show.key == ShowKey::Media(20) && show.folder.is_some())
+        });
+        assert_eq!(h.searches(), 0, "search roots must not trigger AniList searches");
+        assert_eq!(shelf.shows.len(), 2);
+        assert!(shelf.unlinked_folders.is_empty());
+        assert!(
+            shelf
+                .sections()
+                .iter()
+                .all(|(sec, _)| *sec != library::ShelfSection::NotOnYourList && *sec != library::ShelfSection::NotDownloaded)
+        );
+        let nichijou_show = shelf.shows.iter().find(|s| s.key == ShowKey::Media(20)).unwrap();
+        assert_eq!(nichijou_show.episodes.len(), 1);
+
+        // Manual unlink moves Nichijou back to Not downloaded and does NOT put the folder in Not on your list.
+        h.handle.send(Command::Unlink { folder: nichijou_dir });
+        let shelf = h.wait_shelf(|s| {
+            s.shows.iter().any(|show| show.key == ShowKey::Media(20) && show.folder.is_none())
+        });
+        assert_eq!(shelf.shows.len(), 2);
+        assert!(shelf.unlinked_folders.is_empty());
+        assert!(
+            shelf
+                .sections()
+                .iter()
+                .any(|(sec, _)| *sec == library::ShelfSection::NotDownloaded)
+        );
+    }
+
+    #[test]
+    fn explicit_search_roots_override_parent_dir_default() {
+        let tmp = TempDir::new();
+        let seasonal = tmp.0.join("Torrents").join("Seasonal");
+        let default_series = tmp.0.join("Torrents").join("Series").join("Nichijou (2011) [BD 1080p]");
+        let custom_root = tmp.0.join("Archive");
+        let custom_nichijou = custom_root.join("Nichijou (2011) [BD 1080p]");
+
+        std::fs::create_dir_all(&seasonal).unwrap();
+        std::fs::create_dir_all(&default_series).unwrap();
+        std::fs::write(default_series.join("Nichijou - 01.mkv"), b"abc").unwrap();
+        std::fs::create_dir_all(&custom_nichijou).unwrap();
+        std::fs::write(custom_nichijou.join("Nichijou - 01.mkv"), b"abc").unwrap();
+        std::fs::write(custom_nichijou.join("Nichijou - 02.mkv"), b"abc").unwrap();
+
+        let fake = Fake::default();
+        {
+            let mut s = fake.state.lock().unwrap();
+            let mut nichijou = media(20, "Nichijou");
+            nichijou.season_year = Some(2011);
+            s.media.insert(20, nichijou);
+            s.list.push(ListEntry {
+                media_id: 20,
+                status: ListStatus::Current,
+                progress: 0,
+                updated_at: 2000,
+            });
+        }
+
+        let dirs = Dirs::under(&tmp.0);
+        let mut data = UserData::default();
+        data.settings.library_dirs = vec![seasonal.clone()];
+        data.settings.search_roots = vec![custom_root.clone()];
+        data.settings.anilist_user = "me".into();
+        store::save_user_to(&dirs.user_file, &data).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let mut config = Config::new(dirs, Box::new(fake.clone()));
+        config.watch = false;
+        config.fetch_image = Arc::new(|_, _, _, _| Ok(None));
+        let handle = spawn_with(config, move |e| {
+            let _ = tx.send(e);
+        });
+        let h = Harness { handle, rx, fake, lib: seasonal.clone(), _tmp: tmp };
+
+        let shelf = h.wait_shelf(|s| {
+            s.shows.iter().any(|show| show.key == ShowKey::Media(20) && show.folder.is_some())
+        });
+        let show = shelf.shows.iter().find(|s| s.key == ShowKey::Media(20)).unwrap();
+        assert_eq!(show.folder.as_ref().unwrap().path, custom_nichijou);
+        assert_eq!(show.episodes.len(), 2);
+
+        // Clearing search_roots switches back to the parent of `Seasonal` (`Torrents`).
+        h.handle.send(Command::UpdateSettings(Settings {
+            library_dirs: vec![seasonal],
+            search_roots: Vec::new(),
+            anilist_user: "me".into(),
+            ..Settings::default()
+        }));
+        let shelf = h.wait_shelf(|s| {
+            s.shows
+                .iter()
+                .find(|show| show.key == ShowKey::Media(20))
+                .and_then(|show| show.folder.as_ref())
+                .is_some_and(|f| f.path == default_series)
+        });
+        let show = shelf.shows.iter().find(|s| s.key == ShowKey::Media(20)).unwrap();
+        assert_eq!(show.episodes.len(), 1);
     }
 }

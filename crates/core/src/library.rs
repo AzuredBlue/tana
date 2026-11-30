@@ -8,9 +8,9 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::matcher::{ACCEPTABLE, CONFIDENT, TitleKey, best_match, score_media, title_key};
-use crate::model::{Cache, FolderLink, ListEntry, ListStatus, LocalProgress, Media, UserData};
-use crate::scan::{FolderScan, VideoFile};
+use crate::matcher::{ACCEPTABLE, CONFIDENT, TitleKey, best_match, is_season_only, score_media, title_key};
+use crate::model::{Cache, FolderLink, ListEntry, ListStatus, LocalProgress, Media, Settings, UserData};
+use crate::scan::{CandidateDir, FolderScan, VideoFile, dir_key};
 
 /// The key links are saved under: the folder's path. On Windows paths are case-insensitive and
 /// take both separators, so the key is lowercased with `\`.
@@ -215,6 +215,146 @@ pub fn apply_search_results(
         link.media_id = Some(id);
     }
     link.searched = true;
+}
+
+/// Search roots to walk for list shows that have no folder in `library_dirs`.
+/// Uses `settings.search_roots` when non-empty; otherwise the unique parent directory of each
+/// library folder.
+pub fn effective_search_roots(settings: &Settings) -> Vec<PathBuf> {
+    let raw: Vec<PathBuf> = if settings.search_roots.is_empty() {
+        settings.library_dirs.iter().filter_map(|d| d.parent().map(Path::to_path_buf)).collect()
+    } else {
+        settings.search_roots.clone()
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for root in raw {
+        if root.as_os_str().is_empty() {
+            continue;
+        }
+        if seen.insert(dir_key(&root)) {
+            out.push(root);
+        }
+    }
+    out
+}
+
+/// Watching (`CURRENT` or `REPEATING`) list media that have no folder in `scans`.
+pub fn missing_watching_media<'a>(
+    scans: &[FolderScan],
+    cache: &'a Cache,
+    user: &UserData,
+) -> Vec<&'a Media> {
+    let claimed: HashSet<i32> = scans
+        .iter()
+        .filter_map(|s| user.links.get(&link_key(&s.path)).and_then(|l| l.media_id))
+        .collect();
+    let mut seen = HashSet::new();
+    cache
+        .list
+        .iter()
+        .filter(|e| e.status.is_watching() && !claimed.contains(&e.media_id))
+        .filter_map(|e| cache.media.get(&e.media_id))
+        .filter(|m| seen.insert(m.id))
+        .collect()
+}
+
+/// Display name for a bare-season folder (`"Season 2"` -> `Some("Ao Ashi / Season 2")`).
+pub fn display_name_for_path(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_string_lossy();
+    if !is_season_only(&name) {
+        return None;
+    }
+    let parent = path.parent()?.file_name()?.to_string_lossy();
+    (!parent.is_empty()).then(|| format!("{parent} / {name}"))
+}
+
+fn candidate_display_name(dir: &CandidateDir) -> Option<String> {
+    if is_season_only(&dir.name) {
+        dir.parent_name.as_ref().map(|parent| format!("{parent} / {}", dir.name))
+    } else {
+        None
+    }
+}
+
+/// A directory under a search root whose name confidently matches a missing list entry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchMatch {
+    pub path: PathBuf,
+    pub display_name: Option<String>,
+    pub media_id: i32,
+    pub score: f64,
+    pub depth: usize,
+}
+
+/// Scores directory names from a search-root walk against `missing_media` using `CONFIDENT`
+/// matching, skipping directories with a manual link or unlink. Best matches come first.
+pub fn rank_search_candidates(
+    candidates: &[CandidateDir],
+    missing_media: &[&Media],
+    user: &UserData,
+) -> Vec<SearchMatch> {
+    if missing_media.is_empty() {
+        return Vec::new();
+    }
+    let mut proposals = Vec::new();
+    for dir in candidates {
+        if user.links.get(&link_key(&dir.path)).is_some_and(|l| l.manual) {
+            continue;
+        }
+        let display_name = candidate_display_name(dir);
+        let key_name = display_name.as_deref().unwrap_or(&dir.name);
+        let names = [title_key(key_name)];
+        if let Some((media, score)) = best_match(&names, missing_media.iter().copied(), CONFIDENT) {
+            proposals.push(SearchMatch {
+                path: dir.path.clone(),
+                display_name,
+                media_id: media.id,
+                score,
+                depth: dir.depth,
+            });
+        }
+    }
+    proposals.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.depth.cmp(&b.depth))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    proposals
+}
+
+/// Verifies scanned folders from a search-root candidate against `missing_media`, links the
+/// winning matches in `user.links` (preserving offsets and respecting manual links/unlinks), and
+/// returns the accepted `(FolderScan, media_id)` pairs.
+pub fn accept_scanned_search_match(
+    scanned: &[FolderScan],
+    missing_media: &[&Media],
+    taken: &HashSet<i32>,
+    user: &mut UserData,
+) -> Vec<(FolderScan, i32)> {
+    let mut accepted = Vec::new();
+    let mut local_taken = HashSet::new();
+    for scan in scanned {
+        let key = link_key(&scan.path);
+        if user.links.get(&key).is_some_and(|l| l.manual) {
+            continue;
+        }
+        let names = folder_name_keys(scan);
+        let Some((media, _)) = best_match(&names, missing_media.iter().copied(), CONFIDENT) else {
+            continue;
+        };
+        if taken.contains(&media.id) || !local_taken.insert(media.id) {
+            continue;
+        }
+        let link = user.links.entry(key).or_default();
+        if link.media_id != Some(media.id) {
+            link.media_id = Some(media.id);
+            link.searched = false;
+        }
+        accepted.push((scan.clone(), media.id));
+    }
+    accepted
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1643,5 +1783,133 @@ mod tests {
         let sections = shelf.sections();
         assert_eq!(sections.len(), 1);
         assert_ne!(sections[0].0, ShelfSection::NotOnYourList);
+    }
+
+    #[test]
+    fn effective_search_roots_default_to_library_parents_and_dedup() {
+        let mut settings = Settings::default();
+        settings.library_dirs = vec![
+            PathBuf::from("/torrents/Seasonal"),
+            PathBuf::from("/torrents/Movies"),
+        ];
+        assert_eq!(effective_search_roots(&settings), vec![PathBuf::from("/torrents")]);
+
+        settings.search_roots = vec![
+            PathBuf::from("/torrents/Series"),
+            PathBuf::from("/torrents/Series/"),
+        ];
+        assert_eq!(effective_search_roots(&settings), vec![PathBuf::from("/torrents/Series")]);
+    }
+
+    #[test]
+    fn search_roots_find_missing_watching_show_and_ignore_unrelated_folders() {
+        let tmp = crate::store::testutil::TempDir::new();
+        let seasonal = tmp.0.join("Seasonal");
+        let series = tmp.0.join("Series");
+
+        let frieren_dir = seasonal.join("Frieren");
+        std::fs::create_dir_all(&frieren_dir).unwrap();
+        std::fs::write(frieren_dir.join("[SubsPlease] Frieren - 01 (1080p).mkv"), b"x").unwrap();
+
+        let nichijou_dir = series.join("Nichijou (2011) [BD 1080p]");
+        std::fs::create_dir_all(&nichijou_dir).unwrap();
+        std::fs::write(nichijou_dir.join("[Commie] Nichijou - 01 [BD 1080p].mkv"), b"x").unwrap();
+        std::fs::write(nichijou_dir.join("[Commie] Nichijou - 02 [BD 1080p].mkv"), b"x").unwrap();
+
+        let steins_dir = series.join("Steins;Gate (2011) [BD 1080p]");
+        std::fs::create_dir_all(&steins_dir).unwrap();
+        std::fs::write(steins_dir.join("Steins;Gate - 01.mkv"), b"x").unwrap();
+
+        let unrelated_dir = series.join("Cowboy Bebop (1998) [BD 1080p]");
+        std::fs::create_dir_all(&unrelated_dir).unwrap();
+        std::fs::write(unrelated_dir.join("Cowboy Bebop - 01.mkv"), b"x").unwrap();
+
+        let mut frieren = media(10, "Sousou no Frieren", Some("Frieren"));
+        frieren.season_year = Some(2023);
+        let mut nichijou = media(20, "Nichijou", Some("Nichijou - My Ordinary Life"));
+        nichijou.season_year = Some(2011);
+        let mut steins = media(30, "Steins;Gate", Some("Steins;Gate"));
+        steins.season_year = Some(2011);
+
+        let mut cache = cache_with(
+            vec![frieren, nichijou, steins],
+            vec![
+                entry(10, ListStatus::Current, 0, 100),
+                entry(20, ListStatus::Current, 0, 200),
+                // Completed entries are NOT missing watching shows and must not go to NotOnYourList.
+                entry(30, ListStatus::Completed, 24, 50),
+            ],
+        );
+        cache.list_user = "me".into();
+
+        let mut user = user_with_list("me");
+        user.settings.library_dirs = vec![seasonal.clone()];
+
+        let mut scans = crate::scan::scan_library(&user.settings.library_dirs);
+        match_locally(&scans, &cache, &mut user);
+
+        let missing = missing_watching_media(&scans, &cache, &user);
+        assert_eq!(missing.iter().map(|m| m.id).collect::<Vec<_>>(), vec![20]);
+
+        let roots = effective_search_roots(&user.settings);
+        let candidates = crate::scan::list_candidate_dirs(&roots, &user.settings.library_dirs);
+        let proposals = rank_search_candidates(&candidates, &missing, &user);
+        assert_eq!(proposals.len(), 1);
+        assert_eq!(proposals[0].media_id, 20);
+        assert_eq!(proposals[0].path, nichijou_dir);
+
+        let mut taken = HashSet::new();
+        for p in proposals {
+            let scanned = crate::scan::scan_folder(&p.path, p.display_name.as_deref());
+            for (scan, id) in accept_scanned_search_match(&scanned, &missing, &taken, &mut user) {
+                taken.insert(id);
+                scans.push(scan);
+            }
+        }
+
+        let shelf = build_shelf(&scans, &cache, &user, 0);
+        assert!(shelf.unlinked_folders.is_empty());
+        assert!(titles_in(&shelf, ShelfSection::NotDownloaded).is_empty());
+        assert!(titles_in(&shelf, ShelfSection::NotOnYourList).is_empty());
+
+        let found_nichijou = shelf.shows.iter().find(|s| s.key == ShowKey::Media(20)).unwrap();
+        assert_eq!(found_nichijou.folder.as_ref().unwrap().path, nichijou_dir);
+        assert_eq!(found_nichijou.episodes.len(), 2);
+    }
+
+    #[test]
+    fn search_roots_respect_seasons_and_manual_unlinks() {
+        let tmp = crate::store::testutil::TempDir::new();
+        let seasonal = tmp.0.join("Seasonal");
+        let series = tmp.0.join("Series");
+        std::fs::create_dir_all(&seasonal).unwrap();
+
+        let ao_s1 = series.join("Ao Ashi").join("Season 1");
+        let ao_s2 = series.join("Ao Ashi").join("Season 2");
+        std::fs::create_dir_all(&ao_s1).unwrap();
+        std::fs::create_dir_all(&ao_s2).unwrap();
+        std::fs::write(ao_s1.join("Ao Ashi - 01.mkv"), b"x").unwrap();
+        std::fs::write(ao_s2.join("Ao Ashi S2 - 01.mkv"), b"x").unwrap();
+
+        let cache = cache_with(
+            vec![
+                media(1, "Ao Ashi", Some("Aoashi")),
+                media(2, "Ao Ashi Season 2", Some("Aoashi Season 2")),
+            ],
+            vec![entry(2, ListStatus::Current, 0, 100)],
+        );
+        let mut user = user_with_list("me");
+        user.settings.library_dirs = vec![seasonal.clone()];
+
+        let candidates = crate::scan::list_candidate_dirs(&[tmp.0.clone()], &[seasonal]);
+        let missing = missing_watching_media(&[], &cache, &user);
+        let proposals = rank_search_candidates(&candidates, &missing, &user);
+        assert_eq!(proposals.len(), 1);
+        assert_eq!(proposals[0].path, ao_s2);
+        assert_eq!(proposals[0].display_name.as_deref(), Some("Ao Ashi / Season 2"));
+
+        // Manual unlink blocks search-root matching.
+        user.links.insert(link_key(&ao_s2), FolderLink { manual: true, ..Default::default() });
+        assert!(rank_search_candidates(&candidates, &missing, &user).is_empty());
     }
 }

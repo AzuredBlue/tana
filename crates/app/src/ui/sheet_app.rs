@@ -1,13 +1,14 @@
 //! The app settings sheet: library folders, AniList, player, and titles.
 //! Short enough to show without scrolling at 820 px of window height.
 
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, px, svg,
 };
-use tana_core::model::{PlayerChoice, TitleLanguage};
+use tana_core::model::{PlayerChoice, Settings, TitleLanguage};
 
 use crate::assets::{ICON_FOLDER, ICON_MINUS, ICON_PLUS};
 use crate::relative_time;
@@ -27,16 +28,24 @@ impl TanaApp {
             .flex()
             .flex_col()
             .child(self.library_row(cx))
+            .child(self.search_roots_row(cx))
             .child(self.anilist_row())
             .child(self.player_row(cx))
             .child(self.titles_row(cx))
             .into_any_element()
     }
 
-    fn library_row(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let dirs = self.settings.library_dirs.clone();
+    fn folder_items(
+        &self,
+        id_prefix: &'static str,
+        dirs: Vec<PathBuf>,
+        on_remove: impl Fn(&mut Settings, &PathBuf) + Clone + 'static,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         let rows = dirs.into_iter().enumerate().map(|(ix, dir)| {
             let remove = dir.clone();
+            let on_remove = on_remove.clone();
+            let group_name: SharedString = format!("{id_prefix}-{ix}").into();
             div()
                 .h(px(36.))
                 .pl(px(8.))
@@ -54,7 +63,7 @@ impl TanaApp {
                 // A minus on its own, and `beni` on hover: not the sheet's close cross.
                 .child(
                     div()
-                        .id(("remove-dir", ix))
+                        .id((id_prefix, ix))
                         .size(px(28.))
                         .flex()
                         .flex_none()
@@ -62,7 +71,7 @@ impl TanaApp {
                         .justify_center()
                         .rounded(theme::RADIUS_CONTROL)
                         .cursor_pointer()
-                        .group("remove-dir")
+                        .group(group_name.clone())
                         .hover(|s| s.bg(theme::kon_raised()))
                         .tooltip(tip("Remove folder"))
                         .child(
@@ -71,13 +80,18 @@ impl TanaApp {
                                 .size(px(16.))
                                 .flex_none()
                                 .text_color(theme::nezumi())
-                                .group_hover("remove-dir", |s| s.text_color(theme::beni())),
+                                .group_hover(group_name, |s| s.text_color(theme::beni())),
                         )
                         .on_click(cx.listener(move |app, _, _, cx| {
-                            app.change_settings(cx, |s| s.library_dirs.retain(|d| *d != remove));
+                            app.change_settings(cx, |s| on_remove(s, &remove));
                         })),
                 )
         });
+        div().flex().flex_col().children(rows)
+    }
+
+    fn library_row(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let dirs = self.settings.library_dirs.clone();
         row(
             "Library folders",
             Some(
@@ -85,7 +99,31 @@ impl TanaApp {
                     .on_click(cx.listener(|app, _, _, cx| app.add_library_folder(cx)))
                     .into_any_element(),
             ),
-            div().flex().flex_col().children(rows),
+            self.folder_items("remove-dir", dirs, |s, remove| s.library_dirs.retain(|d| d != remove), cx),
+        )
+        .into_any_element()
+    }
+
+    fn search_roots_row(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let dirs = self.settings.search_roots.clone();
+        let body = if dirs.is_empty() {
+            div().child(quiet("Uses the parent of each library folder"))
+        } else {
+            self.folder_items(
+                "remove-search-root",
+                dirs,
+                |s, remove| s.search_roots.retain(|d| d != remove),
+                cx,
+            )
+        };
+        row(
+            "Search for list shows in",
+            Some(
+                button_secondary("add-search-root", "Add folder\u{2026}", Some(ICON_PLUS))
+                    .on_click(cx.listener(|app, _, _, cx| app.add_search_root(cx)))
+                    .into_any_element(),
+            ),
+            body,
         )
         .into_any_element()
     }

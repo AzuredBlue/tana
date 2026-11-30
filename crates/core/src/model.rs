@@ -138,6 +138,9 @@ pub enum PlayerChoice {
 #[serde(default)]
 pub struct Settings {
     pub library_dirs: Vec<PathBuf>,
+    /// Extra folders walked by name only for AniList list entries that have no folder in
+    /// `library_dirs`. When empty, the parent directory of each library folder is used.
+    pub search_roots: Vec<PathBuf>,
     pub anilist_user: String,
     pub player: PlayerChoice,
     pub title_language: TitleLanguage,
@@ -149,6 +152,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             library_dirs: Vec::new(),
+            search_roots: Vec::new(),
             anilist_user: String::new(),
             player: PlayerChoice::SystemDefault,
             title_language: TitleLanguage::English,

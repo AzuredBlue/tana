@@ -4,6 +4,7 @@
 //! A child with no videos of its own but subfolders with videos (`Show/Season 2/`) gives one show
 //! per subfolder. Videos in a show folder's own subfolders (`Extras/`) are kept as extras.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -66,15 +67,18 @@ fn epoch(time: std::io::Result<std::time::SystemTime>) -> i64 {
         .unwrap_or(0)
 }
 
+fn entry_is_dir(entry: &std::fs::DirEntry) -> bool {
+    entry.file_type().is_ok_and(|ft| ft.is_dir() || (ft.is_symlink() && entry.path().is_dir()))
+}
+
 /// Child directories (not hidden), sorted by name.
 fn subdirs(dir: &Path) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|e| !is_hidden(&e.file_name().to_string_lossy()))
+        .filter(|e| !is_hidden(&e.file_name().to_string_lossy()) && entry_is_dir(e))
         .map(|e| e.path())
-        .filter(|p| p.is_dir())
         .collect();
     out.sort();
     out
@@ -196,6 +200,83 @@ fn scan_dir(dir: &Path, name: String, depth: usize, out: &mut Vec<FolderScan>) {
         collect_videos(&sub, true, 1, true, &mut files);
     }
     out.push(make_scan(dir.to_path_buf(), name, files));
+}
+
+/// One directory found by a name-only walk of search roots (no files read or parsed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidateDir {
+    pub path: PathBuf,
+    pub name: String,
+    pub parent_name: Option<String>,
+    pub depth: usize,
+}
+
+/// Normalized key for comparing directory paths (case- and slash-insensitive on Windows,
+/// without trailing separators except drive/filesystem roots).
+pub(crate) fn dir_key(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    let mut key = if cfg!(windows) { s.replace('/', "\\").to_lowercase() } else { s.into_owned() };
+    let min_len = if cfg!(windows) && key.as_bytes().get(1) == Some(&b':') { 3 } else { 1 };
+    while key.len() > min_len && (key.ends_with('\\') || key.ends_with('/')) {
+        key.pop();
+    }
+    key
+}
+
+/// Walks `roots` by directory name only, up to `MAX_NEST` levels deep, skipping hidden folders
+/// and anything in `skip` (and their descendants). Does not read or parse any files.
+pub fn list_candidate_dirs(roots: &[PathBuf], skip: &[PathBuf]) -> Vec<CandidateDir> {
+    let skip_keys: HashSet<String> = skip.iter().map(|p| dir_key(p)).collect();
+    let mut visited = HashSet::new();
+    let mut out = Vec::new();
+    for root in roots {
+        if !root.is_dir() || skip_keys.contains(&dir_key(root)) {
+            continue;
+        }
+        walk_candidate_dirs(root, None, 1, &skip_keys, &mut visited, &mut out);
+    }
+    out
+}
+
+fn walk_candidate_dirs(
+    dir: &Path,
+    parent_name: Option<String>,
+    depth: usize,
+    skip_keys: &HashSet<String>,
+    visited: &mut HashSet<String>,
+    out: &mut Vec<CandidateDir>,
+) {
+    for child in subdirs(dir) {
+        let key = dir_key(&child);
+        if skip_keys.contains(&key) {
+            continue;
+        }
+        let name = name_of(&child);
+        if visited.insert(key) {
+            out.push(CandidateDir {
+                path: child.clone(),
+                name: name.clone(),
+                parent_name: parent_name.clone(),
+                depth,
+            });
+        }
+        if depth < MAX_NEST {
+            walk_candidate_dirs(&child, Some(name), depth + 1, skip_keys, visited, out);
+        }
+    }
+}
+
+/// Scans one folder (and, when it holds no direct videos, its subfolders up to `MAX_NEST`),
+/// using `display_name` as its name when given.
+pub fn scan_folder(dir: &Path, display_name: Option<&str>) -> Vec<FolderScan> {
+    if !dir.is_dir() {
+        return Vec::new();
+    }
+    let name = display_name.map(str::to_owned).unwrap_or_else(|| name_of(dir));
+    let mut out = Vec::new();
+    scan_dir(dir, name, 1, &mut out);
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
 }
 
 #[cfg(test)]
@@ -343,6 +424,51 @@ mod tests {
     #[test]
     fn missing_root_is_ignored() {
         assert!(scan_library(&[PathBuf::from("/definitely/not/here")]).is_empty());
+    }
+
+    #[test]
+    fn candidate_walk_skips_library_and_hidden_and_stops_at_depth_4() {
+        let root = TempDir::new();
+        let seasonal = root.0.join("Seasonal");
+        let series = root.0.join("Series");
+        touch(&seasonal.join("Frieren").join("Frieren - 01.mkv"), 1);
+        touch(&series.join("Nichijou (2011) [BD 1080p]").join("Nichijou - 01.mkv"), 1);
+        std::fs::create_dir_all(root.0.join(".hidden").join("Secret")).unwrap();
+        // Depth 1: d1, 2: d2, 3: d3, 4: d4, 5: d5 (too deep).
+        std::fs::create_dir_all(root.0.join("d1").join("d2").join("d3").join("d4").join("d5")).unwrap();
+
+        let candidates = list_candidate_dirs(&[root.0.clone()], std::slice::from_ref(&seasonal));
+        let names: Vec<_> = candidates.iter().map(|c| c.name.as_str()).collect();
+        assert!(names.contains(&"Series"));
+        assert!(names.contains(&"Nichijou (2011) [BD 1080p]"));
+        assert!(names.contains(&"d4"));
+        assert!(!names.contains(&"d5"));
+        assert!(!names.contains(&"Seasonal"));
+        assert!(!names.contains(&"Frieren"));
+        assert!(!names.contains(&".hidden"));
+        assert!(!names.contains(&"Secret"));
+
+        let nichijou = candidates
+            .iter()
+            .find(|c| c.name == "Nichijou (2011) [BD 1080p]")
+            .unwrap();
+        assert_eq!(nichijou.parent_name.as_deref(), Some("Series"));
+        assert_eq!(nichijou.depth, 2);
+
+        let top = candidates.iter().find(|c| c.name == "Series").unwrap();
+        assert_eq!(top.parent_name, None);
+        assert_eq!(top.depth, 1);
+    }
+
+    #[test]
+    fn scan_folder_reads_one_show_with_display_name() {
+        let root = TempDir::new();
+        let s2 = root.0.join("Ao Ashi").join("Season 2");
+        touch(&s2.join("[SubsPlease] Ao Ashi S2 - 01 (1080p).mkv"), 10);
+        let scans = scan_folder(&s2, Some("Ao Ashi / Season 2"));
+        assert_eq!(scans.len(), 1);
+        assert_eq!(scans[0].name, "Ao Ashi / Season 2");
+        assert_eq!(scans[0].files.len(), 1);
     }
 
     /// Run with `TANA_TEST_LIBRARY=<anime dir> cargo test -p tana-core -- --ignored real_library`.

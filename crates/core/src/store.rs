@@ -171,4 +171,19 @@ mod tests {
         assert!(!path.exists());
         assert_eq!(std::fs::read_to_string(dir.0.join("user.json.corrupt")).unwrap(), "{ not json");
     }
+
+    #[test]
+    fn old_settings_without_search_roots_load() {
+        let dir = TempDir::new();
+        let path = dir.0.join("user.json");
+        std::fs::write(
+            &path,
+            r#"{"settings":{"library_dirs":["/tmp/Seasonal"],"anilist_user":"me"}}"#,
+        )
+        .unwrap();
+        let loaded = load_user_from(&path);
+        assert_eq!(loaded.settings.library_dirs, vec![PathBuf::from("/tmp/Seasonal")]);
+        assert!(loaded.settings.search_roots.is_empty());
+        assert_eq!(loaded.settings.anilist_user, "me");
+    }
 }
