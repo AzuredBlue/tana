@@ -196,8 +196,6 @@ pub fn score_media(disk_names: &[TitleKey], media: &Media) -> f64 {
 
 /// A score this high is taken without asking.
 pub const CONFIDENT: f64 = 0.86;
-/// From a search, the best result is taken if it reaches this and clearly beats the next one.
-pub const ACCEPTABLE: f64 = 0.72;
 
 /// Picks the media that best fits the names on disk, if any fits well enough.
 pub fn best_match<'a>(
@@ -251,7 +249,7 @@ mod tests {
     fn seasons_must_agree() {
         let disk = title_key("Aoashi Season 2");
         assert!(score_keys(&disk, &title_key("Aoashi Season 2")) > CONFIDENT);
-        assert!(score_keys(&disk, &title_key("Aoashi")) < ACCEPTABLE);
+        assert!(score_keys(&disk, &title_key("Aoashi")) < 0.72);
         let disk = title_key("Frieren");
         assert!(score_keys(&disk, &title_key("Sousou no Frieren")) >= 0.86);
     }

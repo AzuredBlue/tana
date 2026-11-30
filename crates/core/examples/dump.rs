@@ -1,7 +1,7 @@
 //! `cargo run -p tana-core --example dump -- <library_dir> [anilist_user]`
 //!
 //! Runs the engine against the real AniList with an isolated temp data folder (never the real
-//! `~/.config/tana`), waits until syncing and searching settle (or 60 s), and prints the shelf.
+//! `~/.config/tana`), waits until syncing settles (or 60 s), and prints the shelf.
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -62,8 +62,7 @@ fn main() {
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
-        // Settled: something arrived, then 6 quiet seconds with no sync running and no folder
-        // left unmatched-and-unsearched.
+        // Settled: something arrived, then 6 quiet seconds with no sync running.
         let quiet = last_change.elapsed() > Duration::from_secs(6);
         if quiet && !syncing && shelf.is_some() {
             break;

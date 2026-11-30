@@ -1,17 +1,14 @@
 //! Matching folders to AniList entries and joining everything into the shelf the UI draws.
 //!
 //! Pure functions: no network, no threads, no disk. The engine feeds in the last scan, the AniList
-//! cache and the user's data, and gets back links to save (`match_locally`,
-//! `apply_search_results`) or an immutable `Shelf` snapshot (`build_shelf`).
+//! cache and the user's data, and gets back links to save (`match_locally`) or an immutable
+//! `Shelf` snapshot (`build_shelf`).
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 
-use regex::Regex;
-
-use crate::matcher::{ACCEPTABLE, CONFIDENT, TitleKey, best_match, is_season_only, score_media, title_key};
+use crate::matcher::{CONFIDENT, TitleKey,best_match, is_season_only, score_media, title_key};
 use crate::model::{Cache, FolderLink, ListEntry, ListStatus, LocalProgress, Media, Settings, UserData};
 use crate::scan::{CandidateDir, FolderScan, VideoFile, dir_key};
 
@@ -52,60 +49,6 @@ pub fn folder_name_keys(folder: &FolderScan) -> Vec<TitleKey> {
     keys
 }
 
-/// What to search AniList for: the folder's name, or the title in its files when that is empty.
-/// In "Pack / Show" only the show is searched for, since "Series" or "Seasonal" finds nothing;
-/// a bare "Season 2" keeps the folder above it.
-pub fn search_query_for(folder: &FolderScan) -> String {
-    let parts: Vec<String> = folder.name.split(" / ").map(|p| strip_tags(&clean_name(p))).collect();
-    let mut start = parts.len().saturating_sub(1);
-    while start > 0 && is_season_only(&parts[start]) {
-        start -= 1;
-    }
-    let cleaned = parts[start..].join(" ").trim().to_string();
-    if !cleaned.is_empty() {
-        return cleaned;
-    }
-    folder
-        .files
-        .iter()
-        .find(|f| !f.parsed.title.is_empty())
-        .map(|f| f.parsed.title.clone())
-        .unwrap_or_default()
-}
-
-fn clean_name(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
-    let mut depth = 0u32;
-    for c in name.chars() {
-        match c {
-            '[' | '{' => depth += 1,
-            ']' | '}' => depth = depth.saturating_sub(1),
-            _ if depth > 0 => {}
-            '_' => out.push(' '),
-            c => out.push(c),
-        }
-    }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// "(BD 1080p)" and the like.
-static TAG_PARENS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\([^()]*\b(?:\d{3,4}p|bd|bdrip|blu-?ray|web-?dl|webrip|dvdrip|hevc|x26[45])\b[^()]*\)").unwrap()
-});
-/// From the first bare tag to the end ("2020 1080p BluRay ...").
-static TAG_TAIL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:\s(?:19|20)\d{2})?\s(?:\d{3,4}p|bdrip|blu-?ray|web-?dl|webrip|x26[45]|hevc)\b.*$").unwrap()
-});
-
-/// A folder name without release tags: AniList finds nothing when they are in the search.
-fn strip_tags(name: &str) -> String {
-    // "Title.2020.1080p..." separates words with dots.
-    let spaced = if name.contains(' ') { name.to_string() } else { name.replace('.', " ") };
-    let text = TAG_PARENS.replace_all(&spaced, " ");
-    let text = TAG_TAIL.replace(&text, "");
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 struct Proposal {
     key: String,
     media_id: i32,
@@ -115,13 +58,11 @@ struct Proposal {
 /// Links folders to the media on the user's list, without any request.
 ///
 /// - Manual links are never touched.
-/// - A folder with an earlier (search) link keeps it unless the list now has a better confident
-///   match.
+/// - A folder with an earlier link keeps it unless the list now has a better confident match,
+///   or the list is complete and does not confirm it.
 /// - Two folders never auto-link to the same media (nor to one a manual link holds): the better
-///   score keeps it and the other is left unmatched and due for a search.
-///
-/// Returns the folders that still need an AniList search: no media, not manual, not searched yet.
-pub fn match_locally(scans: &[FolderScan], cache: &Cache, user: &mut UserData) -> Vec<PathBuf> {
+///   score keeps it and the other is left unmatched.
+pub fn match_locally(scans: &[FolderScan], cache: &Cache, user: &mut UserData) {
     let list_media: Vec<&Media> =
         cache.list.iter().filter_map(|e| cache.media.get(&e.media_id)).collect();
 
@@ -149,7 +90,7 @@ pub fn match_locally(scans: &[FolderScan], cache: &Cache, user: &mut UserData) -
         let names = folder_name_keys(scan);
         let from_list = best_match(&names, list_media.iter().copied(), CONFIDENT)
             .map(|(m, score)| (m.id, score));
-        // Judged by the list alone: an earlier link (a search, an older matcher) is no evidence.
+        // Judged by the list alone: an earlier link (an old config, an older matcher) is no evidence.
         let existing = link.and_then(|l| l.media_id).filter(|_| !from_list_only).map(|id| {
             // A media not in the cache cannot be scored; keep it unless something beats it.
             let score = cache.media.get(&id).map_or(1.0, |m| score_media(&names, m));
@@ -179,16 +120,11 @@ pub fn match_locally(scans: &[FolderScan], cache: &Cache, user: &mut UserData) -
 
     let won: HashSet<String> = winners.keys().cloned().collect();
     for (key, id) in winners {
-        let link = user.links.entry(key).or_default();
-        if link.media_id != Some(id) {
-            link.media_id = Some(id);
-            link.searched = false;
-        }
+        user.links.entry(key).or_default().media_id = Some(id);
     }
     for key in losers {
-        if let Some(link) = user.links.get_mut(&key).filter(|l| l.media_id.is_some()) {
+        if let Some(link) = user.links.get_mut(&key) {
             link.media_id = None;
-            link.searched = false;
         }
     }
     if from_list_only {
@@ -198,51 +134,10 @@ pub fn match_locally(scans: &[FolderScan], cache: &Cache, user: &mut UserData) -
             if let Some(link) = user.links.get_mut(&key) {
                 if !link.manual && link.media_id.is_some() && !won.contains(&key) {
                     link.media_id = None;
-                    link.searched = false;
                 }
             }
         }
     }
-
-    scans
-        .iter()
-        .filter(|s| match user.links.get(&link_key(&s.path)) {
-            Some(l) => l.media_id.is_none() && !l.manual && !l.searched,
-            None => true,
-        })
-        .map(|s| s.path.clone())
-        .collect()
-}
-
-/// Takes the best of the media a search returned for a folder, if it fits well enough, and marks
-/// the folder searched either way. Media another folder in `scans` already holds are not
-/// candidates (links of folders no longer scanned, e.g. an unmounted drive, are ignored but kept).
-/// Manual links are left alone.
-pub fn apply_search_results(
-    folder: &FolderScan,
-    scans: &[FolderScan],
-    candidates: &[Media],
-    user: &mut UserData,
-) {
-    let key = link_key(&folder.path);
-    if user.links.get(&key).is_some_and(|l| l.manual) {
-        return;
-    }
-    let present: HashSet<String> = scans.iter().map(|s| link_key(&s.path)).collect();
-    let claimed: HashSet<i32> = user
-        .links
-        .iter()
-        .filter(|(path, _)| **path != key && present.contains(*path))
-        .filter_map(|(_, l)| l.media_id)
-        .collect();
-    let names = folder_name_keys(folder);
-    let pick = best_match(&names, candidates.iter().filter(|m| !claimed.contains(&m.id)), ACCEPTABLE)
-        .map(|(m, _)| m.id);
-    let link = user.links.entry(key).or_default();
-    if let Some(id) = pick {
-        link.media_id = Some(id);
-    }
-    link.searched = true;
 }
 
 /// Search roots to walk for list shows that have no folder in `library_dirs`.
@@ -389,11 +284,7 @@ pub fn accept_scanned_search_match(
         if taken.contains(&media.id) || !local_taken.insert(media.id) {
             continue;
         }
-        let link = user.links.entry(key).or_default();
-        if link.media_id != Some(media.id) {
-            link.media_id = Some(media.id);
-            link.searched = false;
-        }
+        user.links.entry(key).or_default().media_id = Some(media.id);
         accepted.push((scan.clone(), media.id));
     }
     accepted
@@ -876,8 +767,7 @@ mod tests {
             media(2, "Ao Ashi Season 2", Some("Aoashi Season 2")),
         ]);
         let mut user = UserData::default();
-        let todo = match_locally(&[f.clone()], &cache, &mut user);
-        assert!(todo.is_empty());
+        match_locally(&[f.clone()], &cache, &mut user);
         assert_eq!(linked(&user, &f), Some(2));
     }
 
@@ -886,9 +776,8 @@ mod tests {
         let f = folder("Aoashi Season 2", &ao_ashi_files());
         let cache = all_listed(vec![media(1, "Ao Ashi", Some("Aoashi"))]);
         let mut user = UserData::default();
-        let todo = match_locally(&[f.clone()], &cache, &mut user);
+        match_locally(&[f.clone()], &cache, &mut user);
         assert_eq!(linked(&user, &f), None);
-        assert_eq!(todo, vec![f.path.clone()]);
     }
 
     #[test]
@@ -903,8 +792,7 @@ mod tests {
             media(2, "Sousou no Frieren 2nd Season", Some("Frieren: Beyond Journey's End Season 2")),
         ]);
         let mut user = UserData::default();
-        let todo = match_locally(&[f.clone()], &cache, &mut user);
-        assert!(todo.is_empty());
+        match_locally(&[f.clone()], &cache, &mut user);
         assert_eq!(linked(&user, &f), Some(2));
     }
 
@@ -959,13 +847,12 @@ mod tests {
         let mut user = UserData::default();
         user.links.insert(
             link_key(&b.path),
-            FolderLink { media_id: Some(2), manual: true, offset: Some(3), searched: false },
+            FolderLink { media_id: Some(2), manual: true, offset: Some(3) },
         );
-        let todo = match_locally(&[a.clone(), b.clone()], &cache, &mut user);
+        match_locally(&[a.clone(), b.clone()], &cache, &mut user);
         // The manual link keeps the media, so the better-named folder does not get it.
         assert_eq!(linked(&user, &b), Some(2));
         assert_eq!(linked(&user, &a), None);
-        assert_eq!(todo, vec![a.path.clone()]);
         assert_eq!(user.links[&link_key(&b.path)].offset, Some(3));
     }
 
@@ -975,14 +862,13 @@ mod tests {
         let b = folder("Aoashi Season 2 (1)", &[]);
         let cache = all_listed(vec![media(2, "Ao Ashi Season 2", Some("Aoashi Season 2"))]);
         let mut user = UserData::default();
-        let todo = match_locally(&[a.clone(), b.clone()], &cache, &mut user);
+        match_locally(&[a.clone(), b.clone()], &cache, &mut user);
         assert_eq!(linked(&user, &a), Some(2));
         assert_eq!(linked(&user, &b), None);
-        assert_eq!(todo, vec![b.path.clone()]);
         // Stable on a second run.
-        let again = match_locally(&[a.clone(), b.clone()], &cache, &mut user);
+        match_locally(&[a.clone(), b.clone()], &cache, &mut user);
         assert_eq!(linked(&user, &a), Some(2));
-        assert_eq!(again, todo);
+        assert_eq!(linked(&user, &b), None);
     }
 
     #[test]
@@ -992,97 +878,25 @@ mod tests {
         let mut user = UserData::default();
         user.links.insert(
             link_key(&f.path),
-            FolderLink { media_id: Some(99), manual: false, offset: Some(-24), searched: true },
+            FolderLink { media_id: Some(99), manual: false, offset: Some(-24) },
         );
-        let todo = match_locally(&[f.clone()], &cache, &mut user);
-        assert!(todo.is_empty());
+        match_locally(&[f.clone()], &cache, &mut user);
         let link = &user.links[&link_key(&f.path)];
         assert_eq!((link.media_id, link.offset), (Some(99), Some(-24)));
     }
 
     #[test]
-    fn list_match_replaces_a_link_and_resets_searched() {
+    fn list_match_replaces_a_link_and_keeps_the_offset() {
         let f = folder("Aoashi Season 2", &ao_ashi_files());
         let cache = all_listed(vec![media(2, "Ao Ashi Season 2", Some("Aoashi Season 2"))]);
         let mut user = UserData::default();
         user.links.insert(
             link_key(&f.path),
-            FolderLink { media_id: Some(77), manual: false, offset: Some(5), searched: true },
+            FolderLink { media_id: Some(77), manual: false, offset: Some(5) },
         );
         match_locally(&[f.clone()], &cache, &mut user);
         let link = &user.links[&link_key(&f.path)];
-        assert_eq!((link.media_id, link.searched, link.offset), (Some(2), false, Some(5)));
-    }
-
-    #[test]
-    fn searched_folders_are_not_returned_again() {
-        let f = folder("Unknown Show", &[]);
-        let mut user = UserData::default();
-        let cache = Cache::default();
-        assert_eq!(match_locally(&[f.clone()], &cache, &mut user), vec![f.path.clone()]);
-        apply_search_results(&f, &[f.clone()], &[media(1, "Totally Different", None)], &mut user);
-        assert!(user.links[&link_key(&f.path)].searched);
-        assert!(match_locally(&[f.clone()], &cache, &mut user).is_empty());
-    }
-
-    #[test]
-    fn search_results_pick_the_acceptable_best_and_skip_claimed() {
-        let f = folder("Aoashi Season 2", &ao_ashi_files());
-        let mut user = UserData::default();
-        let found = [
-            media(1, "Ao Ashi", Some("Aoashi")),
-            media(2, "Ao Ashi Season 2", Some("Aoashi Season 2")),
-        ];
-        let g = folder("Aoashi Season 2 Copy", &[]);
-        let both = [f.clone(), g.clone()];
-        apply_search_results(&f, &both, &found, &mut user);
-        assert_eq!(linked(&user, &f), Some(2));
-
-        // Another folder cannot take a media that is already linked.
-        apply_search_results(&g, &both, &found, &mut user);
-        assert_eq!(linked(&user, &g), None);
-        assert!(user.links[&link_key(&g.path)].searched);
-
-        // A link of a folder that is gone (unmounted drive) does not block the media, and is kept.
-        let mut user2 = UserData::default();
-        user2.links.insert("/gone/Aoashi".into(), FolderLink { media_id: Some(2), ..Default::default() });
-        apply_search_results(&g, &[g.clone()], &found, &mut user2);
-        assert_eq!(linked(&user2, &g), Some(2));
-        assert_eq!(user2.links["/gone/Aoashi"].media_id, Some(2));
-    }
-
-    #[test]
-    fn search_query_is_the_cleaned_folder_name() {
-        let f = folder("[Group] Blue_Box Season 2 [1080p]", &[]);
-        assert_eq!(search_query_for(&f), "Blue Box Season 2");
-        let mut f = folder("[Group]", &[("[G] Real Title - 01 [1080p].mkv", 1)]);
-        f.name = "[Group]".into();
-        assert_eq!(search_query_for(&f), "Real Title");
-        let f = folder("Some Show / Season 2", &[]);
-        assert_eq!(search_query_for(&f), "Some Show Season 2");
-    }
-
-    #[test]
-    fn search_query_leaves_out_the_category_folder_and_release_tags() {
-        for (name, query) in [
-            ("Seasonal / Yomi no Tsugai", "Yomi no Tsugai"),
-            ("Seasonal / Blue Box Season 2", "Blue Box Season 2"),
-            ("Series / Nichijou", "Nichijou"),
-            (
-                "Series / Fire Force S01-S02 1080p Dual Audio BDRip 10 bits DD x265-EMBER / Fire Force S02 1080p Dual Audio BDRip 10 bits DD x265-EMBER",
-                "Fire Force S02",
-            ),
-            // A bare season keeps the folder that names the show.
-            ("Series / Shinsekai Yori (From the New World) / Season 1", "Shinsekai Yori (From the New World) Season 1"),
-            ("The Garden of Words (BDRip 1080p Hi10 FLAC)", "The Garden of Words"),
-            ("Uma Musume Pretty Derby - Road to the Top! (2024) (BD 1080p)", "Uma Musume Pretty Derby - Road to the Top! (2024)"),
-            ("Ranma1-2 (2024) Season 3", "Ranma1-2 (2024) Season 3"),
-            ("[Judas] Bleach (Season 17 pt.2) [1080p]", "Bleach (Season 17 pt.2)"),
-            ("Josee.the.Tiger.and.the.Fish.2020.1080p.BluRay.Opus2.0.H.265-LYS1TH3A", "Josee the Tiger and the Fish"),
-            ("Clannad.2007.S02.1080p.BluRay.Opus2.0.H.265-Chucksmux", "Clannad 2007 S02"),
-        ] {
-            assert_eq!(search_query_for(&folder(name, &[])), query, "{name}");
-        }
+        assert_eq!((link.media_id, link.offset), (Some(2), Some(5)));
     }
 
     #[test]
@@ -1504,30 +1318,29 @@ mod tests {
         let mut user = user_with_list("me");
         // Yomi: linked by an old search to the wrong media (99, not on the list).
         let yomi = &scans[8];
-        user.links.insert(link_key(&yomi.path), FolderLink { media_id: Some(99), searched: true, ..Default::default() });
+        user.links.insert(link_key(&yomi.path), FolderLink { media_id: Some(99), ..Default::default() });
         // Blue Box: a manual link to anything stays.
         let blue = &scans[1];
         user.links.insert(
             link_key(&blue.path),
-            FolderLink { media_id: Some(98), manual: true, searched: true, ..Default::default() },
+            FolderLink { media_id: Some(98), manual: true, ..Default::default() },
         );
         // A folder the list does not explain, with a search link to a media off the list.
         let mystery = folder("Mystery Show", &[("[G] Mystery Show - 01 [1080p].mkv", 1)]);
-        user.links.insert(link_key(&mystery.path), FolderLink { media_id: Some(97), searched: true, ..Default::default() });
+        user.links.insert(link_key(&mystery.path), FolderLink { media_id: Some(97), ..Default::default() });
         let mut all = scans.clone();
         all.push(mystery.clone());
-        let todo = match_locally(&all, &cache, &mut user);
+        match_locally(&all, &cache, &mut user);
         assert_eq!(linked(&user, yomi), Some(80));
         assert_eq!(linked(&user, blue), Some(98));
         assert_eq!(linked(&user, &mystery), None);
-        assert_eq!(todo, vec![mystery.path.clone()]);
     }
 
     #[test]
     fn links_survive_while_the_list_cannot_judge_them() {
         let f = folder("Mystery Show", &[("[G] Mystery Show - 01 [1080p].mkv", 1)]);
-        let link = FolderLink { media_id: Some(97), searched: true, ..Default::default() };
-        // No username: the search fallback owns the links.
+        let link = FolderLink { media_id: Some(97), ..Default::default() };
+        // No username: there is no list to judge by.
         let mut user = UserData::default();
         user.links.insert(link_key(&f.path), link.clone());
         match_locally(&[f.clone()], &list_cache(real_list(), ""), &mut user);

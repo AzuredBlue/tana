@@ -24,7 +24,6 @@ const MAX_ANSWER_BYTES: u64 = 32 * 1024 * 1024;
 /// Entries per chunk of a list request (AniList's maximum).
 const PER_CHUNK: u32 = 500;
 const MEDIA_PAGE: usize = 50;
-const SEARCHES_PER_REQUEST: usize = 6;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AniListError {
@@ -45,7 +44,7 @@ pub enum AniListError {
 impl fmt::Display for AniListError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UserNotFound => f.write_str("AniList has no user with that name."),
+            Self::UserNotFound => f.write_str("No AniList user with that name."),
             Self::PrivateList => f.write_str("That AniList list is private."),
             Self::Network(why) => write!(f, "Could not reach AniList ({why})."),
             Self::RateLimited { retry_in } => {
@@ -200,26 +199,17 @@ impl AniList {
         Ok(out)
     }
 
-    /// One result list per query, in input order, six queries per request.
-    pub fn search_many(&self, queries: &[String]) -> Result<Vec<Vec<Media>>> {
-        self.search(queries, false)
-    }
-
-    /// A search the user typed: it may use the requests the governor keeps in reserve.
+    /// A search the user typed: it may use the requests the governor keeps in reserve. tana
+    /// never searches by itself.
     pub fn search_by_hand(&self, query: &str) -> Result<Vec<Media>> {
-        Ok(self.search(&[query.to_string()], true)?.pop().unwrap_or_default())
-    }
-
-    fn search(&self, queries: &[String], by_hand: bool) -> Result<Vec<Vec<Media>>> {
-        let mut out = Vec::with_capacity(queries.len());
-        for batch in queries.chunks(SEARCHES_PER_REQUEST) {
-            let (query, vars) = search_request(batch);
-            let data = self.post("search", by_hand, &query, vars)?;
-            for i in 0..batch.len() {
-                out.push(parse_media_array(&data[format!("q{i}")]["media"]));
-            }
-        }
-        Ok(out)
+        let request = format!(
+            "query($search: String) {{
+  Page(perPage: 6) {{ media(search: $search, type: ANIME, sort: SEARCH_MATCH) {{ ...MediaFields }} }}
+}}
+{MEDIA_FRAGMENT}"
+        );
+        let data = self.post("search", true, &request, json!({ "search": query }))?;
+        Ok(parse_media_array(&data["Page"]["media"]))
     }
 
     fn mono(&self) -> f64 {
@@ -324,22 +314,6 @@ fn held_back(w: governor::Wait) -> AniListError {
         Cause::QuotaLow => AniListError::QuotaLow { retry_in },
         Cause::Pacing | Cause::Failing => AniListError::Paced { retry_in },
     }
-}
-
-/// Builds the aliased search query for up to six search strings.
-fn search_request(batch: &[String]) -> (String, Value) {
-    let decls: Vec<String> = (0..batch.len()).map(|i| format!("$s{i}: String")).collect();
-    let fields: Vec<String> = (0..batch.len())
-        .map(|i| {
-            format!(
-                "q{i}: Page(perPage: 6) {{ media(search: $s{i}, type: ANIME, sort: SEARCH_MATCH) {{ ...MediaFields }} }}"
-            )
-        })
-        .collect();
-    let query = format!("query({}) {{\n{}\n}}\n{MEDIA_FRAGMENT}", decls.join(", "), fields.join("\n"));
-    let vars: serde_json::Map<String, Value> =
-        batch.iter().enumerate().map(|(i, s)| (format!("s{i}"), Value::String(s.clone()))).collect();
-    (query, Value::Object(vars))
 }
 
 /// Turns an HTTP answer into its `data`, or the right error.
@@ -562,16 +536,6 @@ mod tests {
     }
 
     #[test]
-    fn builds_the_aliased_search() {
-        let (q, vars) = search_request(&["Blue Box".into(), "Frieren".into()]);
-        assert!(q.starts_with("query($s0: String, $s1: String)"));
-        assert!(q.contains("q1: Page(perPage: 6) { media(search: $s1"));
-        assert!(q.contains("fragment MediaFields"));
-        assert_eq!(vars["s0"], "Blue Box");
-        assert_eq!(vars["s1"], "Frieren");
-    }
-
-    #[test]
     fn errors_are_told_apart() {
         let not_found = r#"{"errors":[{"message":"User not found","status":404}],"data":{"MediaListCollection":null}}"#;
         assert_eq!(parse_answer(404, not_found), Err(AniListError::UserNotFound));
@@ -593,11 +557,9 @@ mod tests {
     #[ignore = "live network: cargo test -p tana-core live_search -- --ignored --nocapture"]
     fn live_search() {
         let client = AniList::new();
-        let results = client.search_many(&["Blue Box".into(), "Frieren".into()]).unwrap();
-        assert_eq!(results.len(), 2);
-        for (i, list) in results.iter().enumerate() {
-            let titles: Vec<_> = list.iter().take(3).map(|m| m.title_romaji.as_str()).collect();
-            println!("query {i}: {titles:?}");
-        }
+        let results = client.search_by_hand("Frieren").unwrap();
+        assert!(!results.is_empty());
+        let titles: Vec<_> = results.iter().take(3).map(|m| m.title_romaji.as_str()).collect();
+        println!("{titles:?}");
     }
 }

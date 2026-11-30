@@ -307,18 +307,38 @@ impl TanaApp {
                 }
             }
             Event::Settings(settings) => {
-                self.settings_loaded = true;
-                for input in [&self.user_input, &self.first_input] {
-                    if input.read(cx).text() != settings.anilist_user {
-                        input.update(cx, |i, cx| i.set_text(&settings.anilist_user, cx));
-                    }
+                // Only a new username replaces the fields: a name being typed survives the
+                // echo of another change (a folder added or removed).
+                if !self.settings_loaded || settings.anilist_user != self.settings.anilist_user {
+                    self.show_username(&settings.anilist_user, cx);
                 }
+                self.settings_loaded = true;
                 self.settings = settings;
             }
             Event::Playing { timed } => self.after_play(timed, window, cx),
             Event::PlayerClosed => {}
         }
+        if self.settings_loaded {
+            if self.needs_onboarding() {
+                if !matches!(self.route, Route::Shelf) {
+                    self.back_to_shelf(cx);
+                }
+            } else if self.first_input.focus_handle(cx).is_focused(window) {
+                // The field is gone with the onboarding; keys go to the shelf again.
+                window.focus(&self.focus);
+            }
+        }
         cx.notify();
+    }
+
+    /// The shelf waits for a library folder and an AniList username: until the first list sync
+    /// has answered, and for as long as AniList has no user with that name. A sync that fails
+    /// for another reason (offline, say) does not hold the shelf back.
+    pub(crate) fn needs_onboarding(&self) -> bool {
+        self.settings.library_dirs.is_empty()
+            || self.settings.anilist_user.is_empty()
+            || self.status.unknown_user
+            || (self.status.last_synced.is_none() && self.status.error.is_none())
     }
 
     /// An episode launched: the "After playing" setting.
@@ -551,10 +571,26 @@ impl TanaApp {
         }
     }
 
-    fn commit_username(&mut self, text: String, cx: &mut Context<Self>) {
+    /// Saves a username typed in either field. It is required: an emptied field gets the saved
+    /// name back.
+    pub(crate) fn commit_username(&mut self, text: String, cx: &mut Context<Self>) {
         let text = text.trim().to_string();
-        if self.settings_loaded && text != self.settings.anilist_user {
+        if !self.settings_loaded {
+            return;
+        }
+        if text.is_empty() {
+            let saved = self.settings.anilist_user.clone();
+            self.show_username(&saved, cx);
+        } else if text != self.settings.anilist_user {
+            self.show_username(&text, cx);
             self.change_settings(cx, |s| s.anilist_user = text);
+        }
+    }
+
+    /// Puts `name` in both username fields.
+    fn show_username(&self, name: &str, cx: &mut Context<Self>) {
+        for input in [&self.user_input, &self.first_input] {
+            input.update(cx, |i, cx| i.set_text(name, cx));
         }
     }
 
@@ -719,8 +755,7 @@ impl TanaApp {
         }
         match self.status.last_synced {
             Some(at) => format!("Synced {}", relative_time(at)),
-            None if !self.settings.anilist_user.is_empty() => "Not synced yet".into(),
-            None => "Sync with AniList".into(),
+            None => "Not synced yet".into(),
         }
     }
 
@@ -753,8 +788,8 @@ impl TanaApp {
         )
     }
 
-    /// Wordmark, filter, refresh and settings. Until a library folder is chosen only the wordmark
-    /// shows: there is nothing to filter, sync or set up yet.
+    /// Filter, refresh and settings. During onboarding only the window's own parts show: there
+    /// is nothing to filter, sync or set up yet.
     fn top_bar(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
         let mut bar = div()
             .h(px(64.))
@@ -764,7 +799,7 @@ impl TanaApp {
             .flex()
             .items_center()
             .gap(px(32.));
-        if !self.settings.library_dirs.is_empty() {
+        if !self.needs_onboarding() {
             let refresh_color =
                 if self.status.syncing { theme::fuji() } else { theme::nezumi_light() };
             bar = bar.child(div().w(px(280.)).flex_none().child(self.filter.clone()));
@@ -815,7 +850,7 @@ impl TanaApp {
         if !self.settings_loaded {
             return div().size_full().into_any_element();
         }
-        if self.settings.library_dirs.is_empty() {
+        if self.needs_onboarding() {
             return self.first_run(cx);
         }
         let mut sections = self.shelf.sections();

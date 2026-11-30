@@ -232,9 +232,9 @@ mod tests {
         assert!(g.acquire(61.0).is_ok());
     }
 
-    /// A first launch on a large library with no username: 27 searches, a second apart.
+    /// A long run of requests, a second apart.
     #[test]
-    fn a_long_run_of_searches_stops_on_tanas_own_budget() {
+    fn a_long_run_of_requests_stops_on_tanas_own_budget() {
         let mut g = Governor::default();
         for i in 0..25 {
             let at = f64::from(i);

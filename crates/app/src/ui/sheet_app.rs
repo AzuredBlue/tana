@@ -36,7 +36,7 @@ impl TanaApp {
             .into_any_element()
     }
 
-    fn folder_items(
+    pub(crate) fn folder_items(
         &self,
         id_prefix: &'static str,
         dirs: Vec<PathBuf>,

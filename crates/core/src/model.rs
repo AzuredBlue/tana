@@ -186,9 +186,6 @@ pub struct FolderLink {
     /// counts on from the first ("- 25" for its episode 1) needs -24. `None`: worked out from the
     /// files.
     pub offset: Option<i32>,
-    /// Matching already looked for this folder and found nothing; it is not searched again
-    /// until the folder's name changes or the user asks.
-    pub searched: bool,
 }
 
 /// How far the user is in a show, as tracked by tana.
