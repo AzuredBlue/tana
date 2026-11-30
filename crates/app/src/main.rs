@@ -8,7 +8,8 @@ mod ui;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use futures::StreamExt as _;
@@ -20,7 +21,7 @@ use gpui::{
 };
 use tana_core::engine::{self, Command, Event, ImageKind, SyncStatus};
 use tana_core::library::{Shelf, Show, ShowKey};
-use tana_core::model::{self, Media, Settings};
+use tana_core::model::{self, AfterPlay, Media, Settings};
 use tana_core::players::DetectedPlayer;
 
 use crate::assets::{Assets, ICON_FOLDER, ICON_GEAR, ICON_REFRESH};
@@ -45,6 +46,16 @@ pub(crate) enum Route {
 const TOAST_SECS: u64 = 4;
 /// The show page decodes its banner and its poster; nothing else.
 const SHOW_CACHE_CAPACITY: usize = 3;
+/// How long the engine gets to write its saves before the process ends.
+const FLUSH_TIME: Duration = Duration::from_millis(400);
+
+/// The engine, for the flush when the app quits (there may be no window left by then).
+static ENGINE: OnceLock<engine::EngineHandle> = OnceLock::new();
+/// Timed players that are still open.
+static OPEN_PLAYERS: AtomicUsize = AtomicUsize::new(0);
+/// "Close tana" removed the window with a player still open. gpui ends its event loop with the
+/// last window, so `main` waits for the player after the loop.
+static WAITING_FOR_PLAYER: AtomicBool = AtomicBool::new(false);
 
 pub(crate) struct TanaApp {
     pub(crate) engine: engine::EngineHandle,
@@ -128,13 +139,24 @@ impl TanaApp {
         // Engine events arrive on the engine thread; a channel carries them to a foreground task.
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<Event>();
         let on_event = move |event: Event| {
+            // Counted here, on the engine thread: it goes on after the window is gone.
+            match event {
+                Event::Playing { timed: true } => {
+                    OPEN_PLAYERS.fetch_add(1, Ordering::SeqCst);
+                }
+                Event::PlayerClosed => {
+                    OPEN_PLAYERS.fetch_sub(1, Ordering::SeqCst);
+                }
+                _ => {}
+            }
             let _ = tx.unbounded_send(event);
         };
         let poster_width = tana_core::images::poster_width_for_scale(window.scale_factor());
         let engine = spawn_engine(on_event, poster_width);
-        cx.spawn(async move |this, cx| {
+        let _ = ENGINE.set(engine.clone());
+        cx.spawn_in(window, async move |this, cx| {
             while let Some(event) = rx.next().await {
-                if this.update(cx, |app, cx| app.on_event(event, cx)).is_err() {
+                if this.update_in(cx, |app, window, cx| app.on_event(event, window, cx)).is_err() {
                     break;
                 }
             }
@@ -154,17 +176,6 @@ impl TanaApp {
 
         cx.observe_window_activation(window, |app, window, _| {
             app.engine.send(Command::SetFocused(window.is_window_active()));
-        })
-        .detach();
-
-        // Flush saves before the process ends (window close quits the app, see `main`).
-        let background = cx.background_executor().clone();
-        cx.on_app_quit(move |app, _| {
-            app.engine.send(Command::Shutdown);
-            let background = background.clone();
-            async move {
-                background.timer(Duration::from_millis(400)).await;
-            }
         })
         .detach();
 
@@ -264,7 +275,7 @@ impl TanaApp {
 
     // ---- engine events ----
 
-    fn on_event(&mut self, event: Event, cx: &mut Context<Self>) {
+    fn on_event(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             Event::Shelf(shelf) => {
                 if self.shelf.shows.is_empty() {
@@ -304,8 +315,25 @@ impl TanaApp {
                 }
                 self.settings = settings;
             }
+            Event::Playing { timed } => self.after_play(timed, window, cx),
+            Event::PlayerClosed => {}
         }
         cx.notify();
+    }
+
+    /// An episode launched: the "After playing" setting.
+    fn after_play(&mut self, timed: bool, window: &mut Window, cx: &mut Context<Self>) {
+        match self.settings.after_play {
+            AfterPlay::Stay => {}
+            AfterPlay::Minimize => window.minimize_window(),
+            AfterPlay::Close if timed => {
+                // No window, so no periodic syncs while the player is open.
+                self.engine.send(Command::SetFocused(false));
+                WAITING_FOR_PLAYER.store(true, Ordering::SeqCst);
+                window.remove_window();
+            }
+            AfterPlay::Close => cx.quit(),
+        }
     }
 
     #[cfg(debug_assertions)]
@@ -973,9 +1001,21 @@ fn main() {
 
         // Closing the window quits (which also asks the engine to flush its saves).
         cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
+            // While waiting for the player, gpui itself ends the loop once the window is
+            // destroyed; quitting here would be queued ahead of that.
+            if cx.windows().is_empty() && !WAITING_FOR_PLAYER.load(Ordering::SeqCst) {
                 cx.quit();
             }
+        })
+        .detach();
+
+        // Flush saves before the process ends. Not while waiting for the player: the engine has
+        // to stay up to record the viewing (see `finish_waiting`).
+        cx.on_app_quit(|_| {
+            if !WAITING_FOR_PLAYER.load(Ordering::SeqCst) {
+                flush();
+            }
+            std::future::ready(())
         })
         .detach();
 
@@ -1007,6 +1047,29 @@ fn main() {
         .detach();
         cx.activate(true);
     });
+
+    finish_waiting();
+}
+
+/// After "Close tana" with a timed player: the process stays, windowless, until the player
+/// closes and the engine has recorded the viewing, then flushes the saves.
+fn finish_waiting() {
+    if !WAITING_FOR_PLAYER.load(Ordering::SeqCst) {
+        return;
+    }
+    while OPEN_PLAYERS.load(Ordering::SeqCst) > 0 {
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    flush();
+}
+
+/// Has the engine write its saves, and blocks while it does. Blocking, because gpui gives quit
+/// futures only 100 ms.
+fn flush() {
+    if let Some(engine) = ENGINE.get() {
+        engine.send(Command::Shutdown);
+        std::thread::sleep(FLUSH_TIME);
+    }
 }
 
 /// glibc's defaults suit servers, not a desktop app with a dozen idle threads: every thread that

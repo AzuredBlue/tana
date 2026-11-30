@@ -94,6 +94,10 @@ pub enum Event {
     Players(Vec<DetectedPlayer>),
     ImageReady { media_id: i32, kind: ImageKind, path: PathBuf },
     Settings(Settings),
+    /// The player was launched. `timed`: its closing will be reported with `PlayerClosed`.
+    Playing { timed: bool },
+    /// A timed player closed and the engine has decided whether the episode counted.
+    PlayerClosed,
 }
 
 #[derive(Clone)]
@@ -677,9 +681,11 @@ impl Engine {
             Ok(waiter) => {
                 let Some(ep) = episode else {
                     self.toast("Playing");
+                    self.emit(Event::Playing { timed: false });
                     return;
                 };
                 self.toast(format!("Playing episode {ep}"));
+                let mut timed = false;
                 if let Some(waiter) = waiter {
                     // If tana quits first the send fails and nothing is recorded.
                     let (tx, key) = (self.tx.clone(), key.clone());
@@ -687,10 +693,12 @@ impl Engine {
                         let elapsed = waiter();
                         let _ = tx.send(Msg::Cmd(Command::PlayerClosed { key, episode: ep, elapsed }));
                     });
-                    if let Err(e) = spawned {
-                        log::warn!("cannot time the player: {e}");
+                    match spawned {
+                        Ok(_) => timed = true,
+                        Err(e) => log::warn!("cannot time the player: {e}"),
                     }
                 }
+                self.emit(Event::Playing { timed });
             }
             Err(e) => self.toast(format!("{e:#}")),
         }
@@ -703,16 +711,14 @@ impl Engine {
             ShowKey::Media(id) => self.cache.media.get(id).and_then(|m| m.duration),
             ShowKey::Folder(_) => None,
         };
-        if !counts_as_watched(elapsed, minutes) {
-            return;
-        }
         let current = self.shelf.shows.iter().find(|s| &s.key == key).map_or(0, |s| s.progress);
-        if episode > current {
+        if counts_as_watched(elapsed, minutes) && episode > current {
             library::set_progress(&mut self.user, key, episode, now());
             self.mark_user();
             self.shelf_dirty = true;
             self.toast(format!("Marked episode {episode} watched"));
         }
+        self.emit(Event::PlayerClosed);
     }
 
     fn link_manual(&mut self, folder: PathBuf, media_id: Option<i32>) {
@@ -1566,6 +1572,11 @@ mod tests {
 
         h.handle.send(Command::Play { key: ShowKey::Media(20), episode: 1 });
         h.wait(|e| matches!(e, Event::Toast(t) if t == "Playing episode 1").then_some(()));
+        h.wait(|e| matches!(e, Event::Playing { timed: false }).then_some(()));
+        // A file with no episode number is announced too.
+        let path = folder.join(UNKNOWN.1);
+        h.handle.send(Command::PlayFile { key: ShowKey::Media(20), path, episode: None });
+        h.wait(|e| matches!(e, Event::Playing { timed: false }).then_some(()));
         // Not timed (the launcher gave no waiter): Play alone moves nothing.
         std::thread::sleep(Duration::from_millis(300));
         h.handle.send(Command::SetOffset { folder: folder.clone(), offset: None });
@@ -1620,14 +1631,19 @@ mod tests {
         h.wait_shelf(|s| s.shows.iter().any(|s| s.key == ShowKey::Media(10) && s.folder.is_some()));
         h.handle.send(Command::Play { key: ShowKey::Media(10), episode: 3 });
         h.wait(|e| matches!(e, Event::Toast(t) if t == "Playing episode 3").then_some(()));
+        h.wait(|e| matches!(e, Event::Playing { timed: true }).then_some(()));
         // Give the player thread time to report back, then read what the engine decided.
         let deadline = Instant::now() + Duration::from_millis(600);
         let mut marked = None;
+        let mut closed = 0;
         while let Ok(e) = h.rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            if let Event::Toast(t) = e {
-                marked = Some(t);
+            match e {
+                Event::Toast(t) => marked = Some(t),
+                Event::PlayerClosed => closed += 1,
+                _ => {}
             }
         }
+        assert_eq!(closed, 1, "the close is reported whether or not it counted");
         h.handle.send(Command::SetOffset { folder: h.lib.join("Frieren"), offset: None });
         let shelf = h.wait_shelf(|_| true);
         let progress = shelf.shows.iter().find(|s| s.key == ShowKey::Media(10)).unwrap().progress;

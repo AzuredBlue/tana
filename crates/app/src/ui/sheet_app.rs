@@ -1,4 +1,4 @@
-//! The app settings sheet: library folders, AniList, player, and titles.
+//! The app settings sheet: library folders, AniList, player, after playing, and titles.
 //! Short enough to show without scrolling at 820 px of window height.
 
 use std::path::PathBuf;
@@ -8,7 +8,7 @@ use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, px, svg,
 };
-use tana_core::model::{PlayerChoice, Settings, TitleLanguage};
+use tana_core::model::{AfterPlay, PlayerChoice, Settings, TitleLanguage};
 
 use crate::assets::{ICON_FOLDER, ICON_MINUS, ICON_PLUS};
 use crate::relative_time;
@@ -31,6 +31,7 @@ impl TanaApp {
             .child(self.search_roots_row(cx))
             .child(self.anilist_row())
             .child(self.player_row(cx))
+            .child(self.after_play_row(cx))
             .child(self.titles_row(cx))
             .into_any_element()
     }
@@ -209,6 +210,29 @@ impl TanaApp {
                     .into_any_element(),
             ),
             list,
+        )
+        .into_any_element()
+    }
+
+    fn after_play_row(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let current = self.settings.after_play;
+        let option = |label: &'static str, after: AfterPlay, cx: &mut Context<Self>| {
+            let this = cx.entity().downgrade();
+            let action: PlainAction = Rc::new(move |_window, cx| {
+                this.update(cx, |app, cx| app.change_settings(cx, |s| s.after_play = after)).ok();
+            });
+            (label, current == after, action)
+        };
+        row_inline(
+            "After playing",
+            segmented(
+                "after-play",
+                vec![
+                    option("Stay open", AfterPlay::Stay, cx),
+                    option("Minimise", AfterPlay::Minimize, cx),
+                    option("Close tana", AfterPlay::Close, cx),
+                ],
+            ),
         )
         .into_any_element()
     }

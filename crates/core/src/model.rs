@@ -123,6 +123,16 @@ pub enum TitleLanguage {
     Romaji,
 }
 
+/// What tana's window does once an episode has launched.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum AfterPlay {
+    #[default]
+    Stay,
+    Minimize,
+    /// The window goes away; tana exits once a timed player has closed.
+    Close,
+}
+
 /// What Play opens an episode with.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum PlayerChoice {
@@ -143,6 +153,7 @@ pub struct Settings {
     pub search_roots: Vec<PathBuf>,
     pub anilist_user: String,
     pub player: PlayerChoice,
+    pub after_play: AfterPlay,
     pub title_language: TitleLanguage,
     /// Minutes between list syncs while the window is in use.
     pub sync_minutes: u32,
@@ -155,6 +166,7 @@ impl Default for Settings {
             search_roots: Vec::new(),
             anilist_user: String::new(),
             player: PlayerChoice::SystemDefault,
+            after_play: AfterPlay::Stay,
             title_language: TitleLanguage::English,
             sync_minutes: 5,
         }
