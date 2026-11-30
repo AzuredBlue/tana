@@ -97,6 +97,20 @@ pub(crate) struct TanaApp {
 
     #[cfg(debug_assertions)]
     boot: Option<String>,
+    #[cfg(debug_assertions)]
+    debug: DebugState,
+}
+
+/// What `TANA_BOOT` modes leave behind for the next render (debug builds only).
+#[cfg(debug_assertions)]
+#[derive(Default)]
+struct DebugState {
+    /// Scroll the shelf to its last row (`shelf-end`).
+    scroll_end: bool,
+    /// Draw a tooltip in the top bar, since a screenshot has no pointer to rest on a button
+    /// (`tip`).
+    tip_wanted: bool,
+    tip: Option<gpui::AnyView>,
 }
 
 impl TanaApp {
@@ -224,6 +238,8 @@ impl TanaApp {
             players: Vec::new(),
             #[cfg(debug_assertions)]
             boot: std::env::var("TANA_BOOT").ok(),
+            #[cfg(debug_assertions)]
+            debug: DebugState::default(),
         }
     }
 
@@ -292,6 +308,10 @@ impl TanaApp {
         self.boot = None;
         match mode.as_str() {
             // Forces the first card of the shelf into its hover state.
+            // The shelf scrolled to its last section.
+            "shelf-end" => self.debug.scroll_end = true,
+            // The refresh tooltip, drawn in place.
+            "tip" => self.debug.tip_wanted = true,
             "hover" => self.hovered = self.first_card(),
             // The same, with the card's gear menu open.
             "menu" => self.menu = self.first_card(),
@@ -299,7 +319,16 @@ impl TanaApp {
             // The show page with its settings panel docked.
             "show-panel" => self.open_show_settings(&show, cx),
             // The same, scrolled to the folder row (what "Link folder" does).
-            "show-folder" => self.open_folder_settings(&show, cx),
+            "show-folder" => {
+                // A greyed show if the list has one, as "Link folder" does.
+                let key = self
+                    .shelf
+                    .shows
+                    .iter()
+                    .find(|s| s.is_greyed())
+                    .map_or(show.clone(), |s| s.key.clone());
+                self.open_folder_settings(&key, cx);
+            }
             // The same, with the episode numbers expanded.
             "show-numbers" => {
                 self.open_show_settings(&show, cx);
@@ -741,6 +770,13 @@ impl TanaApp {
             self.list_sig = Some(sig);
             self.list_shelf_ptr = shelf_ptr;
         }
+        #[cfg(debug_assertions)]
+        if std::mem::take(&mut self.debug.scroll_end) {
+            self.list_state.scroll_to(gpui::ListOffset {
+                item_ix: items.len().saturating_sub(4),
+                offset_in_item: px(0.),
+            });
+        }
 
         let body = if items.is_empty() {
             empty_state(format!("No shows match \u{201c}{}\u{201d}.", self.filter_text.trim()), None)
@@ -830,6 +866,16 @@ impl Render for TanaApp {
 
         let toasts: Vec<SharedString> = self.toasts.iter().map(|(_, m)| m.clone()).collect();
 
+        #[cfg(debug_assertions)]
+        let debug_tip = {
+            if self.debug.tip_wanted && self.debug.tip.is_none() {
+                self.debug.tip = Some(tip(self.sync_text())(window, cx));
+            }
+            self.debug.tip.clone().map(|view| div().absolute().top(px(58.)).right(px(70.)).child(view))
+        };
+        #[cfg(not(debug_assertions))]
+        let debug_tip: Option<gpui::Div> = None;
+
         div()
             .key_context("Shelf")
             .track_focus(&self.focus)
@@ -849,6 +895,7 @@ impl Render for TanaApp {
             )
             .children(sheet_view)
             .child(toast_area(&toasts))
+            .children(debug_tip)
             .children(titlebar::frame(window))
     }
 }
