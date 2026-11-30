@@ -9,13 +9,17 @@ use gpui::{Hsla, Pixels, Rgba, px, rgb};
 pub fn ai() -> Hsla {
     rgb(0x000000).into()
 }
-/// Surfaces: sheets, hovered rows, poster placeholder.
+/// Surfaces: sheets, hovered rows, poster placeholder (kisetsu Subtle `--surface`).
 pub fn kon() -> Hsla {
-    rgb(0x141414).into()
+    rgb(0x161820).into()
 }
-/// Controls at rest, selected tab ground.
+/// Controls at rest, selected tab ground (kisetsu Subtle `--raised`).
 pub fn kon_raised() -> Hsla {
-    rgb(0x222222).into()
+    rgb(0x22242C).into()
+}
+/// Dividers and control edges (kisetsu Subtle `--line-soft`).
+pub fn line() -> Hsla {
+    rgb(0x23262D).into()
 }
 /// Primary text.
 pub fn washi() -> Hsla {
@@ -24,6 +28,10 @@ pub fn washi() -> Hsla {
 /// Secondary text, counts.
 pub fn nezumi() -> Hsla {
     rgb(0x9A9CB0).into()
+}
+/// Secondary text one step brighter: a hovered card's meta line (kisetsu `--text-2`).
+pub fn nezumi_light() -> Hsla {
+    rgb(0xC5C7CD).into()
 }
 /// The one app accent.
 pub fn kaki() -> Hsla {
@@ -84,18 +92,6 @@ fn parse_cover(cover_color: Option<&str>) -> Option<Hsla> {
     let mut color: Hsla = rgb(hex).into();
     color.a = 1.0;
     Some(color)
-}
-
-/// The dark panel behind a hovered card's caption, in the show's hue (`kon_raised` without one).
-pub fn show_panel(cover_color: Option<&str>) -> Hsla {
-    match parse_cover(cover_color) {
-        Some(mut c) => {
-            c.l = 0.2;
-            c.s = c.s.min(0.5);
-            c
-        }
-        None => kon_raised(),
-    }
 }
 
 /// A light tint of the show's hue for the hovered title (`kaki` without one).

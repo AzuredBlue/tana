@@ -127,7 +127,6 @@ pub fn poster_card(show: &Show, width: Pixels, hovered: bool, handlers: &CardHan
     let mut poster = div()
         .relative()
         .size_full()
-        .top(if hovered { px(-2.) } else { px(0.) })
         .child(
             div()
                 .absolute()
@@ -230,8 +229,8 @@ pub fn poster_card(show: &Show, width: Pixels, hovered: bool, handlers: &CardHan
         }
     }
 
-    // Caption: meta line first, title below. On hover the caption sits on a panel in the show's
-    // colour and the title takes a tint of it; the padding is constant so the text never moves.
+    // Caption: meta line first, title below. On hover only the title takes a tint of the show's
+    // colour (AniList style) and the meta line brightens one step; nothing moves.
     let cover = show.media.as_ref().and_then(|m| m.cover_color.as_deref());
     let title_color = if hovered {
         theme::show_tint(cover)
@@ -247,9 +246,6 @@ pub fn poster_card(show: &Show, width: Pixels, hovered: bool, handlers: &CardHan
         .flex()
         .flex_col()
         .gap(px(2.))
-        .rounded_bl(theme::RADIUS_POSTER)
-        .rounded_br(theme::RADIUS_POSTER)
-        .when(hovered, |d| d.bg(theme::show_panel(cover)))
         .child(
             div()
                 .h(px(16.))
@@ -259,7 +255,7 @@ pub fn poster_card(show: &Show, width: Pixels, hovered: bool, handlers: &CardHan
                 .gap(px(8.))
                 .text_size(theme::TEXT_META)
                 .line_height(px(16.))
-                .text_color(theme::nezumi())
+                .text_color(if hovered { theme::nezumi_light() } else { theme::nezumi() })
                 .child(div().min_w_0().truncate().child(next_action(show)))
                 .child(div().flex_none().child(progress_text(show))),
         )

@@ -13,7 +13,13 @@ impl Render for Empty {
 }
 
 fn main() {
-    Application::new().run(|cx: &mut App| {
+    // Set TANA_TRACE_STARTUP=1 to print how long gpui takes before its `run` closure starts.
+    let start = std::time::Instant::now();
+    let trace = std::env::var_os("TANA_TRACE_STARTUP").is_some();
+    Application::new().run(move |cx: &mut App| {
+        if trace {
+            eprintln!("[empty] gpui app running {:.1} ms", start.elapsed().as_secs_f64() * 1e3);
+        }
         let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
         cx.open_window(
             WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },

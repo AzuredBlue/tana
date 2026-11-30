@@ -161,7 +161,7 @@ pub fn sheet(
                 .w(width)
                 .bg(theme::kon())
                 .border_l_1()
-                .border_color(gpui::rgb(0x2A2A2A))
+                .border_color(theme::line())
                 .flex()
                 .flex_col()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

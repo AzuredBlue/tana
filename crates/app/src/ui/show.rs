@@ -28,7 +28,7 @@ const ROW_HEIGHT: f32 = 40.0;
 const SYNOPSIS_MAX_CHARS: usize = 320;
 
 fn divider() -> gpui::Div {
-    div().h(px(1.)).w_full().bg(gpui::rgb(0x2A2A2A))
+    div().h(px(1.)).w_full().bg(theme::line())
 }
 
 /// AniList descriptions carry `<br>`, `<i>` and HTML entities.
