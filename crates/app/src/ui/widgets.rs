@@ -14,6 +14,7 @@ use gpui::{
 
 use crate::assets::{ICON_CLOSE, ICON_MINUS, ICON_PLUS};
 use crate::theme;
+use crate::ui::smooth_scroll::{SmoothScroll, handle_scroller};
 
 actions!(tana, [Dismiss, FocusFilter]);
 
@@ -158,7 +159,7 @@ pub fn panel_header(
 pub fn sheet(
     title: impl Into<SharedString>,
     body: impl IntoElement,
-    scroll: ScrollHandle,
+    (scroll, smooth): (ScrollHandle, SmoothScroll),
     on_close: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let on_close = Rc::new(on_close);
@@ -202,15 +203,16 @@ pub fn sheet(
                     panel_header(title, move |window, cx| close_button(window, cx)),
                 )
                 .child(
-                    div()
-                        .id("sheet-body")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .track_scroll(&scroll)
-                        .px(px(24.))
-                        .pb(px(24.))
-                        .child(body),
+                    div().relative().flex_1().min_h_0().child(smooth.element(handle_scroller(&scroll))).child(
+                        div()
+                            .id("sheet-body")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&scroll)
+                            .px(px(24.))
+                            .pb(px(24.))
+                            .child(body),
+                    ),
                 )
                 .with_animation(
                     "sheet-slide",

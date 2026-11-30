@@ -9,6 +9,7 @@ pub mod panel_show;
 pub mod shelf;
 pub mod sheet_app;
 pub mod show;
+pub mod smooth_scroll;
 pub mod titlebar;
 #[allow(dead_code)]
 pub mod widgets;

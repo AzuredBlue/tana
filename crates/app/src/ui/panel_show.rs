@@ -21,6 +21,7 @@ use crate::assets::{
 };
 use crate::theme;
 use crate::ui::image_cache::LruImageCache;
+use crate::ui::smooth_scroll::handle_scroller;
 use crate::ui::widgets::{
     button_secondary, ellipsize_middle, icon_button_tip, panel_header, row, row_label, stepper,
 };
@@ -126,14 +127,20 @@ impl TanaApp {
                     }))
                     .child(
                         div()
-                            .id("show-panel-body")
+                            .relative()
                             .flex_1()
                             .min_h_0()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.panel_scroll)
-                            .px(px(20.))
-                            .pb(px(20.))
-                            .children(rows),
+                            .child(self.panel_smooth.element(handle_scroller(&self.panel_scroll)))
+                            .child(
+                                div()
+                                    .id("show-panel-body")
+                                    .size_full()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.panel_scroll)
+                                    .px(px(20.))
+                                    .pb(px(20.))
+                                    .children(rows),
+                            ),
                     ),
             )
             .into_any_element()

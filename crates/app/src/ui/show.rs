@@ -21,6 +21,7 @@ use crate::theme;
 use crate::ui::card::{placeholder, poster_path};
 use crate::ui::image_cache::LruImageCache;
 use crate::ui::menu::{flyout, menu_item};
+use crate::ui::smooth_scroll::handle_scroller;
 use crate::ui::titlebar;
 use crate::ui::widgets::{
     button_primary, button_secondary, ellipsize_middle, heading, human_size, icon_button_tip,
@@ -422,18 +423,29 @@ impl TanaApp {
             .flex()
             .flex_row()
             .child(
-                div().relative().flex_1().min_w_0().h_full().child(
-                    div().id(scroll_id).size_full().overflow_y_scroll().child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(self.page_smooth.element(handle_scroller(&self.page_scroll)))
+                    .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .pb(px(64.))
-                            .child(banner_block)
-                            .child(header)
-                            .children(synopsis_block)
-                            .child(episodes),
+                            .id(scroll_id)
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.page_scroll)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .pb(px(64.))
+                                    .child(banner_block)
+                                    .child(header)
+                                    .children(synopsis_block)
+                                    .child(episodes),
+                            ),
                     ),
-                ),
             )
             .children(panel)
             .child(overlay)

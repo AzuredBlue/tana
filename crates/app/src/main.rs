@@ -27,6 +27,7 @@ use crate::assets::{Assets, ICON_FOLDER, ICON_GEAR, ICON_REFRESH};
 use crate::ui::card::{CardAction, CardHandlers};
 use crate::ui::image_cache::LruImageCache;
 use crate::ui::input::{InputEvent, TextInput};
+use crate::ui::smooth_scroll::SmoothScroll;
 use crate::ui::titlebar;
 use crate::ui::shelf::{
     build_items, empty_state, grid_layout, new_list_state, poster_cache_capacity, shelf_list,
@@ -57,6 +58,7 @@ pub(crate) struct TanaApp {
     filter: Entity<TextInput>,
     filter_text: String,
     list_state: ListState,
+    shelf_smooth: SmoothScroll,
     list_sig: Option<(String, usize, usize)>,
     list_shelf_ptr: usize,
     hovered: Option<ShowKey>,
@@ -81,6 +83,10 @@ pub(crate) struct TanaApp {
     /// Its "Episode numbers" row shows the stepper.
     pub(crate) numbers_open: bool,
     pub(crate) panel_scroll: ScrollHandle,
+    pub(crate) panel_smooth: SmoothScroll,
+    /// The show page's own scroll (one handle; opening a show scrolls it back to the top).
+    pub(crate) page_scroll: ScrollHandle,
+    pub(crate) page_smooth: SmoothScroll,
     pub(crate) scroll_to_folder: bool,
     /// The "more" menu in the episode list's header is open.
     pub(crate) episodes_menu: bool,
@@ -88,6 +94,7 @@ pub(crate) struct TanaApp {
 
     // The app settings sheet.
     pub(crate) sheet_scroll: ScrollHandle,
+    pub(crate) sheet_smooth: SmoothScroll,
     pub(crate) search_input: Entity<TextInput>,
     pub(crate) search_results: Option<Vec<Media>>,
     search_gen: u64,
@@ -111,6 +118,9 @@ struct DebugState {
     /// (`tip`).
     tip_wanted: bool,
     tip: Option<gpui::AnyView>,
+    /// When the `wheel` script started, and how many of its notches went out.
+    wheel: Option<std::time::Instant>,
+    wheel_sent: usize,
 }
 
 impl TanaApp {
@@ -211,6 +221,7 @@ impl TanaApp {
             filter,
             filter_text: String::new(),
             list_state: new_list_state(0),
+            shelf_smooth: SmoothScroll::default(),
             list_sig: None,
             list_shelf_ptr: 0,
             hovered: None,
@@ -226,10 +237,14 @@ impl TanaApp {
             show_panel: false,
             numbers_open: false,
             panel_scroll: ScrollHandle::new(),
+            panel_smooth: SmoothScroll::default(),
+            page_scroll: ScrollHandle::new(),
+            page_smooth: SmoothScroll::default(),
             scroll_to_folder: false,
             episodes_menu: false,
             episodes_menu_closed_at: None,
             sheet_scroll: ScrollHandle::new(),
+            sheet_smooth: SmoothScroll::default(),
             search_input,
             search_results: None,
             search_gen: 0,
@@ -312,6 +327,7 @@ impl TanaApp {
             "shelf-end" => self.debug.scroll_end = true,
             // The refresh tooltip, drawn in place.
             "tip" => self.debug.tip_wanted = true,
+            "wheel" => self.debug.wheel = Some(std::time::Instant::now()),
             "hover" => self.hovered = self.first_card(),
             // The same, with the card's gear menu open.
             "menu" => self.menu = self.first_card(),
@@ -345,6 +361,30 @@ impl TanaApp {
             }
             "app" => self.open_app_settings(cx),
             _ => {}
+        }
+    }
+
+    /// `TANA_BOOT=wheel`: feeds the shelf's smooth scroller the distance of wheel notches (the
+    /// same `add` the wheel handler calls) and logs the scroll position every frame. Three
+    /// notches apart, then one more two frames after the third (a retarget), then quits.
+    #[cfg(debug_assertions)]
+    fn debug_wheel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(start) = self.debug.wheel else { return };
+        window.request_animation_frame();
+        let ms = start.elapsed().as_millis();
+        let notches = [500, 1500, 2500, 2540];
+        while self.debug.wheel_sent < notches.len() && ms >= notches[self.debug.wheel_sent] {
+            self.shelf_smooth.add(crate::ui::smooth_scroll::notch_distance(
+                &gpui::ScrollDelta::Lines(gpui::point(0.0, -3.0)),
+            )
+            .unwrap_or(0.0));
+            eprintln!("[wheel] {ms:>5} ms: notch {}", self.debug.wheel_sent + 1);
+            self.debug.wheel_sent += 1;
+        }
+        let y = -f32::from(self.list_state.scroll_px_offset_for_scrollbar().y);
+        eprintln!("[wheel] {ms:>5} ms: offset {y:.1}");
+        if ms > 4000 {
+            cx.quit();
         }
     }
 
@@ -385,6 +425,7 @@ impl TanaApp {
         self.synopsis_open = false;
         self.show_panel = false;
         self.episodes_menu = false;
+        self.page_scroll.set_offset(gpui::point(px(0.), px(0.)));
         self.route = Route::Show(key.clone());
         cx.notify();
     }
@@ -791,6 +832,7 @@ impl TanaApp {
                 self.menu.clone(),
                 self.handlers(cx),
                 self.posters.clone(),
+                &self.shelf_smooth,
             )
             .into_any_element()
         };
@@ -835,6 +877,8 @@ impl Render for TanaApp {
                 let top_bar = self.top_bar(window, cx);
                 let notice = self.missing_notice();
                 let content = self.content(window, cx);
+                #[cfg(debug_assertions)]
+                self.debug_wheel(window, cx);
                 div()
                     .size_full()
                     .flex()
@@ -859,7 +903,8 @@ impl Render for TanaApp {
         let sheet_view = self.sheet_open.then(|| {
             let this = cx.entity().downgrade();
             let body = self.app_sheet_body(cx);
-            sheet("Settings", body, self.sheet_scroll.clone(), move |_window, cx| {
+            let scroll = (self.sheet_scroll.clone(), self.sheet_smooth.clone());
+            sheet("Settings", body, scroll, move |_window, cx| {
                 this.update(cx, |app, cx| app.close_sheet(cx)).ok();
             })
         });

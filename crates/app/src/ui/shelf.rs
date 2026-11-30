@@ -13,6 +13,7 @@ use tana_core::library::{Shelf, ShelfSection, ShowKey};
 use crate::theme;
 use crate::ui::card::{CAPTION_HEIGHT, CardHandlers, poster_card};
 use crate::ui::image_cache::LruImageCache;
+use crate::ui::smooth_scroll::{SmoothScroll, list_scroller};
 
 const GAP_X: f32 = 24.0;
 const GAP_Y: f32 = 20.0;
@@ -88,10 +89,12 @@ pub fn shelf_list(
     menu: Option<ShowKey>,
     handlers: CardHandlers,
     images: Entity<LruImageCache>,
+    smooth: &SmoothScroll,
 ) -> impl IntoElement {
     let card_width = layout.card_width;
     let card_height = card_width * 1.5 + px(CAPTION_HEIGHT);
-    list(state, move |ix, _window, _cx| match &items[ix] {
+    let wheel = smooth.element(list_scroller(&state));
+    let list = list(state, move |ix, _window, _cx| match &items[ix] {
         ShelfItem::Heading { title, count } => div()
             .h(px(HEADING_HEIGHT))
             .px(theme::GUTTER)
@@ -128,7 +131,8 @@ pub fn shelf_list(
             }))
             .into_any_element(),
     })
-    .size_full()
+    .size_full();
+    div().relative().size_full().child(wheel).child(list)
 }
 
 /// A message in the shelf area, with an optional action below it.
