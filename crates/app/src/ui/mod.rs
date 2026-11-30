@@ -2,6 +2,7 @@ pub mod card;
 pub mod image_cache;
 #[allow(dead_code)]
 pub mod input;
+pub mod menu;
 pub mod onboarding;
 pub mod shelf;
 pub mod sheet_app;

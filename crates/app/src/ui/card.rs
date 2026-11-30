@@ -6,16 +6,17 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, App, BoxShadow, Corner, Div, ElementId, Entity, InteractiveElement,
+    Animation, AnimationExt, AnyElement, App, BoxShadow, Corner, Div, ElementId, Entity, InteractiveElement,
     IntoElement, ObjectFit, ParentElement, Pixels, SharedString, StatefulInteractiveElement,
     Styled, StyledImage, Window, anchored, deferred, div, ease_out_quint, img, point, px, svg,
 };
 use gpui::prelude::FluentBuilder as _;
 use tana_core::library::{Show, ShowKey};
 
-use crate::assets::{ICON_GEAR, ICON_PLAY};
+use crate::assets::{ICON_CHECK, ICON_FILM, ICON_FOLDER, ICON_GEAR, ICON_LINK, ICON_PLAY};
 use crate::theme;
 use crate::ui::image_cache::LruImageCache;
+use crate::ui::menu::{flyout, menu_divider, menu_item};
 use crate::ui::widgets::button_primary;
 
 pub type CardAction = Rc<dyn Fn(&ShowKey, &mut Window, &mut App)>;
@@ -122,29 +123,17 @@ pub fn placeholder(title: SharedString) -> Div {
 /// One row of the card menu. Runs `action`, closing the menu first.
 fn menu_row(
     id: &'static str,
+    icon: &'static str,
     label: impl Into<SharedString>,
     key: &ShowKey,
     handlers: &CardHandlers,
     action: &CardAction,
-) -> impl IntoElement {
+) -> AnyElement {
     let (key, action, close) = (key.clone(), action.clone(), handlers.on_menu_close.clone());
-    div()
-        .id(id)
-        .h(px(34.))
-        .px(px(10.))
-        .flex()
-        .items_center()
-        .rounded(px(4.))
-        .text_size(theme::TEXT_BODY)
-        .text_color(theme::washi())
-        .cursor_pointer()
-        .hover(|s| s.bg(theme::kon_raised2()))
-        .child(label.into())
-        .on_click(move |_, window, cx| {
-            cx.stop_propagation();
-            close(&key, window, cx);
-            action(&key, window, cx);
-        })
+    menu_item(id, icon, label, move |window, cx| {
+        close(&key, window, cx);
+        action(&key, window, cx);
+    })
 }
 
 /// Soft lift under the round buttons drawn over the art (`0 2px 8px` at 45% black).
@@ -164,55 +153,34 @@ fn card_menu(show: &Show, handlers: &CardHandlers, poster_width: Pixels) -> gpui
     let key = &show.key;
     let close_key = key.clone();
     let close = handlers.on_menu_close.clone();
-    let mut menu = div()
-        .id("card-menu")
-        .occlude()
-        .w(px(210.))
-        .p(px(4.))
-        .flex()
-        .flex_col()
-        .rounded(px(8.))
-        .bg(theme::kon())
-        .border_1()
-        .border_color(theme::line_soft())
-        .shadow(vec![BoxShadow {
-            color: gpui::black().opacity(0.5),
-            offset: point(px(0.), px(12.)),
-            blur_radius: px(28.),
-            spread_radius: px(0.),
-        }])
-        .on_mouse_down_out(move |_, window, cx| close(&close_key, window, cx))
-        // A click on the menu's padding must not reach the card and open the show page.
-        .on_click(|_, _, cx| cx.stop_propagation());
+    let mut rows: Vec<AnyElement> = Vec::new();
     if show.is_greyed() {
-        menu = menu.child(menu_row("m-link", "Link folder\u{2026}", key, handlers, &handlers.on_link_folder));
+        rows.push(menu_row("m-link", ICON_LINK, "Link folder\u{2026}", key, handlers, &handlers.on_link_folder));
     } else {
-        menu = menu.child(menu_row("m-page", "Folder view", key, handlers, &handlers.on_open));
+        rows.push(menu_row("m-page", ICON_FILM, "Folder view", key, handlers, &handlers.on_open));
     }
-    menu = menu.child(menu_row("m-settings", "Show settings\u{2026}", key, handlers, &handlers.on_settings));
+    rows.push(menu_row("m-settings", ICON_GEAR, "Show settings\u{2026}", key, handlers, &handlers.on_settings));
     if show.folder.is_some() {
-        menu = menu.child(menu_row("m-folder", "Open folder", key, handlers, &handlers.on_open_folder));
+        rows.push(menu_row("m-folder", ICON_FOLDER, "Open folder", key, handlers, &handlers.on_open_folder));
     }
     if let Some(ep) = show.next_episode {
-        menu = menu.child(menu_row(
+        // Marking changes state; the rows above only navigate.
+        rows.push(menu_divider());
+        rows.push(menu_row(
             "m-watched",
+            ICON_CHECK,
             format!("Mark episode {ep} watched"),
             key,
             handlers,
             &handlers.on_mark_next,
         ));
     }
+    let menu = flyout("card-menu", 232., rows, move |window, cx| close(&close_key, window, cx));
     div()
         .absolute()
         .top_0()
         .left(poster_width)
-        .child(deferred(
-            anchored().anchor(Corner::TopLeft).child(menu.with_animation(
-                "menu-fade",
-                Animation::new(HOVER_FADE),
-                |el, delta| el.opacity(delta),
-            )),
-        ))
+        .child(deferred(anchored().anchor(Corner::TopLeft).child(menu)))
         .into_any_element()
 }
 
