@@ -17,6 +17,9 @@ pub struct Media {
     pub format: Option<String>,
     pub status: Option<String>,
     pub episodes: Option<u32>,
+    /// Minutes per episode, when AniList knows.
+    #[serde(default)]
+    pub duration: Option<u32>,
     pub season: Option<String>,
     pub season_year: Option<i32>,
     pub start_year: Option<i32>,

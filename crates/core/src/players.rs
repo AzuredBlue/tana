@@ -2,6 +2,7 @@
 
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
@@ -27,33 +28,86 @@ pub fn detect_players() -> Vec<DetectedPlayer> {
     players
 }
 
-/// Opens `file` with the chosen player, without waiting for it to close.
-pub fn launch(choice: &PlayerChoice, file: &Path) -> Result<()> {
+/// Blocks until the player process exits and returns how long it was open.
+pub type Waiter = Box<dyn FnOnce() -> Duration + Send>;
+
+/// Opens `file` with the chosen player and returns the means to time it, or `None` when the
+/// launch cannot be timed (the system's opener handed the file to another process).
+pub fn launch(choice: &PlayerChoice, file: &Path) -> Result<Option<Waiter>> {
     match choice {
-        PlayerChoice::SystemDefault => open_with_default(file),
+        PlayerChoice::SystemDefault => launch_default(file),
         PlayerChoice::Command { name, program, args } => {
-            if program.trim().is_empty() {
-                bail!("No program is set for {name}.");
-            }
-            let file_str = file.to_string_lossy();
-            let mut has_placeholder = false;
-            let mut argv: Vec<std::ffi::OsString> = Vec::new();
-            for arg in args {
-                if arg.contains("{file}") {
-                    has_placeholder = true;
-                    argv.push(arg.replace("{file}", &file_str).into());
-                } else {
-                    argv.push(arg.into());
-                }
-            }
-            if !has_placeholder {
-                argv.push(file.as_os_str().to_owned());
-            }
-            let mut cmd = Command::new(program);
-            cmd.args(argv);
-            spawn_detached(cmd).with_context(|| format!("Could not start {name}"))
+            let cmd = build_command(name, program, args, file)?;
+            spawn_timed(cmd).map(Some).with_context(|| format!("Could not start {name}"))
         }
     }
+}
+
+/// The command line for a program and its arguments, `{file}` replaced (or the file appended).
+fn build_command(name: &str, program: &str, args: &[String], file: &Path) -> Result<Command> {
+    if program.trim().is_empty() {
+        bail!("No program is set for {name}.");
+    }
+    let file_str = file.to_string_lossy();
+    let mut has_placeholder = false;
+    let mut argv: Vec<std::ffi::OsString> = Vec::new();
+    for arg in args {
+        if arg.contains("{file}") {
+            has_placeholder = true;
+            argv.push(arg.replace("{file}", &file_str).into());
+        } else {
+            argv.push(arg.into());
+        }
+    }
+    if !has_placeholder {
+        argv.push(file.as_os_str().to_owned());
+    }
+    let mut cmd = Command::new(program);
+    cmd.args(argv);
+    Ok(cmd)
+}
+
+/// The system's default program, run as a process of our own so it can be timed.
+#[cfg(windows)]
+fn launch_default(file: &Path) -> Result<Option<Waiter>> {
+    // `start /wait` returns when the program the file is associated with exits.
+    let mut cmd = Command::new("cmd");
+    cmd.args(["/c", "start", "", "/wait"]).arg(file);
+    spawn_timed(cmd).map(Some).context("Could not open the file with the system's default program")
+}
+
+/// The default handler's `Exec` is resolved and run directly; when that fails, `xdg-open` runs
+/// and the launch is not timed.
+#[cfg(not(windows))]
+fn launch_default(file: &Path) -> Result<Option<Waiter>> {
+    #[cfg(unix)]
+    if let Some(entry) = default_handler(file) {
+        let launched = build_command(&entry.name, &entry.program, &entry.args, file)
+            .and_then(|cmd| spawn_timed(cmd).map_err(Into::into));
+        match launched {
+            Ok(waiter) => return Ok(Some(waiter)),
+            Err(e) => log::warn!("default player {} did not start: {e:#}", entry.name),
+        }
+    }
+    open_with_default(file)?;
+    Ok(None)
+}
+
+/// Starts the command with no console or input and hands back its waiter.
+fn spawn_timed(mut cmd: Command) -> std::io::Result<Waiter> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW: no console flashes up for `cmd` or a console player.
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.spawn()?;
+    let started = Instant::now();
+    Ok(Box::new(move || {
+        let _ = child.wait();
+        started.elapsed()
+    }))
 }
 
 /// Opens `file` with whatever the system uses for it: `xdg-open` on Linux, the shell's `open`
@@ -107,6 +161,13 @@ struct DesktopEntry {
 /// Parses a .desktop file; `None` unless it is a visible application that opens `video/*`.
 #[cfg_attr(windows, allow(dead_code))]
 fn parse_desktop(text: &str) -> Option<DesktopEntry> {
+    parse_desktop_with(text, true)
+}
+
+/// Same, but the `video/*` MIME type is only required when `require_video` is set: the system's
+/// default handler for a file is trusted to open it.
+#[cfg_attr(windows, allow(dead_code))]
+fn parse_desktop_with(text: &str, require_video: bool) -> Option<DesktopEntry> {
     let mut in_entry = false;
     let (mut kind, mut name, mut exec, mut mime) = (None, None, None, String::new());
     let mut hidden = false;
@@ -133,7 +194,7 @@ fn parse_desktop(text: &str) -> Option<DesktopEntry> {
     if hidden || kind.as_deref() != Some("Application") {
         return None;
     }
-    if !mime.split(';').any(|m| m.trim().starts_with("video/")) {
+    if require_video && !mime.split(';').any(|m| m.trim().starts_with("video/")) {
         return None;
     }
     let mut tokens = tokenize_exec(&exec?);
@@ -214,17 +275,72 @@ fn desktop_dirs() -> Vec<std::path::PathBuf> {
     dirs
 }
 
+/// `xdg-mime query <args>`: its trimmed output, when it succeeds with any.
 #[cfg(unix)]
-fn detect_platform() -> Vec<DetectedPlayer> {
-    let default_id = Command::new("xdg-mime")
-        .args(["query", "default", "video/x-matroska"])
+fn xdg_mime(args: &[&str], arg: &std::ffi::OsStr) -> Option<String> {
+    Command::new("xdg-mime")
+        .arg("query")
+        .args(args)
+        .arg(arg)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+}
+
+/// The MIME type of a video file, from its extension (no process needed for the usual ones).
+#[cfg(unix)]
+fn mime_from_extension(file: &Path) -> Option<&'static str> {
+    Some(match file.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "mkv" => "video/x-matroska",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "avi" => "video/x-msvideo",
+        "mov" => "video/quicktime",
+        "ts" | "m2ts" => "video/mp2t",
+        "wmv" => "video/x-ms-wmv",
+        "flv" => "video/x-flv",
+        "ogm" | "ogv" => "video/ogg",
+        _ => return None,
+    })
+}
+
+/// The .desktop file with this id (`mpv.desktop`, or `kde-mpv.desktop` for `kde/mpv.desktop`) in
+/// the first of `dirs` that has it.
+#[cfg(unix)]
+fn find_desktop_file(id: &str, dirs: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
+    dirs.iter().find_map(|dir| {
+        let direct = dir.join(id);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        // `a-b.desktop` may live at `a/b.desktop`: try each dash as a folder separator.
+        id.match_indices('-').find_map(|(i, _)| {
+            let nested = dir.join(&id[..i]).join(&id[i + 1..]);
+            nested.is_file().then_some(nested).or_else(|| {
+                find_desktop_file(&id[i + 1..], std::slice::from_ref(&dir.join(&id[..i])))
+            })
+        })
+    })
+}
+
+/// What the system opens this video file with, from its default `.desktop` entry.
+#[cfg(unix)]
+fn default_handler(file: &Path) -> Option<DesktopEntry> {
+    let mime = mime_from_extension(file)
+        .map(str::to_string)
+        .or_else(|| xdg_mime(&["filetype"], file.as_os_str()))?;
+    let id = xdg_mime(&["default"], mime.as_ref())?;
+    let path = find_desktop_file(&id, &desktop_dirs())?;
+    parse_desktop_with(&std::fs::read_to_string(path).ok()?, false)
+}
+
+#[cfg(unix)]
+fn detect_platform() -> Vec<DetectedPlayer> {
+    let default_id = xdg_mime(&["default"], "video/x-matroska".as_ref());
 
     let mut seen = std::collections::HashSet::new();
     let mut players = Vec::new();
@@ -437,10 +553,64 @@ MimeType=video/x-matroska;
             args: vec!["-c".into(), "printf %s \"$1\" > \"$0\"".into(), out.to_string_lossy().into_owned()],
         };
         // `$0` is the out path; the file is appended after it as `$1`.
-        launch(&choice, Path::new("/x/ep 1.mkv")).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        let waiter = launch(&choice, Path::new("/x/ep 1.mkv")).unwrap().expect("a command is timed");
+        waiter();
         let text = std::fs::read_to_string(&out).unwrap_or_default();
         let _ = std::fs::remove_file(&out);
         assert_eq!(text, "/x/ep 1.mkv");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_waiter_measures_how_long_the_player_stayed_open() {
+        let choice = PlayerChoice::Command {
+            name: "sh".into(),
+            program: "sh".into(),
+            args: vec!["-c".into(), "sleep 0.4".into()],
+        };
+        let waiter = launch(&choice, Path::new("/x/ep 1.mkv")).unwrap().unwrap();
+        let open = waiter();
+        assert!(open >= Duration::from_millis(400) && open < Duration::from_secs(5), "{open:?}");
+    }
+
+    #[test]
+    fn a_missing_program_is_an_error_not_a_panic() {
+        let choice = PlayerChoice::Command { name: "x".into(), program: "  ".into(), args: vec![] };
+        assert!(launch(&choice, Path::new("/x/ep.mkv")).is_err());
+        let choice = PlayerChoice::Command { name: "x".into(), program: "/no/such/player".into(), args: vec![] };
+        assert!(launch(&choice, Path::new("/x/ep.mkv")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finds_mimes_and_the_default_handlers_desktop_file() {
+        assert_eq!(
+            mime_from_extension(Path::new("[SubsPlease] Yomi no Tsugai - 03 (1080p) [C212B7B5].mkv")),
+            Some("video/x-matroska")
+        );
+        assert_eq!(
+            mime_from_extension(Path::new("Blue.Box.S02E01.Deja.Vu.1080p.NF.WEB-DL.DUAL.DDP5.1.H.264-VARYG.MP4")),
+            Some("video/mp4")
+        );
+        assert_eq!(mime_from_extension(Path::new("notes.txt")), None);
+
+        let base = std::env::temp_dir().join(format!("tana-default-test-{}", std::process::id()));
+        let apps = base.join("applications");
+        std::fs::create_dir_all(apps.join("kde")).unwrap();
+        std::fs::write(apps.join("mpv.desktop"), MPV).unwrap();
+        std::fs::write(apps.join("kde/haruna.desktop"), MPV).unwrap();
+        let dirs = [base.join("missing"), apps.clone()];
+        assert_eq!(find_desktop_file("mpv.desktop", &dirs), Some(apps.join("mpv.desktop")));
+        assert_eq!(find_desktop_file("kde-haruna.desktop", &dirs), Some(apps.join("kde/haruna.desktop")));
+        assert_eq!(find_desktop_file("vlc.desktop", &dirs), None);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn the_default_handler_need_not_list_video_mime_types() {
+        let text = "[Desktop Entry]\nType=Application\nName=Haruna\nExec=haruna %U\n";
+        assert!(parse_desktop(text).is_none());
+        let e = parse_desktop_with(text, false).unwrap();
+        assert_eq!((e.program.as_str(), e.args.as_slice()), ("haruna", ["{file}".to_string()].as_slice()));
     }
 }
