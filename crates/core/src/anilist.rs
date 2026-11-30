@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::model::{ListEntry, ListStatus, Media, now};
-use governor::{Governor, RateHeaders};
+use governor::{Cause, Governor, RateHeaders};
 
 const ENDPOINT: &str = "https://graphql.anilist.co";
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -31,8 +31,14 @@ pub enum AniListError {
     UserNotFound,
     PrivateList,
     Network(String),
-    /// Too soon to ask again; the engine should retry after `retry_in`.
+    /// AniList answered 429; the engine should retry after `retry_in`.
     RateLimited { retry_in: Duration },
+    /// Not sent: tana's own pacing, or its pause after repeated failures. The engine waits
+    /// without telling the user.
+    Paced { retry_in: Duration },
+    /// Not sent: AniList said little of the quota is left. The engine waits without telling the
+    /// user.
+    QuotaLow { retry_in: Duration },
     Api(String),
 }
 
@@ -43,14 +49,27 @@ impl fmt::Display for AniListError {
             Self::PrivateList => f.write_str("That AniList list is private."),
             Self::Network(why) => write!(f, "Could not reach AniList ({why})."),
             Self::RateLimited { retry_in } => {
-                write!(f, "AniList is busy. Trying again in {} s.", retry_in.as_secs_f64().ceil() as u64)
+                write!(f, "AniList is busy. Trying again in {} s.", whole_secs(*retry_in))
             }
+            // Only seen after something the user did, such as a search.
+            Self::Paced { retry_in } => {
+                write!(f, "tana is waiting before it asks AniList again. Try in {} s.", whole_secs(*retry_in))
+            }
+            Self::QuotaLow { retry_in } => write!(
+                f,
+                "AniList's request limit for your connection is almost used up. Try in {} s.",
+                whole_secs(*retry_in)
+            ),
             Self::Api(why) => write!(f, "AniList answered with an error: {why}"),
         }
     }
 }
 
 impl std::error::Error for AniListError {}
+
+fn whole_secs(d: Duration) -> u64 {
+    d.as_secs_f64().ceil() as u64
+}
 
 pub type Result<T> = std::result::Result<T, AniListError>;
 
@@ -145,7 +164,8 @@ impl AniList {
         let mut seen_media = HashSet::new();
         for chunk in 1..=100 {
             let vars = json!({ "user": user, "chunk": chunk, "per": PER_CHUNK });
-            let data = self.post(query, vars)?;
+            let kind = if with_media { "list-full" } else { "list-light" };
+            let data = self.post(kind, false, query, vars)?;
             let (e, m, more) = parse_list_chunk(&data, with_media)?;
             for entry in e {
                 if seen_entries.insert(entry.media_id) {
@@ -174,7 +194,7 @@ impl AniList {
         );
         let mut out = Vec::new();
         for chunk in ids.chunks(MEDIA_PAGE) {
-            let data = self.post(&query, json!({ "ids": chunk }))?;
+            let data = self.post("media", false, &query, json!({ "ids": chunk }))?;
             out.extend(parse_media_array(&data["Page"]["media"]));
         }
         Ok(out)
@@ -182,10 +202,19 @@ impl AniList {
 
     /// One result list per query, in input order, six queries per request.
     pub fn search_many(&self, queries: &[String]) -> Result<Vec<Vec<Media>>> {
+        self.search(queries, false)
+    }
+
+    /// A search the user typed: it may use the requests the governor keeps in reserve.
+    pub fn search_by_hand(&self, query: &str) -> Result<Vec<Media>> {
+        Ok(self.search(&[query.to_string()], true)?.pop().unwrap_or_default())
+    }
+
+    fn search(&self, queries: &[String], by_hand: bool) -> Result<Vec<Vec<Media>>> {
         let mut out = Vec::with_capacity(queries.len());
         for batch in queries.chunks(SEARCHES_PER_REQUEST) {
             let (query, vars) = search_request(batch);
-            let data = self.post(&query, vars)?;
+            let data = self.post("search", by_hand, &query, vars)?;
             for i in 0..batch.len() {
                 out.push(parse_media_array(&data[format!("q{i}")]["media"]));
             }
@@ -199,11 +228,20 @@ impl AniList {
 
     /// The single door to the API. Waits for a turn (at most 5 s), sends, reads the rate-limit
     /// headers, and after a 429 waits and retries once when the wait is short.
-    fn post(&self, query: &str, variables: Value) -> Result<Value> {
+    ///
+    /// `kind` only names the request in the log. The body is never logged: it holds the username.
+    fn post(&self, kind: &str, by_hand: bool, query: &str, variables: Value) -> Result<Value> {
         let body = json!({ "query": query, "variables": variables }).to_string();
         let mut retried = false;
         loop {
-            let wait = self.governor.lock().unwrap().acquire(self.mono()).map_err(rate_limited)?;
+            let turn = {
+                let mut gov = self.governor.lock().unwrap();
+                if by_hand { gov.acquire_by_hand(self.mono()) } else { gov.acquire(self.mono()) }
+            };
+            let wait = turn.map_err(|w| {
+                log::info!("AniList {kind}: not sent ({:?}), waiting {:.0} s", w.cause, w.seconds.ceil());
+                held_back(w)
+            })?;
             if wait > 0.0 {
                 std::thread::sleep(Duration::from_secs_f64(wait));
             }
@@ -211,12 +249,23 @@ impl AniList {
             let (status, headers, text) = match sent {
                 Ok(x) => x,
                 Err(why) => {
+                    log::info!("AniList {kind}: no answer ({why})");
                     self.governor.lock().unwrap().note_failure(self.mono());
                     return Err(AniListError::Network(why));
                 }
             };
             let mut gov = self.governor.lock().unwrap();
-            gov.note_response(self.mono(), &headers);
+            let others = gov.note_response(self.mono(), &headers);
+            let figure = |v: Option<f64>| v.map_or_else(|| "-".to_string(), |v| v.to_string());
+            log::info!(
+                "AniList {kind}: HTTP {status}, limit {}, remaining {}, retry-after {}",
+                figure(headers.limit),
+                figure(headers.remaining),
+                figure(headers.retry_after),
+            );
+            if others > 0 {
+                log::info!("AniList counts {others} requests that tana did not send (another program on this network?)");
+            }
             if status == 429 {
                 let seconds = gov.note_rate_limited(self.mono(), now() as f64, &headers);
                 drop(gov);
@@ -224,7 +273,7 @@ impl AniList {
                     retried = true;
                     continue;
                 }
-                return Err(rate_limited(governor::Wait { seconds }));
+                return Err(held_back(governor::Wait { seconds, cause: Cause::RateLimited }));
             }
             if status >= 500 {
                 gov.note_failure(self.mono());
@@ -268,8 +317,13 @@ pub(crate) fn user_agent() -> String {
     format!("tana/{}", env!("CARGO_PKG_VERSION"))
 }
 
-fn rate_limited(w: governor::Wait) -> AniListError {
-    AniListError::RateLimited { retry_in: Duration::from_secs_f64(w.seconds.max(1.0)) }
+fn held_back(w: governor::Wait) -> AniListError {
+    let retry_in = Duration::from_secs_f64(w.seconds.max(1.0));
+    match w.cause {
+        Cause::RateLimited => AniListError::RateLimited { retry_in },
+        Cause::QuotaLow => AniListError::QuotaLow { retry_in },
+        Cause::Pacing | Cause::Failing => AniListError::Paced { retry_in },
+    }
 }
 
 /// Builds the aliased search query for up to six search strings.

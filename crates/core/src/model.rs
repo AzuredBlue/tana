@@ -149,7 +149,8 @@ pub enum PlayerChoice {
 pub struct Settings {
     pub library_dirs: Vec<PathBuf>,
     /// Extra folders walked by name only for AniList list entries that have no folder in
-    /// `library_dirs`. When empty, the parent directory of each library folder is used.
+    /// `library_dirs`. When empty, the parent directory of each library folder is used (never a
+    /// whole drive).
     pub search_roots: Vec<PathBuf>,
     pub anilist_user: String,
     pub player: PlayerChoice,

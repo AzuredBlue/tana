@@ -621,7 +621,7 @@ impl TanaApp {
             return;
         }
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(400)).await;
+            cx.background_executor().timer(Duration::from_millis(600)).await;
             this.update(cx, |app, _| {
                 if app.search_gen == generation {
                     app.engine.send(Command::Search { query: text });

@@ -7,6 +7,9 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
+use regex::Regex;
 
 use crate::matcher::{ACCEPTABLE, CONFIDENT, TitleKey, best_match, is_season_only, score_media, title_key};
 use crate::model::{Cache, FolderLink, ListEntry, ListStatus, LocalProgress, Media, Settings, UserData};
@@ -50,8 +53,15 @@ pub fn folder_name_keys(folder: &FolderScan) -> Vec<TitleKey> {
 }
 
 /// What to search AniList for: the folder's name, or the title in its files when that is empty.
+/// In "Pack / Show" only the show is searched for, since "Series" or "Seasonal" finds nothing;
+/// a bare "Season 2" keeps the folder above it.
 pub fn search_query_for(folder: &FolderScan) -> String {
-    let cleaned = clean_name(&folder.name.replace(" / ", " "));
+    let parts: Vec<String> = folder.name.split(" / ").map(|p| strip_tags(&clean_name(p))).collect();
+    let mut start = parts.len().saturating_sub(1);
+    while start > 0 && is_season_only(&parts[start]) {
+        start -= 1;
+    }
+    let cleaned = parts[start..].join(" ").trim().to_string();
     if !cleaned.is_empty() {
         return cleaned;
     }
@@ -76,6 +86,24 @@ fn clean_name(name: &str) -> String {
         }
     }
     out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// "(BD 1080p)" and the like.
+static TAG_PARENS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\([^()]*\b(?:\d{3,4}p|bd|bdrip|blu-?ray|web-?dl|webrip|dvdrip|hevc|x26[45])\b[^()]*\)").unwrap()
+});
+/// From the first bare tag to the end ("2020 1080p BluRay ...").
+static TAG_TAIL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:\s(?:19|20)\d{2})?\s(?:\d{3,4}p|bdrip|blu-?ray|web-?dl|webrip|x26[45]|hevc)\b.*$").unwrap()
+});
+
+/// A folder name without release tags: AniList finds nothing when they are in the search.
+fn strip_tags(name: &str) -> String {
+    // "Title.2020.1080p..." separates words with dots.
+    let spaced = if name.contains(' ') { name.to_string() } else { name.replace('.', " ") };
+    let text = TAG_PARENS.replace_all(&spaced, " ");
+    let text = TAG_TAIL.replace(&text, "");
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 struct Proposal {
@@ -219,10 +247,24 @@ pub fn apply_search_results(
 
 /// Search roots to walk for list shows that have no folder in `library_dirs`.
 /// Uses `settings.search_roots` when non-empty; otherwise the unique parent directory of each
-/// library folder.
+/// library folder, but never a whole drive (`D:\`, `/`) and never a folder inside the library,
+/// which the library scan already reads.
 pub fn effective_search_roots(settings: &Settings) -> Vec<PathBuf> {
     let raw: Vec<PathBuf> = if settings.search_roots.is_empty() {
-        settings.library_dirs.iter().filter_map(|d| d.parent().map(Path::to_path_buf)).collect()
+        let library: Vec<PathBuf> =
+            settings.library_dirs.iter().map(|d| PathBuf::from(dir_key(d))).collect();
+        settings
+            .library_dirs
+            .iter()
+            .filter_map(|d| d.parent())
+            // A root has no parent of its own.
+            .filter(|p| p.parent().is_some())
+            .filter(|p| {
+                let key = PathBuf::from(dir_key(p));
+                !library.iter().any(|l| key.starts_with(l))
+            })
+            .map(Path::to_path_buf)
+            .collect()
     } else {
         settings.search_roots.clone()
     };
@@ -1018,6 +1060,48 @@ mod tests {
         assert_eq!(search_query_for(&f), "Real Title");
         let f = folder("Some Show / Season 2", &[]);
         assert_eq!(search_query_for(&f), "Some Show Season 2");
+    }
+
+    #[test]
+    fn search_query_leaves_out_the_category_folder_and_release_tags() {
+        for (name, query) in [
+            ("Seasonal / Yomi no Tsugai", "Yomi no Tsugai"),
+            ("Seasonal / Blue Box Season 2", "Blue Box Season 2"),
+            ("Series / Nichijou", "Nichijou"),
+            (
+                "Series / Fire Force S01-S02 1080p Dual Audio BDRip 10 bits DD x265-EMBER / Fire Force S02 1080p Dual Audio BDRip 10 bits DD x265-EMBER",
+                "Fire Force S02",
+            ),
+            // A bare season keeps the folder that names the show.
+            ("Series / Shinsekai Yori (From the New World) / Season 1", "Shinsekai Yori (From the New World) Season 1"),
+            ("The Garden of Words (BDRip 1080p Hi10 FLAC)", "The Garden of Words"),
+            ("Uma Musume Pretty Derby - Road to the Top! (2024) (BD 1080p)", "Uma Musume Pretty Derby - Road to the Top! (2024)"),
+            ("Ranma1-2 (2024) Season 3", "Ranma1-2 (2024) Season 3"),
+            ("[Judas] Bleach (Season 17 pt.2) [1080p]", "Bleach (Season 17 pt.2)"),
+            ("Josee.the.Tiger.and.the.Fish.2020.1080p.BluRay.Opus2.0.H.265-LYS1TH3A", "Josee the Tiger and the Fish"),
+            ("Clannad.2007.S02.1080p.BluRay.Opus2.0.H.265-Chucksmux", "Clannad 2007 S02"),
+        ] {
+            assert_eq!(search_query_for(&folder(name, &[])), query, "{name}");
+        }
+    }
+
+    #[test]
+    fn default_search_roots_never_cover_a_drive_or_what_a_library_already_holds() {
+        let mut settings = Settings::default();
+        let drive = if cfg!(windows) { "D:\\" } else { "/" };
+        settings.library_dirs = vec![PathBuf::from(drive).join("Torrents")];
+        assert_eq!(effective_search_roots(&settings), Vec::<PathBuf>::new());
+        settings.library_dirs = vec![PathBuf::from(drive)];
+        assert_eq!(effective_search_roots(&settings), Vec::<PathBuf>::new());
+        settings.library_dirs = vec![PathBuf::from("lib")];
+        assert_eq!(effective_search_roots(&settings), Vec::<PathBuf>::new());
+        // The parent of a library folder nested in another one is already scanned.
+        let torrents = PathBuf::from(drive).join("Media").join("Torrents");
+        settings.library_dirs = vec![torrents.clone(), torrents.join("Series").join("Old")];
+        assert_eq!(effective_search_roots(&settings), vec![PathBuf::from(drive).join("Media")]);
+        // A root the user chose is theirs, drive or not.
+        settings.search_roots = vec![PathBuf::from(drive)];
+        assert_eq!(effective_search_roots(&settings), vec![PathBuf::from(drive)]);
     }
 
     #[test]

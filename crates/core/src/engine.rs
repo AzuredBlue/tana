@@ -31,6 +31,9 @@ const SAVE_DELAY: Duration = Duration::from_secs(1);
 const FULL_SYNC_EVERY: i64 = 24 * 3600;
 const FOCUS_STALE_SECS: i64 = 120;
 const MEDIA_REFRESH_EVERY: i64 = 3600;
+/// How long a walk of the search roots is reused: a download makes the watcher rescan every
+/// couple of seconds, and the walk can cover thousands of folders.
+const SEARCH_WALK_TTL: Duration = Duration::from_secs(600);
 
 // ---------------------------------------------------------------------------------------------
 // Public API
@@ -118,6 +121,10 @@ pub trait AniListApi: Send {
     fn fetch_list_light(&self, user: &str) -> crate::anilist::Result<Vec<ListEntry>>;
     fn fetch_media(&self, ids: &[i32]) -> crate::anilist::Result<Vec<Media>>;
     fn search_many(&self, queries: &[String]) -> crate::anilist::Result<Vec<Vec<Media>>>;
+    /// One search the user typed.
+    fn search_by_hand(&self, query: &str) -> crate::anilist::Result<Vec<Media>> {
+        Ok(self.search_many(&[query.to_string()])?.pop().unwrap_or_default())
+    }
 }
 
 impl AniListApi for AniList {
@@ -132,6 +139,9 @@ impl AniListApi for AniList {
     }
     fn search_many(&self, queries: &[String]) -> crate::anilist::Result<Vec<Vec<Media>>> {
         AniList::search_many(self, queries)
+    }
+    fn search_by_hand(&self, query: &str) -> crate::anilist::Result<Vec<Media>> {
+        AniList::search_by_hand(self, query)
     }
 }
 
@@ -326,7 +336,8 @@ struct Engine {
     cache: Cache,
     library_scans: Vec<FolderScan>,
     scans: Vec<FolderScan>,
-    search_dirs_cache: Option<Vec<scan::CandidateDir>>,
+    /// The last walk of the search roots, and when it was made.
+    search_dirs_cache: Option<(Instant, Vec<scan::CandidateDir>)>,
     extra_scan_cache: HashMap<String, Vec<FolderScan>>,
     watcher: Option<LibraryWatcher>,
     shelf: Arc<Shelf>,
@@ -580,6 +591,7 @@ impl Engine {
                 self.reschedule_sync();
                 if focused && self.scan_missed_dirs {
                     // A drive that was not mounted may be now: scan again and watch it.
+                    self.search_dirs_cache = None;
                     self.start_watcher();
                     self.rescan_folders();
                 }
@@ -746,6 +758,7 @@ impl Engine {
         let new = self.user.settings.clone();
         self.mark_user();
         if old.library_dirs != new.library_dirs {
+            self.search_dirs_cache = None;
             self.start_watcher();
             self.rescan_folders();
         } else if old.search_roots != new.search_roots {
@@ -802,7 +815,6 @@ impl Engine {
     fn rescan_folders(&mut self) {
         self.scan_missed_dirs = !self.missing_dirs().is_empty();
         self.library_scans = scan::scan_library(&self.user.settings.library_dirs);
-        self.search_dirs_cache = None;
         self.extra_scan_cache.clear();
         self.rematch();
     }
@@ -853,8 +865,11 @@ impl Engine {
         if !missing.is_empty() {
             let roots = library::effective_search_roots(&self.user.settings);
             if !roots.is_empty() {
-                let candidates = self.search_dirs_cache.get_or_insert_with(|| {
-                    scan::list_candidate_dirs(&roots, &self.user.settings.library_dirs)
+                if self.search_dirs_cache.as_ref().is_some_and(|(at, _)| at.elapsed() > SEARCH_WALK_TTL) {
+                    self.search_dirs_cache = None;
+                }
+                let (_, candidates) = self.search_dirs_cache.get_or_insert_with(|| {
+                    (Instant::now(), scan::list_candidate_dirs(&roots, &self.user.settings.library_dirs))
                 });
                 let proposals = library::rank_search_candidates(candidates, &missing, &self.user);
                 let mut taken = HashSet::new();
@@ -914,6 +929,12 @@ impl Engine {
     fn on_error(&mut self, e: &AniListError, from_sync: bool) -> Option<i64> {
         let now_s = now();
         let retry = match e {
+            // tana held the request back: wait and try again, with nothing to report.
+            AniListError::Paced { retry_in } | AniListError::QuotaLow { retry_in } => {
+                self.status.syncing = false;
+                self.emit_status();
+                return Some(now_s + retry_in.as_secs_f64().ceil() as i64);
+            }
             AniListError::UserNotFound | AniListError::PrivateList => None,
             AniListError::RateLimited { retry_in } => Some(now_s + retry_in.as_secs().max(1) as i64),
             AniListError::Network(_) | AniListError::Api(_) => {
@@ -1101,48 +1122,47 @@ impl Engine {
             // The list is complete now: judge the links against it.
             self.relink();
         }
-        let second = self.search_queue.is_empty();
-        let mut pending =
-            std::mem::take(if second { &mut self.second_queue } else { &mut self.search_queue });
-        pending.reverse(); // pop() takes from the front of the original order
-
-        // Folders still needing this search, with their query.
-        let mut work: Vec<(FolderScan, String)> = Vec::new();
-        while let Some(path) = pending.pop() {
-            if work.len() == SEARCH_BATCH {
-                pending.push(path);
-                break;
-            }
-            let Some(scan) = self.scans.iter().find(|s| s.path == path) else { continue };
-            let link = self.user.links.get(&library::link_key(&path));
-            if link.is_some_and(|l| l.manual || l.media_id.is_some() || (!second && l.searched)) {
-                continue;
-            }
-            let query = if second { second_query(scan) } else { Some(library::search_query_for(scan)) };
-            match query.filter(|q| !simplify_query(q).is_empty()) {
-                Some(q) => work.push((scan.clone(), q)),
-                None if !second => {
-                    self.user.links.entry(library::link_key(&path)).or_default().searched = true;
-                    self.mark_user();
+        // Folders to deal with now, with their query and whether it is their second. Cached
+        // queries cost nothing; the rest go out in one request. First searches go first, and
+        // second ones fill what is left of the request.
+        let mut work: Vec<(FolderScan, String, bool)> = Vec::new();
+        let mut to_ask: Vec<String> = Vec::new();
+        for second in [false, true] {
+            let mut pending =
+                std::mem::take(if second { &mut self.second_queue } else { &mut self.search_queue });
+            pending.reverse(); // pop() takes from the front of the original order
+            while let Some(path) = pending.pop() {
+                let Some(scan) = self.scans.iter().find(|s| s.path == path) else { continue };
+                let link = self.user.links.get(&library::link_key(&path));
+                if link.is_some_and(|l| l.manual || l.media_id.is_some() || (!second && l.searched)) {
+                    continue;
                 }
-                None => {}
+                let query = if second { second_query(scan) } else { Some(library::search_query_for(scan)) };
+                let Some(q) = query.filter(|q| !simplify_query(q).is_empty()) else {
+                    if !second {
+                        self.user.links.entry(library::link_key(&path)).or_default().searched = true;
+                        self.mark_user();
+                    }
+                    continue;
+                };
+                let key = simplify_query(&q);
+                if self.cached_search(&key).is_none() && !to_ask.iter().any(|a| simplify_query(a) == key) {
+                    if to_ask.len() == SEARCH_BATCH {
+                        pending.push(path);
+                        break;
+                    }
+                    to_ask.push(q.clone());
+                }
+                work.push((scan.clone(), q, second));
             }
+            // What was not taken stays queued (in order).
+            pending.reverse();
+            *(if second { &mut self.second_queue } else { &mut self.search_queue }) = pending;
         }
-        // What was not taken stays queued (in order).
-        pending.reverse();
-        *(if second { &mut self.second_queue } else { &mut self.search_queue }) = pending;
         if work.is_empty() {
             return;
         }
 
-        // Cached queries cost nothing; the rest go out in one request.
-        let mut to_ask: Vec<String> = Vec::new();
-        for (_, q) in &work {
-            let key = simplify_query(q);
-            if self.cached_search(&key).is_none() && !to_ask.iter().any(|a| simplify_query(a) == key) {
-                to_ask.push(q.clone());
-            }
-        }
         if !to_ask.is_empty() {
             match self.api.search_many(&to_ask) {
                 Ok(results) => {
@@ -1155,14 +1175,14 @@ impl Engine {
                     let retry = self.on_error(&e, false);
                     self.search_retry_at = retry.unwrap_or(now() + 900);
                     // Put the folders back for the retry.
-                    let back: Vec<PathBuf> = work.into_iter().map(|(s, _)| s.path).collect();
-                    let queue = if second { &mut self.second_queue } else { &mut self.search_queue };
-                    queue.splice(0..0, back);
+                    let (second, first): (Vec<_>, Vec<_>) = work.into_iter().partition(|w| w.2);
+                    self.search_queue.splice(0..0, first.into_iter().map(|w| w.0.path));
+                    self.second_queue.splice(0..0, second.into_iter().map(|w| w.0.path));
                     return;
                 }
             }
         }
-        for (scan, q) in work {
+        for (scan, q, second) in work {
             let candidates = self.cached_search(&simplify_query(&q)).unwrap_or_default();
             library::apply_search_results(&scan, &self.scans, &candidates, &mut self.user);
             let linked = self
@@ -1188,9 +1208,8 @@ impl Engine {
         }
         let results = match self.cached_search(&key) {
             Some(found) => found,
-            None => match self.api.search_many(std::slice::from_ref(&trimmed)) {
-                Ok(mut all) => {
-                    let found = all.pop().unwrap_or_default();
+            None => match self.api.search_by_hand(&trimmed) {
+                Ok(found) => {
                     self.store_search(key, &found);
                     found
                 }
@@ -1316,7 +1335,13 @@ mod tests {
         search_log: Vec<Vec<String>>,
         full_calls: u32,
         light_calls: u32,
+        /// The ids of each `fetch_media` call.
+        media_log: Vec<usize>,
         rate_limited: bool,
+        /// The client holds searches back (its own pacing).
+        paced: bool,
+        /// Every search finds a show named exactly like the query.
+        echo: bool,
     }
 
     #[derive(Clone, Default)]
@@ -1338,7 +1363,8 @@ mod tests {
             Ok(s.list.clone())
         }
         fn fetch_media(&self, ids: &[i32]) -> crate::anilist::Result<Vec<Media>> {
-            let s = self.state.lock().unwrap();
+            let mut s = self.state.lock().unwrap();
+            s.media_log.push(ids.len());
             Ok(ids.iter().filter_map(|id| s.media.get(id).cloned()).collect())
         }
         fn search_many(&self, queries: &[String]) -> crate::anilist::Result<Vec<Vec<Media>>> {
@@ -1349,6 +1375,13 @@ mod tests {
             s.search_log.push(queries.to_vec());
             if s.rate_limited {
                 return Err(AniListError::RateLimited { retry_in: Duration::from_secs(3600) });
+            }
+            if s.paced {
+                return Err(AniListError::Paced { retry_in: Duration::from_secs(3600) });
+            }
+            if s.echo {
+                let next = s.search_log.iter().map(Vec::len).sum::<usize>() as i32 * 100;
+                return Ok(queries.iter().enumerate().map(|(i, q)| vec![media(next + i as i32, q)]).collect());
             }
             Ok(queries.iter().map(|q| s.searches.get(&q.to_lowercase()).cloned().unwrap_or_default()).collect())
         }
@@ -1768,6 +1801,226 @@ mod tests {
                 .iter()
                 .any(|(sec, _)| *sec == library::ShelfSection::NotDownloaded)
         );
+    }
+
+    /// Copies the folder and file names under `from` into `to`; every file is empty.
+    fn mirror_names(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).into_iter().flatten().flatten() {
+            let target = to.join(entry.file_name());
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                mirror_names(&entry.path(), &target);
+            } else {
+                std::fs::File::create(target).unwrap();
+            }
+        }
+    }
+
+    /// AniList requests and search strings so far, as the real client would send them.
+    #[derive(Debug, Clone, Copy, Default, PartialEq)]
+    struct Requests {
+        search: usize,
+        queries: usize,
+        media: usize,
+        list_full: u32,
+        list_light: u32,
+    }
+
+    fn requests(fake: &Fake) -> Requests {
+        let s = fake.state.lock().unwrap();
+        Requests {
+            search: s.search_log.iter().map(|q| q.len().div_ceil(6)).sum(),
+            queries: s.search_log.iter().map(Vec::len).sum(),
+            media: s.media_log.iter().map(|n| n.div_ceil(50)).sum(),
+            list_full: s.full_calls,
+            list_light: s.light_calls,
+        }
+    }
+
+    /// Waits until the engine has sent no events and made no calls for two seconds.
+    fn settle(rx: &Receiver<Event>, fake: &Fake) {
+        let mut last = requests(fake);
+        loop {
+            let event = rx.recv_timeout(Duration::from_secs(2));
+            let now = requests(fake);
+            if event.is_err() && now == last {
+                return;
+            }
+            last = now;
+        }
+    }
+
+    fn start_on(dirs: &Dirs, fake: &Fake) -> (EngineHandle, Receiver<Event>) {
+        let (tx, rx) = mpsc::channel();
+        let mut config = Config::new(dirs.clone(), Box::new(fake.clone()));
+        config.watch = false;
+        config.fetch_image = Arc::new(|_, _, _, _| Ok(None));
+        let handle = spawn_with(config, move |e| {
+            let _ = tx.send(e);
+        });
+        (handle, rx)
+    }
+
+    /// Stops the engine and returns once its thread has saved and ended.
+    fn stop(handle: EngineHandle, rx: Receiver<Event>) {
+        handle.send(Command::Shutdown);
+        while rx.recv_timeout(Duration::from_secs(10)).is_ok() {}
+    }
+
+    #[test]
+    fn rescans_and_a_restart_ask_nothing_more() {
+        let tmp = TempDir::new();
+        let lib = tmp.0.join("lib");
+        for file in [
+            "Seasonal/Yomi no Tsugai/[G] Daemons of the Shadow Realm - 01 [1080p].mkv",
+            "Series/Nichijou/[Commie] Nichijou - 01 [BD 1080p].mkv",
+            "Unknown Thing/[G] Another Name - 01 [1080p].mkv",
+            "Perfect Blue.mkv",
+        ] {
+            let path = lib.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"abc").unwrap();
+        }
+        let dirs = Dirs::under(&tmp.0);
+        let mut data = UserData::default();
+        data.settings.library_dirs = vec![lib];
+        store::save_user_to(&dirs.user_file, &data).unwrap();
+        // Every search comes back empty, so the second pass runs too.
+        let fake = Fake::default();
+
+        let (handle, rx) = start_on(&dirs, &fake);
+        settle(&rx, &fake);
+        let first = requests(&fake);
+        assert!(first.queries > 4, "both passes ran: {first:?}");
+        for _ in 0..10 {
+            handle.send(Command::Rescan);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        settle(&rx, &fake);
+        assert_eq!(requests(&fake), first, "after rescans");
+        stop(handle, rx);
+        let (handle, rx) = start_on(&dirs, &fake);
+        settle(&rx, &fake);
+        assert_eq!(requests(&fake), first, "after a restart");
+        stop(handle, rx);
+    }
+
+    /// How many AniList requests a first launch without a username costs on a real library's
+    /// names, then ten rescans, then a restart.
+    #[test]
+    #[ignore = "set TANA_TEST_LIBRARY to a folder of shows"]
+    fn real_request_counts() {
+        let Some(real) = std::env::var_os("TANA_TEST_LIBRARY") else { return };
+        let mirror = TempDir::new();
+        let lib = mirror.0.join("lib");
+        mirror_names(Path::new(&real), &lib);
+
+        for (variant, echo) in [("searches find nothing", false), ("searches match", true)] {
+            let tmp = TempDir::new();
+            let dirs = Dirs::under(&tmp.0);
+            let mut data = UserData::default();
+            data.settings.library_dirs = vec![lib.clone()];
+            // The mirror's parent is a temp folder: keep the walk inside the mirror.
+            data.settings.search_roots = vec![lib.clone()];
+            store::save_user_to(&dirs.user_file, &data).unwrap();
+            let fake = Fake::default();
+            fake.state.lock().unwrap().echo = echo;
+
+            let (handle, rx) = start_on(&dirs, &fake);
+            settle(&rx, &fake);
+            let first = requests(&fake);
+            let shows = scan::scan_library(std::slice::from_ref(&lib)).len();
+            for _ in 0..10 {
+                handle.send(Command::Rescan);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            settle(&rx, &fake);
+            let rescanned = requests(&fake);
+            stop(handle, rx);
+            let (handle, rx) = start_on(&dirs, &fake);
+            settle(&rx, &fake);
+            let restarted = requests(&fake);
+            stop(handle, rx);
+
+            println!("== {variant} ({shows} shows)");
+            println!("first launch:       {first:?}");
+            println!("after 10 rescans:   {rescanned:?}");
+            println!("after a restart:    {restarted:?}");
+            for batch in fake.state.lock().unwrap().search_log.iter().take(3) {
+                println!("  e.g. {batch:?}");
+            }
+            assert_eq!(rescanned, first, "rescans must not ask again");
+            assert_eq!(restarted, first, "a restart must not ask again");
+        }
+    }
+
+    #[test]
+    fn a_rescan_reuses_the_search_root_walk() {
+        let tmp = TempDir::new();
+        let seasonal = tmp.0.join("Torrents").join("Seasonal");
+        let series = tmp.0.join("Torrents").join("Series");
+        std::fs::create_dir_all(&seasonal).unwrap();
+        std::fs::create_dir_all(&series).unwrap();
+        let dirs = Dirs::under(&tmp.0);
+        let mut data = UserData::default();
+        data.settings.library_dirs = vec![seasonal.clone()];
+        data.settings.anilist_user = "me".into();
+        store::save_user_to(&dirs.user_file, &data).unwrap();
+        let fake = frieren_fake();
+        let (handle, rx) = start_on(&dirs, &fake);
+        settle(&rx, &fake);
+
+        // Frieren turns up under a search root after the walk, then the watcher fires.
+        let late = series.join("Frieren");
+        std::fs::create_dir_all(&late).unwrap();
+        std::fs::write(late.join(FRIEREN.1), b"abc").unwrap();
+        std::fs::create_dir_all(seasonal.join("Unknown Thing")).unwrap();
+        std::fs::write(seasonal.join("Unknown Thing").join(UNKNOWN.1), b"abc").unwrap();
+        handle.send(Command::Rescan);
+        let h = Harness { handle, rx, fake, lib: seasonal.clone(), _tmp: tmp };
+        let shelf = h.wait_shelf(|s| s.unlinked_folders.len() == 1);
+        assert!(shelf.shows.iter().all(|s| s.key != ShowKey::Media(10) || s.folder.is_none()));
+        // A change of settings walks again.
+        h.handle.send(Command::UpdateSettings(Settings {
+            library_dirs: vec![seasonal],
+            search_roots: vec![series],
+            anilist_user: "me".into(),
+            ..Settings::default()
+        }));
+        h.wait_shelf(|s| s.shows.iter().any(|s| s.key == ShowKey::Media(10) && s.folder.is_some()));
+    }
+
+    #[test]
+    fn a_held_back_request_is_not_shown_as_an_error() {
+        let fake = Fake::default();
+        fake.state.lock().unwrap().paced = true;
+        let h = Harness::start("", &[UNKNOWN], fake);
+        let deadline = Instant::now() + Duration::from_millis(800);
+        while let Ok(e) = h.rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            match e {
+                Event::Toast(t) => panic!("toast: {t}"),
+                Event::Status(s) => assert_eq!((s.error, s.retry_at), (None, None)),
+                _ => {}
+            }
+        }
+        assert_eq!(h.searches(), 1, "waits for its retry time");
+    }
+
+    /// A batch holds six searches that really go out; the second pass fills the last one up.
+    #[test]
+    fn searches_are_packed_six_to_a_request() {
+        let folders: Vec<(String, String)> = (1..=7)
+            .map(|i| {
+                let letter = char::from(b'A' + i);
+                (format!("Folder {letter}"), format!("[G] Title {letter} - 01 [1080p].mkv"))
+            })
+            .collect();
+        let refs: Vec<(&str, &str)> = folders.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        let h = Harness::start("", &refs, Fake::default());
+        settle(&h.rx, &h.fake);
+        let log = h.fake.state.lock().unwrap().search_log.clone();
+        let sizes: Vec<usize> = log.iter().map(Vec::len).collect();
+        assert_eq!(sizes, [6, 6, 2], "{log:?}");
     }
 
     #[test]

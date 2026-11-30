@@ -33,11 +33,26 @@ pub struct RateHeaders {
     pub reset: Option<f64>,
 }
 
+/// What is holding requests back.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Cause {
+    /// tana's own budget of requests per minute.
+    #[default]
+    Pacing,
+    /// AniList answered 429.
+    RateLimited,
+    /// AniList says little of the quota is left.
+    QuotaLow,
+    /// Several requests in a row failed.
+    Failing,
+}
+
 /// Why a request may not go out now.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Wait {
     /// Seconds until it may.
     pub seconds: f64,
+    pub cause: Cause,
 }
 
 #[derive(Debug)]
@@ -47,6 +62,8 @@ pub struct Governor {
     /// When each request of the last minute went out, oldest first.
     sent: VecDeque<f64>,
     blocked_until: f64,
+    /// What set `blocked_until`.
+    blocked_by: Cause,
     failures: u32,
 }
 
@@ -57,6 +74,7 @@ impl Default for Governor {
             next_slot: 0.0,
             sent: VecDeque::new(),
             blocked_until: 0.0,
+            blocked_by: Cause::Pacing,
             failures: 0,
         }
     }
@@ -68,21 +86,32 @@ impl Governor {
         self.limit.saturating_sub(RESERVE).max(1) as usize
     }
 
-    fn block(&mut self, now: f64, seconds: f64) {
-        self.blocked_until = self.blocked_until.max(now + seconds);
+    fn block(&mut self, now: f64, seconds: f64, why: Cause) {
+        if now + seconds >= self.blocked_until {
+            self.blocked_until = now + seconds;
+            self.blocked_by = why;
+        }
     }
 
     /// Takes a turn. Returns how long to sleep before sending (zero to 5 s), or `Err` with the
     /// wait when it is longer than that, or AniList is blocked. An error takes no turn.
     pub fn acquire(&mut self, now: f64) -> Result<f64, Wait> {
+        self.turn(now, self.budget())
+    }
+
+    /// A turn for something the user started by hand: it may use the reserve too.
+    pub fn acquire_by_hand(&mut self, now: f64) -> Result<f64, Wait> {
+        self.turn(now, self.limit.max(1) as usize)
+    }
+
+    fn turn(&mut self, now: f64, budget: usize) -> Result<f64, Wait> {
         if now < self.blocked_until {
-            return Err(Wait { seconds: self.blocked_until - now });
+            return Err(Wait { seconds: self.blocked_until - now, cause: self.blocked_by });
         }
         while self.sent.front().is_some_and(|&at| now - at >= 60.0) {
             self.sent.pop_front();
         }
         let mut slot = now.max(self.next_slot);
-        let budget = self.budget();
         if self.sent.len() >= budget {
             // The slot opens when the request `budget` places back turns a minute old.
             let idx = self.sent.len() - budget;
@@ -90,7 +119,7 @@ impl Governor {
         }
         let wait = slot - now;
         if wait > MAX_PACING_WAIT {
-            return Err(Wait { seconds: wait });
+            return Err(Wait { seconds: wait, cause: Cause::Pacing });
         }
         self.sent.push_back(slot);
         self.next_slot = slot + MIN_GAP;
@@ -98,8 +127,10 @@ impl Governor {
     }
 
     /// Reads the figures of an answer: adopts the reported limit, counts what AniList says is
-    /// used (other programs share the address), and pauses when little is left.
-    pub fn note_response(&mut self, now: f64, h: &RateHeaders) {
+    /// used (other programs share the address), and pauses when little is left. Returns how many
+    /// of the used requests were not tana's.
+    pub fn note_response(&mut self, now: f64, h: &RateHeaders) -> usize {
+        let mut others = 0;
         if let Some(limit) = h.limit.filter(|&l| l > 0.0) {
             self.limit = limit as u32;
         }
@@ -108,11 +139,13 @@ impl Governor {
             while self.sent.len() < used {
                 let at = self.sent.partition_point(|&s| s <= now);
                 self.sent.insert(at, now);
+                others += 1;
             }
             if remaining <= LOW_REMAINING {
-                self.block(now, LOW_REMAINING_PAUSE);
+                self.block(now, LOW_REMAINING_PAUSE, Cause::QuotaLow);
             }
         }
+        others
     }
 
     /// Records a 429 and returns the seconds to wait (capped at 120).
@@ -122,7 +155,7 @@ impl Governor {
             .or_else(|| h.reset.map(|r| r - wall))
             .unwrap_or(BLOCK_FALLBACK);
         let wait = asked.clamp(1.0, BLOCK_MAX);
-        self.block(now, wait);
+        self.block(now, wait, Cause::RateLimited);
         wait
     }
 
@@ -139,7 +172,7 @@ impl Governor {
         }
         let exp = (self.failures - FAILURES_BEFORE_BREAKER).min(10) as i32;
         let wait = (BREAKER_START * 2f64.powi(exp)).min(BREAKER_MAX);
-        self.block(now, wait);
+        self.block(now, wait, Cause::Failing);
         Some(wait)
     }
 }
@@ -197,6 +230,34 @@ mod tests {
         let err = g.acquire(5.0).unwrap_err();
         assert!((err.seconds - 55.5).abs() < 1e-9);
         assert!(g.acquire(61.0).is_ok());
+    }
+
+    /// A first launch on a large library with no username: 27 searches, a second apart.
+    #[test]
+    fn a_long_run_of_searches_stops_on_tanas_own_budget() {
+        let mut g = Governor::default();
+        for i in 0..25 {
+            let at = f64::from(i);
+            g.acquire(at).unwrap();
+            let left = f64::from(29 - i);
+            assert_eq!(g.note_response(at, &RateHeaders { limit: Some(30.0), remaining: Some(left), ..Default::default() }), 0);
+        }
+        let held = g.acquire(25.0).unwrap_err();
+        assert_eq!((held.cause, held.seconds), (Cause::Pacing, 35.0));
+        // A search typed by the user still goes out, on the reserve.
+        assert!(g.acquire_by_hand(25.0).is_ok());
+    }
+
+    #[test]
+    fn a_quota_others_used_up_is_told_apart() {
+        let mut g = Governor::default();
+        g.acquire(0.0).unwrap();
+        let others = g.note_response(0.0, &RateHeaders { limit: Some(30.0), remaining: Some(2.0), ..Default::default() });
+        assert_eq!(others, 27);
+        assert_eq!(g.acquire(1.0).unwrap_err().cause, Cause::QuotaLow);
+        // A 429 that lasts longer takes over.
+        g.note_rate_limited(1.0, 0.0, &RateHeaders { retry_after: Some(90.0), ..Default::default() });
+        assert_eq!(g.acquire(2.0).unwrap_err().cause, Cause::RateLimited);
     }
 
     #[test]

@@ -108,7 +108,7 @@ impl TanaApp {
     fn search_roots_row(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let dirs = self.settings.search_roots.clone();
         let body = if dirs.is_empty() {
-            div().child(quiet("Uses the parent of each library folder"))
+            div().child(quiet("Uses the parent of each library folder, unless that is a whole drive"))
         } else {
             self.folder_items(
                 "remove-search-root",
