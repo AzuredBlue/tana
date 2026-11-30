@@ -53,11 +53,11 @@ impl TanaApp {
         let choose = button_primary("first-folder", "Choose folder\u{2026}", Some(ICON_FOLDER))
             .on_click(cx.listener(|app, _, _, cx| app.add_library_folder(cx)));
 
+        // Left aligned on the content gutter, a little below the top bar.
         div()
             .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
+            .px(theme::GUTTER)
+            .pt(px(48.))
             .child(
                 div()
                     .flex()
@@ -71,9 +71,8 @@ impl TanaApp {
                     ))
                     .child(step(
                         "2",
-                        "Your AniList username (optional)",
-                        "To see what you are watching, including shows you have not downloaded. \
-                         Saved when you press Enter.",
+                        "Your AniList username, to see what you're watching",
+                        "Including shows you have not downloaded. Saved when you press Enter.",
                         div().w(px(280.)).child(self.first_input.clone()),
                     )),
             )
