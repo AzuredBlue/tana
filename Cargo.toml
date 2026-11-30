@@ -33,6 +33,7 @@ strip = true
 lto = "fat"
 codegen-units = 1
 panic = "abort"
+opt-level = "s"
 
 # The UI framework is large; optimise dependencies even in debug builds so the
 # app is usable while developing.
