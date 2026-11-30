@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, App, BoxShadow, Div, ElementId, Entity,
-    InteractiveElement, IntoElement, ObjectFit, ParentElement, Pixels, SharedString,
+    InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, Pixels, SharedString,
     StatefulInteractiveElement, Styled, StyledImage, Window, div, ease_out_quint, img, point, px,
     svg,
 };
@@ -313,6 +313,11 @@ pub fn poster_card(
                 .when(menu_open, |d| {
                     d.on_mouse_down_out(move |_, window, cx| close(&close_key, window, cx))
                 })
+                // A press on the gear or the menu must not reach the poster and the card. Both
+                // would take it as the start of their own click, and the card's hover listener
+                // reports "not hovered" while one is pending: the first mouse move during the
+                // press then hid these controls, and the release landed on the poster (play).
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(gear)
                 .children(menu_open.then(|| menu_stack(show, handlers))),
         );
@@ -322,12 +327,13 @@ pub fn poster_card(
             let on_link = handlers.on_link_folder.clone();
             controls = controls.child(
                 div().absolute().inset_0().flex().items_center().justify_center().child(
-                    button_primary("link-folder", "Link folder", None).on_click(
-                        move |_, window, cx| {
+                    button_primary("link-folder", "Link folder", None)
+                        // Same as the gear: the press stays off the card.
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, window, cx| {
                             cx.stop_propagation();
                             on_link(&link_key, window, cx);
-                        },
-                    ),
+                        }),
                 ),
             );
         } else if show.next_episode.is_some() {
