@@ -1,48 +1,20 @@
 //! A bounded LRU image cache, after gpui's examples/image_gallery.rs (Apache-2.0).
 //!
-//! Wrap the part of the tree that shows posters: `image_cache(lru_image_cache("posters", 30))
-//! .child(...)`. Images beyond the capacity are dropped (and their GPU textures released), so
-//! memory stays bounded however large the library is. The cache lives while its element is
-//! rendered: a cache around the show page releases the banner when the page closes.
+//! Own the cache as an `Entity<LruImageCache>` and give every image `.image_cache(&cache)`.
+//! Do not use gpui's `image_cache(provider)` wrapper element: it does not push the cache while
+//! list rows are laid out, so those `img`s fall back to gpui's global asset cache, which decodes
+//! every poster a second time and never frees it (measured: twice the RGBA memory).
+//!
+//! Images beyond the capacity are dropped (and their GPU textures released), so memory stays
+//! bounded however large the library is. Dropping the entity releases everything it holds.
 
 use std::{collections::HashMap, sync::Arc};
 
 use futures::FutureExt;
 use gpui::{
-    App, AppContext, Asset as _, AssetLogger, Context, ElementId, Entity, ImageAssetLoader, ImageCache,
-    ImageCacheItem, ImageCacheProvider, Window, hash,
+    App, Asset as _, AssetLogger, Context, ImageAssetLoader, ImageCache, ImageCacheItem,
+    Window, hash,
 };
-
-pub fn lru_image_cache(id: impl Into<ElementId>, max_items: usize) -> LruImageCacheProvider {
-    LruImageCacheProvider { id: id.into(), max_items }
-}
-
-pub struct LruImageCacheProvider {
-    id: ElementId,
-    max_items: usize,
-}
-
-impl ImageCacheProvider for LruImageCacheProvider {
-    fn provide(&mut self, window: &mut Window, cx: &mut App) -> gpui::AnyImageCache {
-        window
-            .with_global_id(self.id.clone(), |global_id, window| {
-                window.with_element_state::<Entity<LruImageCache>, _>(
-                    global_id,
-                    |state, _window| {
-                        let cache = state
-                            .unwrap_or_else(|| cx.new(|cx| LruImageCache::new(self.max_items, cx)));
-                        // A resized window changes the capacity in place; the next `load`
-                        // evicts down to it.
-                        if cache.read(cx).max_items != self.max_items {
-                            cache.update(cx, |c, _| c.max_items = self.max_items);
-                        }
-                        (cache.clone(), cache)
-                    },
-                )
-            })
-            .into()
-    }
-}
 
 pub struct LruImageCache {
     max_items: usize,
@@ -52,7 +24,7 @@ pub struct LruImageCache {
 }
 
 impl LruImageCache {
-    fn new(max_items: usize, cx: &mut Context<Self>) -> Self {
+    pub fn new(max_items: usize, cx: &mut Context<Self>) -> Self {
         cx.on_release(|this, cx| {
             for (_, mut item) in std::mem::take(&mut this.cache) {
                 if let Some(Ok(image)) = item.get() {
@@ -66,6 +38,11 @@ impl LruImageCache {
             usages: Vec::with_capacity(max_items),
             cache: HashMap::with_capacity(max_items),
         }
+    }
+
+    /// A resized window changes the capacity in place; the next `load` evicts down to it.
+    pub fn set_capacity(&mut self, max_items: usize) {
+        self.max_items = max_items;
     }
 }
 

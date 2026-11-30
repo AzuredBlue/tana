@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Context, FontWeight, InteractiveElement, IntoElement, ObjectFit,
+    AnyElement, App, Context, Entity, FontWeight, InteractiveElement, IntoElement, ObjectFit,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div, img,
     px, svg,
 };
@@ -16,6 +16,7 @@ use tana_core::paths;
 
 use crate::assets::ICON_FOLDER;
 use crate::theme;
+use crate::ui::image_cache::LruImageCache;
 use crate::ui::widgets::{
     button_secondary, ellipsize_middle, heading, stepper,
 };
@@ -24,7 +25,7 @@ use crate::{Sheet, TanaApp};
 type Action = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// A small poster, or a `kon` block when there is none on disk.
-fn thumb(path: Option<PathBuf>, width: f32) -> gpui::Div {
+fn thumb(path: Option<PathBuf>, width: f32, images: &Entity<LruImageCache>) -> gpui::Div {
     let frame = div()
         .flex_none()
         .w(px(width))
@@ -34,7 +35,7 @@ fn thumb(path: Option<PathBuf>, width: f32) -> gpui::Div {
         .bg(theme::kon_raised());
     match path.filter(|p| p.exists()) {
         Some(path) => frame
-            .child(img(path).size_full().object_fit(ObjectFit::Cover).rounded(px(3.))),
+            .child(img(path).image_cache(images).size_full().object_fit(ObjectFit::Cover).rounded(px(3.))),
         None => frame,
     }
 }
@@ -114,7 +115,7 @@ impl TanaApp {
                 .flex()
                 .items_center()
                 .gap(px(12.))
-                .child(thumb(poster_file(media.id), 40.))
+                .child(thumb(poster_file(media.id), 40., &self.posters))
                 .child(
                     div()
                         .min_w_0()
@@ -165,7 +166,7 @@ impl TanaApp {
                     .rounded(theme::RADIUS_CONTROL)
                     .cursor_pointer()
                     .hover(|s| s.bg(theme::kon_raised()))
-                    .child(thumb(poster_file(media_id), 32.))
+                    .child(thumb(poster_file(media_id), 32., &self.posters))
                     .child(
                         div()
                             .min_w_0()

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Context, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement, ObjectFit,
+    AnyElement, Context, ElementId, Entity, FontWeight, Hsla, InteractiveElement, IntoElement, ObjectFit,
     ParentElement, Stateful, StatefulInteractiveElement, Styled, StyledImage, div, img,
     linear_color_stop, linear_gradient, px, svg,
 };
@@ -16,6 +16,7 @@ use tana_core::scan::VideoFile;
 use crate::assets::{ICON_CHECK, ICON_CHEVRON_LEFT, ICON_FOLDER, ICON_GEAR, ICON_PLAY};
 use crate::theme;
 use crate::ui::card::{placeholder, poster_path};
+use crate::ui::image_cache::LruImageCache;
 use crate::ui::widgets::{
     button_primary, button_secondary, ellipsize_middle, heading, human_size,
 };
@@ -139,7 +140,12 @@ fn overlay_button(id: &'static str, icon: &'static str, label: String) -> Statef
 }
 
 impl TanaApp {
-    pub(crate) fn render_show(&mut self, key: &ShowKey, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_show(
+        &mut self,
+        key: &ShowKey,
+        images: &Entity<LruImageCache>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let shelf = self.shelf.clone();
         let Some(show) = shelf.shows.iter().find(|s| &s.key == key) else {
             return div().into_any_element();
@@ -166,7 +172,13 @@ impl TanaApp {
             .bg(theme::kon())
             .overflow_hidden()
             .children(banner.map(|path| {
-                img(path).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Cover)
+                img(path)
+                    .image_cache(images)
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .object_fit(ObjectFit::Cover)
             }))
             .child(
                 div().absolute().left_0().right_0().bottom_0().h(px(190.)).bg(linear_gradient(
@@ -190,6 +202,7 @@ impl TanaApp {
                 Some(path) => {
                     let fallback = title.clone();
                     img(path)
+                        .image_cache(images)
                         .size_full()
                         .object_fit(ObjectFit::Cover)
                         .rounded(theme::RADIUS_POSTER)

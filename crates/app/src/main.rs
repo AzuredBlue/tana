@@ -16,7 +16,7 @@ use gpui::{
     App, Application, Bounds, Context, Entity, FocusHandle, Focusable, FontWeight,
     InteractiveElement, IntoElement, KeyBinding, ListState, ParentElement, PathPromptOptions,
     Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, TitlebarOptions,
-    Window, WindowBounds, WindowOptions, div, image_cache, prelude::*, px, relative, size,
+    Window, WindowBounds, WindowOptions, div, prelude::*, px, relative, size,
 };
 use tana_core::engine::{self, Command, Event, ImageKind, SyncStatus};
 use tana_core::library::{Shelf, Show, ShowKey};
@@ -25,7 +25,7 @@ use tana_core::players::DetectedPlayer;
 
 use crate::assets::{Assets, ICON_GEAR, ICON_REFRESH};
 use crate::ui::card::{CardAction, CardHandlers};
-use crate::ui::image_cache::lru_image_cache;
+use crate::ui::image_cache::LruImageCache;
 use crate::ui::input::{InputEvent, TextInput};
 use crate::ui::shelf::{
     build_items, empty_state, grid_layout, new_list_state, poster_cache_capacity, shelf_list,
@@ -86,7 +86,12 @@ pub(crate) struct TanaApp {
     focus: FocusHandle,
     traced_shelf: bool,
 
+    /// Decoded shelf posters (and the sheet's thumbnails), bounded by the viewport.
+    pub(crate) posters: Entity<LruImageCache>,
+
     // Show page.
+    /// The show page's banner and poster; exists only while the page is open.
+    show_images: Option<Entity<LruImageCache>>,
     pub(crate) banners: HashMap<i32, PathBuf>,
     pub(crate) synopsis_open: bool,
 
@@ -211,6 +216,8 @@ impl TanaApp {
             next_toast: 0,
             focus,
             traced_shelf: false,
+            posters: cx.new(|cx| LruImageCache::new(poster_cache_capacity(window.viewport_size()), cx)),
+            show_images: None,
             banners: HashMap::new(),
             synopsis_open: false,
             sheet_scroll: ScrollHandle::new(),
@@ -253,6 +260,7 @@ impl TanaApp {
                     && self.show(key).is_none()
                 {
                     self.route = Route::Shelf;
+                    self.show_images = None;
                     self.sheet = None;
                 }
                 #[cfg(debug_assertions)]
@@ -369,6 +377,7 @@ impl TanaApp {
 
     pub(crate) fn back_to_shelf(&mut self, cx: &mut Context<Self>) {
         self.route = Route::Shelf;
+        self.show_images = None;
         cx.notify();
     }
 
@@ -706,6 +715,8 @@ impl TanaApp {
 
         let query = self.filter_text.trim().to_lowercase();
         let layout = grid_layout(window.viewport_size().width);
+        let capacity = poster_cache_capacity(window.viewport_size());
+        self.posters.update(cx, |cache, _| cache.set_capacity(capacity));
         let sections = self.sections(&all, &query);
         let items = build_items(sections, layout.columns);
 
@@ -738,6 +749,7 @@ impl TanaApp {
                 self.hovered.clone(),
                 self.menu.clone(),
                 self.handlers(cx),
+                self.posters.clone(),
             )
             .into_any_element()
         };
@@ -827,10 +839,11 @@ impl Render for TanaApp {
                 let key = key.clone();
                 // Its own small cache: the banner (and the page's poster) are released when the
                 // page closes, instead of waiting for the shelf's cache to evict them.
-                image_cache(lru_image_cache("show-page", SHOW_CACHE_CAPACITY))
-                    .size_full()
-                    .child(self.render_show(&key, cx))
-                    .into_any_element()
+                let images = self
+                    .show_images
+                    .get_or_insert_with(|| cx.new(|cx| LruImageCache::new(SHOW_CACHE_CAPACITY, cx)))
+                    .clone();
+                div().size_full().child(self.render_show(&key, &images, cx)).into_any_element()
             }
         };
 
@@ -859,11 +872,7 @@ impl Render for TanaApp {
             .line_height(relative(1.4))
             .text_color(theme::washi())
             .child(
-                div().flex_1().min_h_0().child(
-                    image_cache(lru_image_cache("posters", poster_cache_capacity(window.viewport_size())))
-                        .size_full()
-                        .child(page),
-                ),
+                div().flex_1().min_h_0().child(div().size_full().child(page)),
             )
             .children(sheet_view)
             .child(toast_area(&toasts))

@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, App, BoxShadow, Corner, Div, ElementId, InteractiveElement,
+    Animation, AnimationExt, App, BoxShadow, Corner, Div, ElementId, Entity, InteractiveElement,
     IntoElement, ObjectFit, ParentElement, Pixels, SharedString, StatefulInteractiveElement,
     Styled, StyledImage, Window, anchored, deferred, div, ease_out_quint, img, point, px, svg,
 };
@@ -15,6 +15,7 @@ use tana_core::library::{Show, ShowKey};
 
 use crate::assets::{ICON_GEAR, ICON_PLAY};
 use crate::theme;
+use crate::ui::image_cache::LruImageCache;
 use crate::ui::widgets::button_primary;
 
 pub type CardAction = Rc<dyn Fn(&ShowKey, &mut Window, &mut App)>;
@@ -221,6 +222,7 @@ pub fn poster_card(
     hovered: bool,
     menu_open: bool,
     handlers: &CardHandlers,
+    images: &Entity<LruImageCache>,
 ) -> impl IntoElement {
     // The controls stay while the menu is open, even with the pointer over the menu.
     let hovered = hovered || menu_open;
@@ -238,6 +240,7 @@ pub fn poster_card(
         Some(path) => {
             let fallback_title = title.clone();
             img(path)
+                .image_cache(images)
                 .size_full()
                 .object_fit(ObjectFit::Cover)
                 .rounded(theme::RADIUS_POSTER)

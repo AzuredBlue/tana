@@ -5,13 +5,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, IntoElement, ListState, ParentElement, Pixels, SharedString, Styled, div, list,
+    AnyElement, Entity, IntoElement, ListState, ParentElement, Pixels, SharedString, Styled, div, list,
     px,
 };
 use tana_core::library::{Shelf, ShowKey};
 
 use crate::theme;
 use crate::ui::card::{CAPTION_HEIGHT, CardHandlers, poster_card};
+use crate::ui::image_cache::LruImageCache;
 
 const GAP_X: f32 = 24.0;
 const GAP_Y: f32 = 20.0;
@@ -86,6 +87,7 @@ pub fn shelf_list(
     hovered: Option<ShowKey>,
     menu: Option<ShowKey>,
     handlers: CardHandlers,
+    images: Entity<LruImageCache>,
 ) -> impl IntoElement {
     let card_width = layout.card_width;
     let card_height = card_width * 1.5 + px(CAPTION_HEIGHT);
@@ -122,7 +124,7 @@ pub fn shelf_list(
                 let show = &shelf.shows[i];
                 let is_hovered = hovered.as_ref() == Some(&show.key);
                 let menu_open = menu.as_ref() == Some(&show.key);
-                poster_card(show, card_width, is_hovered, menu_open, &handlers)
+                poster_card(show, card_width, is_hovered, menu_open, &handlers, &images)
             }))
             .into_any_element(),
     })
