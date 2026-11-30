@@ -31,6 +31,11 @@ static SEASON: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// "2nd - 3rd STAGE": a range of parts a folder covers, not a season of the title.
+static SEASON_RANGE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b\d{1,2}(?:st|nd|rd|th)\s*[-–]\s*\d{1,2}(?:st|nd|rd|th)\s+(?:season|stage)s?\b").unwrap()
+});
+
 fn roman(s: &str) -> Option<u32> {
     Some(match s.to_ascii_lowercase().as_str() {
         "ii" | "second" => 2,
@@ -79,6 +84,7 @@ pub fn title_key(title: &str) -> TitleKey {
         })
         .into_owned();
 
+    let without_year = SEASON_RANGE.replace_all(&without_year, " ").into_owned();
     let mut season = None;
     let without_season = SEASON
         .replace_all(&without_year, |caps: &regex::Captures| {
@@ -229,7 +235,9 @@ mod tests {
         let k = title_key("Overlord II");
         assert_eq!((k.base.as_str(), k.season), ("overlord", Some(2)));
         let k = title_key("STEEL BALL RUN JoJo's Bizarre Adventure 2nd - 3rd STAGE");
-        assert_eq!(k.base, "steel ball run jojos bizarre adventure 2nd");
+        assert_eq!((k.base.as_str(), k.season), ("steel ball run jojos bizarre adventure", None));
+        let k = title_key("JoJo's Bizarre Adventure 3rd Stage");
+        assert_eq!((k.base.as_str(), k.season), ("jojos bizarre adventure", Some(3)));
     }
 
     #[test]

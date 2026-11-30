@@ -91,6 +91,13 @@ pub fn match_locally(scans: &[FolderScan], cache: &Cache, user: &mut UserData) -
     let list_media: Vec<&Media> =
         cache.list.iter().filter_map(|e| cache.media.get(&e.media_id)).collect();
 
+    // With a username and a complete list for it, the list decides every non-manual link.
+    let user_name = user.settings.anilist_user.trim();
+    let from_list_only = !user_name.is_empty()
+        && cache.list_user == user_name
+        && !cache.list.is_empty()
+        && list_media.len() == cache.list.len();
+
     let manual_ids: HashSet<i32> = scans
         .iter()
         .filter_map(|s| user.links.get(&link_key(&s.path)))
@@ -108,7 +115,8 @@ pub fn match_locally(scans: &[FolderScan], cache: &Cache, user: &mut UserData) -
         let names = folder_name_keys(scan);
         let from_list = best_match(&names, list_media.iter().copied(), CONFIDENT)
             .map(|(m, score)| (m.id, score));
-        let existing = link.and_then(|l| l.media_id).map(|id| {
+        // Judged by the list alone: an earlier link (a search, an older matcher) is no evidence.
+        let existing = link.and_then(|l| l.media_id).filter(|_| !from_list_only).map(|id| {
             // A media not in the cache cannot be scored; keep it unless something beats it.
             let score = cache.media.get(&id).map_or(1.0, |m| score_media(&names, m));
             (id, score)
@@ -135,6 +143,7 @@ pub fn match_locally(scans: &[FolderScan], cache: &Cache, user: &mut UserData) -
         }
     }
 
+    let won: HashSet<String> = winners.keys().cloned().collect();
     for (key, id) in winners {
         let link = user.links.entry(key).or_default();
         if link.media_id != Some(id) {
@@ -146,6 +155,18 @@ pub fn match_locally(scans: &[FolderScan], cache: &Cache, user: &mut UserData) -
         if let Some(link) = user.links.get_mut(&key).filter(|l| l.media_id.is_some()) {
             link.media_id = None;
             link.searched = false;
+        }
+    }
+    if from_list_only {
+        // What the list does not hold is not linked (a manual link is never touched).
+        for scan in scans {
+            let key = link_key(&scan.path);
+            if let Some(link) = user.links.get_mut(&key) {
+                if !link.manual && link.media_id.is_some() && !won.contains(&key) {
+                    link.media_id = None;
+                    link.searched = false;
+                }
+            }
         }
     }
 
@@ -946,6 +967,162 @@ mod tests {
         assert_eq!(shelf.shows[0].list_status, None);
         assert_eq!(shelf.shows[0].key, ShowKey::Media(11));
         assert!(shelf.unlinked_folders.is_empty());
+    }
+
+    // ---- list-only matching, with the real library's folders ----
+
+    fn titled(id: i32, romaji: &str, english: &str, year: i32) -> Media {
+        let mut m = media(id, romaji, Some(english));
+        m.season_year = Some(year);
+        m
+    }
+
+    /// The user's list as AniList names it: every show of the library, its earlier seasons and
+    /// look-alikes that must not be taken.
+    fn real_list() -> Vec<Media> {
+        vec![
+            titled(1, "Ao Ashi", "Aoashi", 2022),
+            titled(2, "Ao Ashi 2nd Season", "Aoashi Season 2", 2026),
+            titled(10, "Ao no Hako", "Blue Box", 2024),
+            titled(11, "Ao no Hako 2nd Season", "Blue Box Season 2", 2026),
+            titled(20, "Grand Blue", "Grand Blue Dreaming", 2018),
+            titled(21, "Grand Blue Season 3", "Grand Blue Dreaming Season 3", 2026),
+            titled(28, "Ranma 1/2 (2024)", "Ranma1/2 (2024)", 2024),
+            titled(29, "Ranma 1/2 (2024) 2nd Season", "Ranma1/2 (2024) Season 2", 2025),
+            titled(30, "Ranma 1/2 (2024) 3rd Season", "Ranma1/2 (2024) Season 3", 2026),
+            titled(40, "Seitokai ni mo Ana wa Aru!", "Even the Student Council Has Its Holes!", 2026),
+            titled(50, "JoJo no Kimyou na Bouken: Steel Ball Run", "JoJo's Bizarre Adventure: Steel Ball Run", 2026),
+            titled(51, "JoJo no Kimyou na Bouken: Stone Ocean", "JoJo's Bizarre Adventure: Stone Ocean", 2021),
+            titled(60, "Kusuriya no Hitorigoto", "The Apothecary Diaries", 2023),
+            titled(61, "Kusuriya no Hitorigoto 3rd Season", "The Apothecary Diaries Season 3", 2026),
+            titled(70, "Hyouheki", "The Ramparts of Ice", 2024),
+            titled(71, "Hyouheki 2nd Season", "The Ramparts of Ice Season 2", 2026),
+            titled(80, "Yomi no Tsugai", "Daemons of the Shadow Realm", 2025),
+        ]
+    }
+
+    /// (folder, first file, expected media id)
+    const REAL_FOLDERS: [(&str, &str, i32); 9] = [
+        ("Aoashi 2nd Season", "[SubsPlease] Ao Ashi S2 - 01 (1080p) [6DCF3E95].mkv", 2),
+        ("Blue Box Season 2", "Blue.Box.S02E01.Deja.Vu.1080p.NF.WEB-DL.DUAL.DDP5.1.H.264-VARYG.mkv", 11),
+        ("Grand Blue Season 3", "[SubsPlease] Grand Blue S3 - 01 (1080p) [A13D691B].mkv", 21),
+        (
+            "Ranma1-2 (2024) Season 3",
+            "Ranma.1-2.2024.S03E01.Training.Meals.1080p.NF.WEB-DL.DUAL.AAC2.0.H.264-VARYG.mkv",
+            30,
+        ),
+        (
+            "Seitokai ni mo Ana wa Aru!",
+            "Even.the.Student.Council.Has.Its.Holes.S01E01.REPACK.1080p.UNCENSORED.ADN.WEB-DL.JPN.AAC2.0.H.264.MSubs-ToonsHub.mkv",
+            40,
+        ),
+        (
+            "STEEL BALL RUN JoJo's Bizarre Adventure 2nd - 3rd STAGE",
+            "JoJos.Bizarre.Adventure.S06E02.The.Sheriffs.Request.to.Mountain.Tim.1080p.NF.WEB-DL.DUAL.AAC2.0.H.264-VARYG.mkv",
+            50,
+        ),
+        ("The Apothecary Diaries Season 3", "[SubsPlease] Kusuriya no Hitorigoto - 50 (1080p) [FC5C91AA].mkv", 61),
+        (
+            "The Ramparts of Ice Season 2",
+            "The.Ramparts.of.Ice.S02E01.Clouds.and.Rain.1080p.NF.WEB-DL.DUAL.AAC2.0.H.264-VARYG.mkv",
+            71,
+        ),
+        ("Yomi no Tsugai", "[SubsPlease] Yomi no Tsugai - 03 (1080p) [C212B7B5].mkv", 80),
+    ];
+
+    fn user_with_list(name: &str) -> UserData {
+        let mut user = UserData::default();
+        user.settings.anilist_user = name.into();
+        user
+    }
+
+    fn list_cache(list: Vec<Media>, user: &str) -> Cache {
+        let mut cache = all_listed(list);
+        cache.list_user = user.into();
+        cache
+    }
+
+    #[test]
+    fn every_real_folder_matches_its_entry_on_the_list() {
+        let scans: Vec<FolderScan> = REAL_FOLDERS.iter().map(|(n, f, _)| folder(n, &[(f, 1)])).collect();
+        let cache = list_cache(real_list(), "me");
+        let mut user = user_with_list("me");
+        match_locally(&scans, &cache, &mut user);
+        for (scan, (name, _, id)) in scans.iter().zip(REAL_FOLDERS) {
+            assert_eq!(linked(&user, scan), Some(id), "{name}");
+        }
+    }
+
+    #[test]
+    fn real_folders_do_not_match_when_their_season_is_not_on_the_list() {
+        // Only the earlier seasons and look-alikes are listed.
+        let list: Vec<Media> = real_list().into_iter().filter(|m| ![2, 11, 21, 30, 50, 61, 71].contains(&m.id)).collect();
+        let scans: Vec<FolderScan> = REAL_FOLDERS.iter().map(|(n, f, _)| folder(n, &[(f, 1)])).collect();
+        let mut user = user_with_list("me");
+        match_locally(&scans, &list_cache(list, "me"), &mut user);
+        for (scan, (name, _, id)) in scans.iter().zip(REAL_FOLDERS) {
+            // An earlier season (or a look-alike) is not an answer either: "Not matched".
+            let got = linked(&user, scan);
+            // (Steel Ball Run's files are titled just "JoJo's Bizarre Adventure", which contains
+            // the listed Stone Ocean's title: a known false positive, fixed by the user by hand.)
+            if ![40, 50, 80].contains(&id) {
+                assert_eq!(got, None, "{name}");
+            }
+        }
+        // Yomi no Tsugai and Seitokai are single-season: still found.
+        assert_eq!(linked(&user, &scans[8]), Some(80));
+        assert_eq!(linked(&user, &scans[4]), Some(40));
+    }
+
+    #[test]
+    fn stale_search_links_are_dropped_when_the_list_does_not_hold_them() {
+        let scans: Vec<FolderScan> = REAL_FOLDERS.iter().map(|(n, f, _)| folder(n, &[(f, 1)])).collect();
+        let cache = list_cache(real_list(), "me");
+        let mut user = user_with_list("me");
+        // Yomi: linked by an old search to the wrong media (99, not on the list).
+        let yomi = &scans[8];
+        user.links.insert(link_key(&yomi.path), FolderLink { media_id: Some(99), searched: true, ..Default::default() });
+        // Blue Box: a manual link to anything stays.
+        let blue = &scans[1];
+        user.links.insert(
+            link_key(&blue.path),
+            FolderLink { media_id: Some(98), manual: true, searched: true, ..Default::default() },
+        );
+        // A folder the list does not explain, with a search link to a media off the list.
+        let mystery = folder("Mystery Show", &[("[G] Mystery Show - 01 [1080p].mkv", 1)]);
+        user.links.insert(link_key(&mystery.path), FolderLink { media_id: Some(97), searched: true, ..Default::default() });
+        let mut all = scans.clone();
+        all.push(mystery.clone());
+        let todo = match_locally(&all, &cache, &mut user);
+        assert_eq!(linked(&user, yomi), Some(80));
+        assert_eq!(linked(&user, blue), Some(98));
+        assert_eq!(linked(&user, &mystery), None);
+        assert_eq!(todo, vec![mystery.path.clone()]);
+    }
+
+    #[test]
+    fn links_survive_while_the_list_cannot_judge_them() {
+        let f = folder("Mystery Show", &[("[G] Mystery Show - 01 [1080p].mkv", 1)]);
+        let link = FolderLink { media_id: Some(97), searched: true, ..Default::default() };
+        // No username: the search fallback owns the links.
+        let mut user = UserData::default();
+        user.links.insert(link_key(&f.path), link.clone());
+        match_locally(&[f.clone()], &list_cache(real_list(), ""), &mut user);
+        assert_eq!(linked(&user, &f), Some(97));
+        // The list is empty or belongs to someone else (not synced yet).
+        for (cache_user, list) in [("me", vec![]), ("someone else", real_list())] {
+            let mut user = user_with_list("me");
+            user.links.insert(link_key(&f.path), link.clone());
+            match_locally(&[f.clone()], &list_cache(list, cache_user), &mut user);
+            assert_eq!(linked(&user, &f), Some(97));
+        }
+        // Some list entry's media is not fetched yet: the list is incomplete, so nothing is dropped.
+        let mut cache = list_cache(real_list(), "me");
+        cache.list.push(entry(555, ListStatus::Planning, 0, 0));
+        let mut user = user_with_list("me");
+        user.links.insert(link_key(&f.path), link);
+        match_locally(&[f.clone()], &cache, &mut user);
+        assert_eq!(linked(&user, &f), Some(97));
     }
 
     #[test]

@@ -752,21 +752,31 @@ impl Engine {
         self.rematch();
     }
 
-    /// After a scan or a list change: link what the list explains, queue the rest for search.
+    /// After a scan or a list change: link what the list explains. Without a username there is no
+    /// list, and the folders it leaves are queued for search (the first-run fallback); with one,
+    /// they stay "Not matched" and the user searches by hand.
     fn rematch(&mut self) {
+        self.relink();
+        self.missing_check = true;
+        self.shelf_dirty = true;
+    }
+
+    fn relink(&mut self) {
         let before = self.user.links.clone();
-        self.search_queue = library::match_locally(&self.scans, &self.cache, &mut self.user);
+        let unmatched = library::match_locally(&self.scans, &self.cache, &mut self.user);
+        let list_mode = !self.user.settings.anilist_user.trim().is_empty();
+        self.search_queue = if list_mode { Vec::new() } else { unmatched };
         if self.user.links != before {
             self.mark_user();
+            self.shelf_dirty = true;
         }
         let scans = &self.scans;
         let user = &self.user;
         self.second_queue.retain(|p| {
-            scans.iter().any(|s| &s.path == p)
+            !list_mode
+                && scans.iter().any(|s| &s.path == p)
                 && user.links.get(&library::link_key(p)).is_none_or(|l| l.media_id.is_none() && !l.manual)
         });
-        self.missing_check = true;
-        self.shelf_dirty = true;
     }
 
     // ---- AniList: list sync ----
@@ -968,6 +978,8 @@ impl Engine {
             if self.missing_check {
                 return; // failed; retry later
             }
+            // The list is complete now: judge the links against it.
+            self.relink();
         }
         let second = self.search_queue.is_empty();
         let mut pending =
@@ -1344,6 +1356,23 @@ mod tests {
         assert_eq!(h.searches(), 1);
         let log = h.fake.state.lock().unwrap().search_log.clone();
         assert_eq!(log[0], vec!["Unknown Thing".to_string()]);
+    }
+
+    #[test]
+    fn with_a_username_unmatched_folders_are_not_searched_but_manual_search_works() {
+        let h = Harness::start("me", &[FRIEREN, UNKNOWN], frieren_fake());
+        // The list is in (Frieren linked); the other folder stays unmatched.
+        let shelf = h.wait_shelf(|s| s.shows.iter().any(|s| s.key == ShowKey::Media(10) && s.folder.is_some()));
+        assert_eq!(shelf.unlinked_folders.len(), 1);
+        h.handle.send(Command::SyncNow);
+        h.handle.send(Command::Rescan);
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(h.searches(), 0, "no automatic global search with a list");
+
+        // The user's own search still goes out (once, then cached).
+        h.handle.send(Command::Search { query: "Unknown Thing".into() });
+        h.wait(|e| matches!(e, Event::SearchResults { .. }).then_some(()));
+        assert_eq!(h.searches(), 1);
     }
 
     #[test]
