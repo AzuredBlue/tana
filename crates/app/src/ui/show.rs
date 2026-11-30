@@ -377,7 +377,7 @@ impl TanaApp {
         let episodes = self.episodes_section(show, &key, accent, cx);
 
         // Back and settings float over the banner and do not scroll.
-        let back_label = self.tab.label().to_string();
+        let back_label = "Shelf".to_string();
         let overlay = div()
             .absolute()
             .top_0()

@@ -8,7 +8,7 @@ use gpui::{
     AnyElement, Entity, IntoElement, ListState, ParentElement, Pixels, SharedString, Styled, div, list,
     px,
 };
-use tana_core::library::{Shelf, ShowKey};
+use tana_core::library::{Shelf, ShelfSection, ShowKey};
 
 use crate::theme;
 use crate::ui::card::{CAPTION_HEIGHT, CardHandlers, poster_card};
@@ -60,13 +60,13 @@ pub enum ShelfItem {
 
 /// Flattens sections (title, show indices) into list items, `columns` cards to a row. Empty
 /// sections are dropped.
-pub fn build_items(sections: Vec<(&'static str, Vec<usize>)>, columns: usize) -> Vec<ShelfItem> {
+pub fn build_items(sections: Vec<(ShelfSection, Vec<usize>)>, columns: usize) -> Vec<ShelfItem> {
     let mut items = Vec::new();
-    for (title, indices) in sections {
+    for (section, indices) in sections {
         if indices.is_empty() {
             continue;
         }
-        items.push(ShelfItem::Heading { title: title.into(), count: indices.len() });
+        items.push(ShelfItem::Heading { title: section.title().into(), count: indices.len() });
         items.extend(indices.chunks(columns).map(|row| ShelfItem::Cards(row.to_vec())));
     }
     items

@@ -272,6 +272,8 @@ pub struct Show {
     /// Openings, endings, recaps, ranges and files in subfolders.
     pub extras: Vec<VideoFile>,
     pub offset: i32,
+    /// The user set the offset by hand (the stepper), instead of it being worked out.
+    pub offset_manual: bool,
     pub progress: u32,
     pub progress_source: ProgressSource,
     pub next_episode: Option<u32>,
@@ -311,37 +313,87 @@ pub struct Shelf {
     pub built_at: i64,
 }
 
+/// The sections of the one shelf, in the order they are shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShelfSection {
+    /// A downloaded episode waits to be watched.
+    UpNext,
+    /// Caught up with what is downloaded.
+    UpToDate,
+    /// On the Watching list, no folder.
+    NotDownloaded,
+    /// A folder whose entry is not being watched on the user's list, or that is not matched.
+    NotOnYourList,
+}
+
+impl ShelfSection {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::UpNext => "Up next",
+            Self::UpToDate => "Up to date",
+            Self::NotDownloaded => "Not downloaded",
+            Self::NotOnYourList => "Not on your list",
+        }
+    }
+}
+
 impl Shelf {
-    /// The Watching tab: AniList CURRENT and REPEATING, linked or not. Shows with a downloaded
-    /// next episode first (newest file first), then up-to-date ones, then those with no folder.
-    pub fn watching(&self) -> Vec<&Show> {
-        let mut shows: Vec<&Show> = self
-            .shows
-            .iter()
-            .filter(|s| s.list_status.is_some_and(ListStatus::is_watching))
-            .collect();
-        let group = |s: &Show| match (&s.folder, s.next_episode) {
-            (Some(_), Some(_)) => 0,
-            (Some(_), None) => 1,
-            (None, _) => 2,
-        };
-        shows.sort_by(|a, b| {
-            group(a)
-                .cmp(&group(b))
-                .then_with(|| match group(a) {
-                    2 => std::cmp::Ordering::Equal,
-                    _ => b.last_file_at.cmp(&a.last_file_at),
-                })
+    /// The shelf as sections of indices into `shows`; empty sections are left out.
+    ///
+    /// - Up next: the show last watched first, then the newest file.
+    /// - Up to date: the soonest next airing first.
+    /// - Not downloaded: Watching-list entries without a folder.
+    /// - Not on your list: folders that are not CURRENT or REPEATING on the list, and unmatched
+    ///   ones, alphabetical.
+    ///
+    /// Without an AniList list at all (no username yet) every folder falls into Up next or Up to
+    /// date by its own progress.
+    pub fn sections(&self) -> Vec<(ShelfSection, Vec<usize>)> {
+        let has_list = self.shows.iter().any(|s| s.list_status.is_some());
+        let mut buckets: [Vec<usize>; 4] = Default::default();
+        for (ix, show) in self.shows.iter().enumerate() {
+            let bucket = if show.folder.is_none() {
+                if !show.is_greyed() {
+                    continue;
+                }
+                2
+            } else if has_list && !show.list_status.is_some_and(ListStatus::is_watching) {
+                3
+            } else if show.next_episode.is_some() {
+                0
+            } else {
+                1
+            };
+            buckets[bucket].push(ix);
+        }
+        let now = crate::model::now();
+        let title = |ix: &usize| self.shows[*ix].title.to_lowercase();
+        buckets[0].sort_by(|a, b| {
+            let (a, b) = (&self.shows[*a], &self.shows[*b]);
+            b.last_watched_at
+                .cmp(&a.last_watched_at)
+                .then(b.last_file_at.cmp(&a.last_file_at))
                 .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
         });
-        shows
-    }
-
-    /// The Library tab: every show with a folder, alphabetical.
-    pub fn library(&self) -> Vec<&Show> {
-        let mut shows: Vec<&Show> = self.shows.iter().filter(|s| s.folder.is_some()).collect();
-        shows.sort_by_key(|s| s.title.to_lowercase());
-        shows
+        let airs = |ix: &usize| {
+            self.shows[*ix]
+                .media
+                .as_ref()
+                .and_then(|m| m.next_airing)
+                .map(|(_, at)| at)
+                .filter(|at| *at > now)
+                .unwrap_or(i64::MAX)
+        };
+        buckets[1].sort_by(|a, b| airs(a).cmp(&airs(b)).then_with(|| title(a).cmp(&title(b))));
+        buckets[2].sort_by_key(title);
+        buckets[3].sort_by_key(title);
+        let kinds = [
+            ShelfSection::UpNext,
+            ShelfSection::UpToDate,
+            ShelfSection::NotDownloaded,
+            ShelfSection::NotOnYourList,
+        ];
+        kinds.into_iter().zip(buckets).filter(|(_, ix)| !ix.is_empty()).collect()
     }
 }
 
@@ -512,6 +564,7 @@ fn make_show(
         episodes,
         extras,
         offset,
+        offset_manual: link.is_some_and(|l| l.offset.is_some()),
         progress,
         progress_source,
         next_episode,
@@ -1270,10 +1323,45 @@ mod tests {
         }
         let shelf = build_shelf(&[f1, f2, f3, f5], &cache, &user, 0);
 
-        let watching: Vec<_> = shelf.watching().iter().map(|s| s.title.clone()).collect();
-        assert_eq!(watching, ["alpha", "Bravo", "Charlie", "Delta"]);
+        let titles = |section: ShelfSection| -> Vec<String> {
+            shelf
+                .sections()
+                .into_iter()
+                .find(|(s, _)| *s == section)
+                .map(|(_, ix)| ix.iter().map(|i| shelf.shows[*i].title.clone()).collect())
+                .unwrap_or_default()
+        };
+        // Equal watch times: the newest file first.
+        assert_eq!(titles(ShelfSection::UpNext), ["alpha", "Bravo"]);
+        assert_eq!(titles(ShelfSection::UpToDate), ["Charlie"]);
+        assert_eq!(titles(ShelfSection::NotDownloaded), ["Delta"]);
+        assert_eq!(titles(ShelfSection::NotOnYourList), ["Echo done"]);
+    }
 
-        let library: Vec<_> = shelf.library().iter().map(|s| s.title.clone()).collect();
-        assert_eq!(library, ["alpha", "Bravo", "Charlie", "Echo done"]);
+    #[test]
+    fn up_next_puts_the_last_watched_show_first() {
+        let f1 = folder("Bravo", &[("[G] Show - 01 [1080p].mkv", 100)]);
+        let f2 = folder("alpha", &[("[G] Show - 01 [1080p].mkv", 900)]);
+        let cache = cache_with(
+            vec![media(1, "Bravo", None), media(2, "alpha", None)],
+            vec![entry(1, ListStatus::Current, 0, 5000), entry(2, ListStatus::Current, 0, 10)],
+        );
+        let mut user = UserData::default();
+        for (f, id) in [(&f1, 1), (&f2, 2)] {
+            user.links.insert(link_key(&f.path), FolderLink { media_id: Some(id), ..Default::default() });
+        }
+        let shelf = build_shelf(&[f1, f2], &cache, &user, 0);
+        let (_, up_next) = &shelf.sections()[0];
+        let titles: Vec<_> = up_next.iter().map(|i| shelf.shows[*i].title.as_str()).collect();
+        assert_eq!(titles, ["Bravo", "alpha"]);
+    }
+
+    #[test]
+    fn without_a_list_folders_sort_by_their_own_progress() {
+        let f1 = folder("Bravo", &[("[G] Show - 01 [1080p].mkv", 100)]);
+        let shelf = build_shelf(&[f1], &Cache::default(), &UserData::default(), 0);
+        let sections = shelf.sections();
+        assert_eq!(sections.len(), 1);
+        assert_ne!(sections[0].0, ShelfSection::NotOnYourList);
     }
 }

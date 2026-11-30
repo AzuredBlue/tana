@@ -20,7 +20,7 @@ use gpui::{
 };
 use tana_core::engine::{self, Command, Event, ImageKind, SyncStatus};
 use tana_core::library::{Shelf, Show, ShowKey};
-use tana_core::model::{self, ListStatus, Media, Settings};
+use tana_core::model::{self, Media, Settings};
 use tana_core::players::DetectedPlayer;
 
 use crate::assets::{Assets, ICON_GEAR, ICON_REFRESH};
@@ -30,24 +30,7 @@ use crate::ui::input::{InputEvent, TextInput};
 use crate::ui::shelf::{
     build_items, empty_state, grid_layout, new_list_state, poster_cache_capacity, shelf_list,
 };
-use crate::ui::widgets::{
-    Dismiss, FocusFilter, TabItem, button_primary, icon_button, sheet, tabs, toast_area,
-};
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Tab {
-    Watching,
-    Library,
-}
-
-impl Tab {
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Tab::Watching => "Watching",
-            Tab::Library => "Library",
-        }
-    }
-}
+use crate::ui::widgets::{Dismiss, FocusFilter, icon_button, sheet, toast_area};
 
 pub(crate) enum Route {
     Shelf,
@@ -70,13 +53,12 @@ pub(crate) struct TanaApp {
     pub(crate) settings: Settings,
     settings_loaded: bool,
     status: SyncStatus,
-    pub(crate) tab: Tab,
     pub(crate) route: Route,
     pub(crate) sheet: Option<Sheet>,
     filter: Entity<TextInput>,
     filter_text: String,
     list_state: ListState,
-    list_sig: Option<(Tab, String, usize, usize)>,
+    list_sig: Option<(String, usize, usize)>,
     list_shelf_ptr: usize,
     hovered: Option<ShowKey>,
     /// The card whose gear menu is open.
@@ -202,7 +184,6 @@ impl TanaApp {
             settings: Settings::default(),
             settings_loaded: false,
             status: SyncStatus::default(),
-            tab: Tab::Watching,
             route: Route::Shelf,
             sheet: None,
             filter,
@@ -242,19 +223,10 @@ impl TanaApp {
     fn on_event(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
             Event::Shelf(shelf) => {
-                let first = self.shelf.shows.is_empty();
-                if first {
+                if self.shelf.shows.is_empty() {
                     trace::mark("first shelf event");
                 }
                 self.shelf = shelf;
-                if first && !self.shelf.shows.is_empty() {
-                    self.tab = if self.shelf.watching().is_empty() && !self.shelf.library().is_empty()
-                    {
-                        Tab::Library
-                    } else {
-                        Tab::Watching
-                    };
-                }
                 // A show that disappeared (folder removed) closes its page and sheet.
                 if let Route::Show(key) = &self.route
                     && self.show(key).is_none()
@@ -306,26 +278,10 @@ impl TanaApp {
         };
         self.boot = None;
         match mode.as_str() {
-            // Forces the first card of the current tab into its hover state.
-            "hover" => {
-                let first = match self.tab {
-                    Tab::Watching => self.shelf.watching(),
-                    Tab::Library => self.shelf.library(),
-                }
-                .first()
-                .map(|s| s.key.clone());
-                self.hovered = first;
-            }
+            // Forces the first card of the shelf into its hover state.
+            "hover" => self.hovered = self.first_card(),
             // The same, with the card's gear menu open.
-            "menu" => {
-                let first = match self.tab {
-                    Tab::Watching => self.shelf.watching(),
-                    Tab::Library => self.shelf.library(),
-                }
-                .first()
-                .map(|s| s.key.clone());
-                self.menu = first;
-            }
+            "menu" => self.menu = self.first_card(),
             "show" => self.open_show(&show, cx),
             "show-settings" => self.open_show_settings(&show, cx),
             "show-folder" => self.open_folder_settings(&show, cx),
@@ -341,6 +297,13 @@ impl TanaApp {
             "app" => self.open_app_settings(cx),
             _ => {}
         }
+    }
+
+    /// The first card on the shelf.
+    #[cfg(debug_assertions)]
+    fn first_card(&self) -> Option<ShowKey> {
+        let (_, indices) = self.shelf.sections().into_iter().next()?;
+        indices.first().map(|&i| self.shelf.shows[i].key.clone())
     }
 
     // ---- state helpers ----
@@ -633,8 +596,6 @@ impl TanaApp {
     }
 
     fn top_bar(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let this = cx.entity().downgrade();
-        let tab_index = if self.tab == Tab::Watching { 0 } else { 1 };
         div()
             .h(px(64.))
             .flex_none()
@@ -649,20 +610,6 @@ impl TanaApp {
                     .line_height(relative(1.1))
                     .child("tana"),
             )
-            .child(tabs(
-                vec![
-                    TabItem { label: "Watching".into(), count: self.shelf.watching().len() },
-                    TabItem { label: "Library".into(), count: self.shelf.library().len() },
-                ],
-                tab_index,
-                move |ix, _window, cx| {
-                    this.update(cx, |app, cx| {
-                        app.tab = if ix == 0 { Tab::Watching } else { Tab::Library };
-                        cx.notify();
-                    })
-                    .ok();
-                },
-            ))
             .child(div().flex_1())
             .children((!self.settings.library_dirs.is_empty()).then(|| {
                 div().w(px(240.)).flex_none().child(self.filter.clone())
@@ -688,46 +635,29 @@ impl TanaApp {
         if self.settings.library_dirs.is_empty() {
             return self.first_run(cx);
         }
-        let all = match self.tab {
-            Tab::Watching => self.shelf.watching(),
-            Tab::Library => self.shelf.library(),
-        };
-        if all.is_empty() {
-            return match self.tab {
-                Tab::Watching if self.settings.anilist_user.is_empty() => empty_state(
-                    "Add your AniList username in Settings to see what you're watching.",
-                    Some(
-                        button_primary("open-settings", "Open settings", None)
-                            .on_click(cx.listener(|app, _, _, cx| app.open_app_settings(cx)))
-                            .into_any_element(),
-                    ),
-                )
-                .into_any_element(),
-                Tab::Watching => {
-                    empty_state("Nothing on your Watching list yet.", None).into_any_element()
-                }
-                Tab::Library => {
-                    empty_state("No anime found in your library folders yet.", None)
-                        .into_any_element()
-                }
-            };
+        let mut sections = self.shelf.sections();
+        if sections.is_empty() {
+            return empty_state("No anime found in your library folders yet.", None)
+                .into_any_element();
         }
 
         let query = self.filter_text.trim().to_lowercase();
+        if !query.is_empty() {
+            for (_, indices) in &mut sections {
+                indices.retain(|&i| self.shelf.shows[i].title.to_lowercase().contains(&query));
+            }
+        }
         let layout = grid_layout(window.viewport_size().width);
         let capacity = poster_cache_capacity(window.viewport_size());
         self.posters.update(cx, |cache, _| cache.set_capacity(capacity));
-        let sections = self.sections(&all, &query);
         let items = build_items(sections, layout.columns);
 
         // Re-measure when the list changes shape. A new snapshot with the same shape keeps the
-        // scroll position; a new tab, filter or column count starts at the top.
+        // scroll position; a new filter or column count starts at the top.
         let shelf_ptr = Arc::as_ptr(&self.shelf) as usize;
-        let sig = (self.tab, query, items.len(), layout.columns);
+        let sig = (query, items.len(), layout.columns);
         if self.list_sig.as_ref() != Some(&sig) || self.list_shelf_ptr != shelf_ptr {
-            let same_view = self.list_sig.as_ref().is_some_and(|s| {
-                s.0 == sig.0 && s.1 == sig.1 && s.3 == sig.3
-            });
+            let same_view = self.list_sig.as_ref().is_some_and(|s| s.0 == sig.0 && s.2 == sig.2);
             let top = self.list_state.logical_scroll_top();
             self.list_state.reset(items.len());
             if same_view {
@@ -755,40 +685,6 @@ impl TanaApp {
         };
 
         div().size_full().pt(px(8.)).child(body).into_any_element()
-    }
-
-    /// Splits the tab's shows (already ordered) into named sections of indices into
-    /// `shelf.shows`, applying the title filter.
-    fn sections(&self, all: &[&Show], query: &str) -> Vec<(&'static str, Vec<usize>)> {
-        let names: &[&'static str] = match self.tab {
-            Tab::Watching => &["Up next", "Up to date", "Not downloaded"],
-            Tab::Library => &["Watching", "Completed", "Other", "Not matched"],
-        };
-        let mut sections: Vec<(&'static str, Vec<usize>)> =
-            names.iter().map(|n| (*n, Vec::new())).collect();
-        for show in all {
-            if !query.is_empty() && !show.title.to_lowercase().contains(query) {
-                continue;
-            }
-            let Some(index) = self.shelf.shows.iter().position(|o| o.key == show.key) else {
-                continue;
-            };
-            let section = match self.tab {
-                Tab::Watching => match (&show.folder, show.next_episode) {
-                    (Some(_), Some(_)) => 0,
-                    (Some(_), None) => 1,
-                    (None, _) => 2,
-                },
-                Tab::Library => match (&show.media, show.list_status) {
-                    (None, _) => 3,
-                    (_, Some(s)) if s.is_watching() => 0,
-                    (_, Some(ListStatus::Completed)) => 1,
-                    _ => 2,
-                },
-            };
-            sections[section].1.push(index);
-        }
-        sections
     }
 }
 

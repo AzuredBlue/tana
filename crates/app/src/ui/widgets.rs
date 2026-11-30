@@ -82,50 +82,6 @@ pub fn icon_button(id: impl Into<ElementId>, icon: &'static str) -> Stateful<Div
         .child(svg().path(icon).size(px(18.)).flex_none().text_color(theme::nezumi_light()))
 }
 
-pub struct TabItem {
-    pub label: SharedString,
-    pub count: usize,
-}
-
-/// Tabs as kisetsu's navigation: the current one sits on the `tonal` ground with the accent's
-/// soft tone for its label, the others are `nezumi` and lift to `kon_raised` on hover. The count
-/// is plain text.
-pub fn tabs(
-    items: Vec<TabItem>,
-    current: usize,
-    on_select: impl Fn(usize, &mut Window, &mut App) + 'static,
-) -> Div {
-    let on_select = Rc::new(on_select);
-    div().flex().gap(px(4.)).children(items.into_iter().enumerate().map(|(ix, item)| {
-        let on_select = on_select.clone();
-        let is_current = ix == current;
-        let tab = div()
-            .id(("tab", ix))
-            .h(px(32.))
-            .px(px(12.))
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .rounded(theme::RADIUS_CONTROL)
-            .cursor_pointer()
-            .text_size(theme::TEXT_BODY)
-            .font_weight(gpui::FontWeight::MEDIUM)
-            .child(item.label)
-            .child(
-                div()
-                    .text_size(theme::TEXT_SECONDARY)
-                    .font(theme::tabular(gpui::FontWeight::NORMAL))
-                    .child(item.count.to_string()),
-            )
-            .on_click(move |_, window, cx| on_select(ix, window, cx));
-        if is_current {
-            tab.bg(theme::tonal()).text_color(theme::fuji_soft())
-        } else {
-            tab.text_color(theme::nezumi()).hover(|s| s.bg(theme::kon_raised()).text_color(theme::washi()))
-        }
-    }))
-}
-
 /// A 440 px sheet on the right edge over a scrim. Place it last in the root element. Clicking the
 /// scrim or the close button calls `on_close`; Esc is the `Dismiss` action, handled by the root.
 pub fn sheet(
