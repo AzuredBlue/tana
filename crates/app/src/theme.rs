@@ -10,6 +10,15 @@ use gpui::{Hsla, Pixels, Rgba, px, rgb};
 pub fn ai() -> Hsla {
     rgb(0x0F1118).into()
 }
+/// Round buttons drawn over poster art (gear, play): the window ground at 80%, so they read as a
+/// dark, slightly translucent navy-black like AniList's card buttons.
+pub fn button_on_art() -> Hsla {
+    ai().opacity(0.8)
+}
+/// The same button on its own hover: nearly opaque.
+pub fn button_on_art_hover() -> Hsla {
+    ai().opacity(0.94)
+}
 /// Surfaces: sheets, hovered rows, poster placeholder (`--surface`).
 pub fn kon() -> Hsla {
     rgb(0x161820).into()

@@ -146,6 +146,16 @@ fn menu_row(
         })
 }
 
+/// Soft lift under the round buttons drawn over the art (`0 2px 8px` at 45% black).
+fn on_art_shadow() -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: gpui::black().opacity(0.45),
+        offset: point(px(0.), px(2.)),
+        blur_radius: px(8.),
+        spread_radius: px(0.),
+    }]
+}
+
 /// The flyout opened by the gear: surface ground, soft edge, kisetsu's shadow. Anchored to the
 /// poster's top-right edge and drawn above the neighbouring cards; GPUI flips it to the left
 /// when there is no room at the window's edge.
@@ -282,14 +292,15 @@ pub fn poster_card(
                 .absolute()
                 .top(px(8.))
                 .right(px(8.))
-                .size(px(32.))
+                .size(px(34.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(theme::RADIUS_CONTROL)
-                .bg(theme::ai().opacity(0.72))
+                .rounded_full()
+                .bg(theme::button_on_art())
+                .shadow(on_art_shadow())
                 .cursor_pointer()
-                .hover(|s| s.bg(theme::ai().opacity(0.94)))
+                .hover(|s| s.bg(theme::button_on_art_hover()))
                 .child(svg().path(ICON_GEAR).size(px(16.)).text_color(theme::washi()))
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
@@ -318,17 +329,21 @@ pub fn poster_card(
                 div().absolute().inset_0().flex().items_center().justify_center().child(
                     div()
                         .id("play")
-                        .size(px(72.))
+                        .size(px(56.))
                         .flex()
                         .items_center()
                         .justify_center()
                         .rounded_full()
-                        .bg(theme::ai().opacity(0.55))
-                        .border_2()
-                        .border_color(theme::washi().opacity(0.4))
+                        .bg(theme::button_on_art())
+                        .shadow(on_art_shadow())
                         .cursor_pointer()
-                        .hover(|s| s.bg(theme::ai().opacity(0.78)).border_color(theme::washi().opacity(0.85)))
-                        .child(svg().path(ICON_PLAY).size(px(28.)).text_color(theme::washi())),
+                        .hover(|s| s.bg(theme::button_on_art_hover()))
+                        // Nudged right 2 px: a triangle's weight sits left of its box centre.
+                        .child(
+                            div().pl(px(4.)).child(
+                                svg().path(ICON_PLAY).size(px(24.)).text_color(theme::washi()),
+                            ),
+                        ),
                 ),
             );
         }
