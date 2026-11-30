@@ -50,7 +50,7 @@ pub(crate) struct TanaApp {
     pub(crate) shelf: Arc<Shelf>,
     pub(crate) settings: Settings,
     settings_loaded: bool,
-    status: SyncStatus,
+    pub(crate) status: SyncStatus,
     pub(crate) route: Route,
     /// The app settings sheet is open.
     pub(crate) sheet_open: bool,

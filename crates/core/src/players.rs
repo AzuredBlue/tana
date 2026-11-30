@@ -21,7 +21,7 @@ pub struct DetectedPlayer {
 
 /// Players installed here: the default first, then by name.
 pub fn detect_players() -> Vec<DetectedPlayer> {
-    let mut players = detect_platform();
+    let mut players = dedupe_players(detect_platform());
     players.sort_by(|a, b| {
         b.is_default.cmp(&a.is_default).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
@@ -188,6 +188,7 @@ fn parse_desktop(text: &str) -> Option<DesktopEntry> {
 fn parse_desktop_with(text: &str, require_video: bool) -> Option<DesktopEntry> {
     let mut in_entry = false;
     let (mut kind, mut name, mut exec, mut mime) = (None, None, None, String::new());
+    let mut categories: Option<String> = None;
     let mut hidden = false;
     for line in text.lines() {
         let line = line.trim();
@@ -205,6 +206,7 @@ fn parse_desktop_with(text: &str, require_video: bool) -> Option<DesktopEntry> {
             "Name" => name = Some(value.to_string()),
             "Exec" => exec = Some(value.to_string()),
             "MimeType" => mime = value.to_string(),
+            "Categories" => categories = Some(value.to_string()),
             "NoDisplay" | "Hidden" if value.eq_ignore_ascii_case("true") => hidden = true,
             _ => {}
         }
@@ -212,7 +214,10 @@ fn parse_desktop_with(text: &str, require_video: bool) -> Option<DesktopEntry> {
     if hidden || kind.as_deref() != Some("Application") {
         return None;
     }
-    if require_video && !mime.split(';').any(|m| m.trim().starts_with("video/")) {
+    if require_video
+        && (!mime.split(';').any(|m| m.trim().starts_with("video/"))
+            || categories.as_deref().is_some_and(|c| !is_player_category(c)))
+    {
         return None;
     }
     let mut tokens = tokenize_exec(&exec?);
@@ -221,6 +226,39 @@ fn parse_desktop_with(text: &str, require_video: bool) -> Option<DesktopEntry> {
     }
     let program = tokens.remove(0);
     Some(DesktopEntry { name: name?, program, args: tokens })
+}
+
+/// Whether a `Categories=` value describes something that plays video: it says `Player`, and it
+/// is not an editor (Kdenlive and friends open video files too, in `AudioVideoEditing`).
+fn is_player_category(categories: &str) -> bool {
+    let has = |wanted: &str| categories.split(';').any(|c| c.trim() == wanted);
+    has("Player") && !has("AudioVideoEditing") && !has("Editor")
+}
+
+/// Drops later entries that start the same program (mpv ships `mpv.desktop` and a second entry
+/// for the same binary), keeping the first and the system default mark of any of them.
+/// A launcher such as `flatpak run <app>` is told apart by its arguments.
+fn dedupe_players(players: Vec<DetectedPlayer>) -> Vec<DetectedPlayer> {
+    fn key(player: &DetectedPlayer) -> String {
+        let program = Path::new(&player.program)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_else(|| player.program.to_lowercase());
+        match program.as_str() {
+            "flatpak" | "snap" | "env" | "sh" | "bash" | "gtk-launch" => {
+                format!("{program} {}", player.args.join(" "))
+            }
+            _ => program,
+        }
+    }
+    let mut out: Vec<DetectedPlayer> = Vec::new();
+    for player in players {
+        match out.iter_mut().find(|p| key(p) == key(&player)) {
+            Some(kept) => kept.is_default |= player.is_default,
+            None => out.push(player),
+        }
+    }
+    out
 }
 
 /// Splits an `Exec=` line into words, honouring double quotes and backslash escapes, and
@@ -505,6 +543,42 @@ MimeType=video/mp4;video/x-matroska;audio/mpeg;
         assert!(parse_desktop(&MPV.replace("Application", "Link")).is_none());
         assert!(parse_desktop(&MPV.replace("video/mp4;video/x-matroska;", "audio/flac;")).is_none());
         assert!(parse_desktop(&MPV.replace("MimeType", "X-Other")).is_none());
+    }
+
+    #[test]
+    fn video_editors_and_non_players_are_not_listed() {
+        let with = |categories: &str| format!("{MPV}Categories={categories}\n");
+        assert!(parse_desktop(&with("AudioVideo;Player;Video;")).is_some());
+        assert!(parse_desktop(&with("GTK;AudioVideo;Video;Player;TV;")).is_some());
+        // Kdenlive: video mime types, but an editor.
+        assert!(parse_desktop(&with("Qt;KDE;AudioVideo;Video;AudioVideoEditing;")).is_none());
+        assert!(parse_desktop(&with("AudioVideo;Player;AudioVideoEditing;")).is_none());
+        // A browser claims video types too.
+        assert!(parse_desktop(&with("Network;WebBrowser;")).is_none());
+        // No Categories at all: nothing to judge by, so it stays.
+        assert!(parse_desktop(MPV).is_some());
+        // The system's default handler is trusted whatever it says.
+        assert!(parse_desktop_with(&with("Network;WebBrowser;"), false).is_some());
+    }
+
+    #[test]
+    fn the_same_program_is_listed_once() {
+        let player = |name: &str, program: &str, args: &[&str], is_default: bool| DetectedPlayer {
+            name: name.into(),
+            program: program.into(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+            is_default,
+        };
+        let found = dedupe_players(vec![
+            player("mpv Media Player", "mpv", &["--player-operation-mode=pseudo-gui", "--", "{file}"], false),
+            player("Haruna", "haruna", &["{file}"], false),
+            player("mpv", "/usr/bin/mpv", &["--profile=builtin-pseudo-gui", "{file}"], true),
+            player("Celluloid", "flatpak", &["run", "io.celluloid", "{file}"], false),
+            player("VLC", "flatpak", &["run", "org.videolan.VLC", "{file}"], false),
+        ]);
+        let names: Vec<_> = found.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["mpv Media Player", "Haruna", "Celluloid", "VLC"]);
+        assert!(found[0].is_default, "the default mark moves to the kept entry");
     }
 
     #[test]
