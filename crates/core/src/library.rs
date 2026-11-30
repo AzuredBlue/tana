@@ -451,6 +451,11 @@ fn make_show(
         (None, None) => String::new(),
     };
 
+    // AniList has no count while a show airs: use the last aired episode, then the highest on disk.
+    let total_episodes = media.and_then(|m| m.episodes.or_else(|| m.aired_episodes())).or_else(|| {
+        episodes.iter().filter(|e| !e.files.is_empty()).map(|e| e.number).max()
+    });
+
     Show {
         key,
         title,
@@ -464,7 +469,7 @@ fn make_show(
         progress_source,
         next_episode,
         unwatched_downloaded,
-        total_episodes: media.and_then(|m| m.episodes),
+        total_episodes,
         last_file_at: folder.map_or(0, |f| f.modified),
         poster: None,
         banner: None,
@@ -823,6 +828,37 @@ mod tests {
         assert_eq!(show.total_episodes, Some(24));
         assert_eq!(show.last_file_at, 300);
         assert!(!show.is_greyed());
+    }
+
+    fn ranma_total(next_airing: Option<(u32, i64)>, files: &[(&str, i64)]) -> Option<u32> {
+        let f = folder("Ranma 1-2 (2024) 2nd Season", files);
+        let mut m = media(9, "Ranma 1/2 (2024) 2nd Season", None);
+        m.status = Some("RELEASING".into());
+        m.next_airing = next_airing;
+        let cache = cache_with(vec![m], vec![]);
+        let mut user = UserData::default();
+        user.links.insert(link_key(&f.path), FolderLink { media_id: Some(9), ..Default::default() });
+        build_shelf(&[f], &cache, &user, 0).shows[0].total_episodes
+    }
+
+    const RANMA: [(&str, i64); 2] = [
+        ("[Erai-raws] Ranma 1-2 (2024) 2nd Season 03 [1080p].mkv", 1),
+        ("[Erai-raws] Ranma 1-2 (2024) 2nd Season 04 [1080p].mkv", 2),
+    ];
+
+    #[test]
+    fn unknown_episode_count_falls_back_to_the_last_aired_episode() {
+        assert_eq!(ranma_total(Some((6, 1_000_000)), &RANMA), Some(5));
+    }
+
+    #[test]
+    fn unknown_episode_count_without_schedule_falls_back_to_the_highest_file() {
+        assert_eq!(ranma_total(None, &RANMA), Some(4));
+    }
+
+    #[test]
+    fn unknown_episode_count_with_nothing_to_go_on_stays_none() {
+        assert_eq!(ranma_total(None, &[]), None);
     }
 
     #[test]
