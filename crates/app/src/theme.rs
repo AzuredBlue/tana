@@ -79,8 +79,10 @@ pub const FUJI_RGB: Rgba = Rgba { r: 0.647, g: 0.714, b: 0.973, a: 1.0 };
 
 // Type ---------------------------------------------------------------------------------------
 
-/// Inter, the same family as kisetsu, embedded at 400, 500, 600 and 700.
-pub const FONT_SANS: &str = "Inter";
+/// Inter, the same family as kisetsu, embedded at 400, 500, 600 and 700. The family is named
+/// "Inter Latin" so that a system-wide Inter (a 4 MB variable font on some machines) is never
+/// picked in its place and mapped into memory.
+pub const FONT_SANS: &str = "Inter Latin";
 
 /// Inter at `weight` with tabular figures, for counts and episode numbers that stack in columns.
 /// Use it with `.font(...)`, which also sets the family and the weight.
