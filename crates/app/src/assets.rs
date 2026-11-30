@@ -47,14 +47,13 @@ impl AssetSource for Assets {
     }
 }
 
-/// Registers the embedded Plex fonts with the text system.
+/// Registers the embedded Inter weights with the text system.
 pub fn register_fonts(cx: &gpui::App) {
     let fonts: Vec<Cow<'static, [u8]>> = vec![
-        Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexSans-Regular.ttf")),
-        Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexSans-Medium.ttf")),
-        Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexSans-SemiBold.ttf")),
-        Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexSansCondensed-SemiBold.ttf")),
-        Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexSansCondensed-Bold.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/Inter-Regular.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/Inter-Medium.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/Inter-SemiBold.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/Inter-Bold.ttf")),
     ];
     if let Err(err) = cx.text_system().add_fonts(fonts) {
         log::error!("could not register fonts: {err}");

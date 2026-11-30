@@ -117,8 +117,7 @@ fn facts(show: &Show) -> Vec<(String, &'static str)> {
 }
 
 fn overlay_button(id: &'static str, icon: &'static str, label: String) -> Stateful<gpui::Div> {
-    let mut backing = theme::ai();
-    backing.a = 0.7;
+    let backing = theme::ai().opacity(0.72);
     div()
         .id(id)
         .h(px(32.))
@@ -279,10 +278,9 @@ impl TanaApp {
             .pb(px(6.))
             .child(
                 div()
-                    .font_family(theme::FONT_CONDENSED)
                     .font_weight(FontWeight::BOLD)
                     .text_size(theme::TEXT_SHOW_TITLE)
-                    .line_height(gpui::relative(1.1))
+                    .line_height(gpui::relative(1.15))
                     .child(title.clone()),
             )
             .when(!subtitle.is_empty(), |d| {
@@ -562,7 +560,7 @@ impl TanaApp {
                 div()
                     .w(px(32.))
                     .flex_none()
-                    .font_weight(FontWeight::MEDIUM)
+                    .font(theme::tabular(FontWeight::MEDIUM))
                     .text_color(if best.is_some() { theme::washi() } else { theme::nezumi() })
                     .child(number.to_string()),
             )

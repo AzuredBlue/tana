@@ -24,11 +24,10 @@ fn step(
             div()
                 .w(px(28.))
                 .flex_none()
-                .font_family(theme::FONT_CONDENSED)
-                .font_weight(FontWeight::BOLD)
-                .text_size(px(32.))
-                .line_height(px(36.))
-                .text_color(theme::nezumi())
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(28.))
+                .line_height(px(32.))
+                .text_color(theme::fuji())
                 .child(number),
         )
         .child(

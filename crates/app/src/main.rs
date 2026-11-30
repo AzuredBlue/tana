@@ -295,6 +295,16 @@ impl TanaApp {
         };
         self.boot = None;
         match mode.as_str() {
+            // Forces the first card of the current tab into its hover state.
+            "hover" => {
+                let first = match self.tab {
+                    Tab::Watching => self.shelf.watching(),
+                    Tab::Library => self.shelf.library(),
+                }
+                .first()
+                .map(|s| s.key.clone());
+                self.hovered = first;
+            }
             "show" => self.open_show(&show, cx),
             "show-settings" => self.open_show_settings(&show, cx),
             "show-folder" => self.open_folder_settings(&show, cx),
@@ -554,7 +564,7 @@ impl TanaApp {
                         .cursor_pointer()
                         .text_color(theme::washi())
                         .font_weight(FontWeight::MEDIUM)
-                        .hover(|s| s.text_color(theme::kaki()))
+                        .hover(|s| s.text_color(theme::fuji()))
                         .child("Retry")
                         .on_click(cx.listener(|app, _, _, _| app.engine.send(Command::SyncNow))),
                 )
@@ -581,9 +591,8 @@ impl TanaApp {
             .gap(px(32.))
             .child(
                 div()
-                    .font_family(theme::FONT_CONDENSED)
-                    .font_weight(FontWeight::BOLD)
-                    .text_size(px(28.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(20.))
                     .line_height(relative(1.1))
                     .child("tana"),
             )
@@ -602,6 +611,9 @@ impl TanaApp {
                 },
             ))
             .child(div().flex_1())
+            .children((!self.settings.library_dirs.is_empty()).then(|| {
+                div().w(px(240.)).flex_none().child(self.filter.clone())
+            }))
             .child(self.status_view(cx))
             .child(
                 div()
@@ -685,22 +697,7 @@ impl TanaApp {
             .into_any_element()
         };
 
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .h(px(52.))
-                    .flex_none()
-                    .px(theme::GUTTER)
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .child(div().w(px(240.)).child(self.filter.clone())),
-            )
-            .child(div().flex_1().min_h_0().child(body))
-            .into_any_element()
+        div().size_full().pt(px(8.)).child(body).into_any_element()
     }
 
     /// Splits the tab's shows (already ordered) into named sections of indices into

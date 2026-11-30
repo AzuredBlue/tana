@@ -99,7 +99,7 @@ pub fn shelf_list(
                 div()
                     .text_size(theme::TEXT_SECTION)
                     .line_height(px(26.))
-                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(title.clone()),
             )
             .child(

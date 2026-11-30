@@ -3,10 +3,12 @@
 
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::{
-    App, Div, ElementId,InteractiveElement, IntoElement, ObjectFit, ParentElement, Pixels,
-    SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div, img, px, svg,
+    Animation, AnimationExt, App, BoxShadow, Div, ElementId, InteractiveElement, IntoElement,
+    ObjectFit, ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled,
+    StyledImage, Window, div, ease_out_quint, img, point, px, svg,
 };
 use gpui::prelude::FluentBuilder as _;
 use tana_core::library::{Show, ShowKey};
@@ -35,7 +37,10 @@ pub struct CardHandlers {
 pub type HoverAction = Rc<dyn Fn(&ShowKey, bool, &mut Window, &mut App)>;
 
 /// Height of the caption under the poster: padding, one meta line, two title lines, padding.
-pub const CAPTION_HEIGHT: f32 = 8.0 + 16.0 + 2.0 + 42.0 + 8.0;
+pub const CAPTION_HEIGHT: f32 = 10.0 + 16.0 + 2.0 + 40.0 + 8.0;
+
+/// Hover controls fade in over this long; the title colour eases over the same time.
+const HOVER_FADE: Duration = Duration::from_millis(120);
 
 /// The poster file for a show, if it exists on disk.
 pub fn poster_path(show: &Show) -> Option<PathBuf> {
@@ -77,24 +82,26 @@ fn progress_text(show: &Show) -> String {
     }
 }
 
-/// Typographic poster: `kon` ground, name in Condensed 600 at the bottom left.
+/// Typographic poster, as kisetsu's: the accent over a dark ground, the name centred in the
+/// accent's soft tone.
 pub fn placeholder(title: SharedString) -> Div {
     div()
         .size_full()
-        .bg(theme::kon())
+        .bg(theme::placeholder_ground())
         .rounded(theme::RADIUS_POSTER)
         .p(px(12.))
         .flex()
-        .items_end()
+        .items_center()
+        .justify_center()
         .overflow_hidden()
         .child(
             div()
                 .w_full()
-                .font_family(theme::FONT_CONDENSED)
+                .text_center()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_size(px(22.))
-                .line_height(px(24.))
-                .text_color(theme::washi())
+                .line_height(px(27.))
+                .text_color(theme::fuji_soft())
                 .child(title),
         )
 }
@@ -133,6 +140,23 @@ pub fn poster_card(show: &Show, width: Pixels, hovered: bool, handlers: &CardHan
                 .inset_0()
                 .bg(theme::kon())
                 .rounded(theme::RADIUS_POSTER)
+                // `cover` paints the image past its box; the clip keeps the 2:3 frame.
+                .overflow_hidden()
+                // Kisetsu's resting shadow in place of a border.
+                .shadow(vec![
+                    BoxShadow {
+                        color: gpui::black().opacity(0.4),
+                        offset: point(px(0.), px(10.)),
+                        blur_radius: px(24.),
+                        spread_radius: px(0.),
+                    },
+                    BoxShadow {
+                        color: gpui::black().opacity(0.25),
+                        offset: point(px(0.), px(2.)),
+                        blur_radius: px(4.),
+                        spread_radius: px(0.),
+                    },
+                ])
                 // Greyed: 45% opacity (the image itself is drawn in grayscale).
                 .when(greyed, |d| d.opacity(0.45))
                 .child(art),
@@ -151,20 +175,22 @@ pub fn poster_card(show: &Show, width: Pixels, hovered: bool, handlers: &CardHan
                 .items_center()
                 .justify_center()
                 .rounded_tl(theme::RADIUS_POSTER)
-                .bg(theme::kaki())
-                .text_color(theme::ai())
+                .rounded_br(theme::RADIUS_POSTER)
+                .bg(theme::fuji())
+                .text_color(theme::ink())
                 .text_size(theme::TEXT_SECONDARY)
-                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .font(theme::tabular(gpui::FontWeight::SEMIBOLD))
                 .child(show.unwatched_downloaded.to_string()),
         );
     }
 
     if hovered {
-        let mut backing = theme::ai();
-        backing.a = 0.8;
+        // The controls are only built while hovered, so the fade starts each time the pointer
+        // enters and costs nothing once it has finished.
+        let mut controls = div().absolute().inset_0();
         let settings_key = key.clone();
         let on_settings = handlers.on_settings.clone();
-        poster = poster.child(
+        controls = controls.child(
             div()
                 .id("settings")
                 .absolute()
@@ -175,10 +201,10 @@ pub fn poster_card(show: &Show, width: Pixels, hovered: bool, handlers: &CardHan
                 .items_center()
                 .justify_center()
                 .rounded(theme::RADIUS_CONTROL)
-                .bg(backing)
+                .bg(theme::ai().opacity(0.72))
                 .cursor_pointer()
-                .hover(|s| s.bg(theme::kon_raised()))
-                .child(svg().path(ICON_GEAR).size(px(18.)).text_color(theme::washi()))
+                .hover(|s| s.bg(theme::ai().opacity(0.94)))
+                .child(svg().path(ICON_GEAR).size(px(16.)).text_color(theme::washi()))
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     on_settings(&settings_key, window, cx);
@@ -188,7 +214,7 @@ pub fn poster_card(show: &Show, width: Pixels, hovered: bool, handlers: &CardHan
         if greyed {
             let link_key = key.clone();
             let on_link = handlers.on_link_folder.clone();
-            poster = poster.child(
+            controls = controls.child(
                 div().absolute().inset_0().flex().items_center().justify_center().child(
                     button_primary("link-folder", "Link folder", None).on_click(
                         move |_, window, cx| {
@@ -201,25 +227,26 @@ pub fn poster_card(show: &Show, width: Pixels, hovered: bool, handlers: &CardHan
         } else if let Some(ep) = show.next_episode {
             let play_key = key.clone();
             let on_play = handlers.on_play.clone();
-            poster = poster.child(
+            controls = controls.child(
                 div()
                     .id("play")
                     .absolute()
                     .bottom(px(8.))
                     .right(px(8.))
                     .h(px(32.))
-                    .px(px(12.))
+                    .pl(px(10.))
+                    .pr(px(12.))
                     .flex()
                     .items_center()
                     .gap(px(6.))
                     .rounded(theme::RADIUS_CONTROL)
-                    .bg(theme::kaki())
-                    .text_color(theme::ai())
+                    .bg(theme::fuji())
+                    .text_color(theme::ink())
                     .text_size(theme::TEXT_BODY)
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .font(theme::tabular(gpui::FontWeight::SEMIBOLD))
                     .cursor_pointer()
-                    .hover(|s| s.opacity(0.9))
-                    .child(svg().path(ICON_PLAY).size(px(12.)).text_color(theme::ai()))
+                    .hover(|s| s.bg(theme::fuji_soft()))
+                    .child(svg().path(ICON_PLAY).size(px(12.)).text_color(theme::ink()))
                     .child(ep.to_string())
                     .on_click(move |_, window, cx| {
                         cx.stop_propagation();
@@ -227,49 +254,75 @@ pub fn poster_card(show: &Show, width: Pixels, hovered: bool, handlers: &CardHan
                     }),
             );
         }
+        poster = poster.child(controls.with_animation(
+            "controls-fade",
+            Animation::new(HOVER_FADE),
+            |el, delta| el.opacity(delta),
+        ));
     }
 
     // Caption: meta line first, title below. On hover only the title takes a tint of the show's
-    // colour (AniList style) and the meta line brightens one step; nothing moves.
+    // colour (AniList style) and the meta line brightens one step; nothing moves. Both colours
+    // ease in; leaving snaps back.
     let cover = show.media.as_ref().and_then(|m| m.cover_color.as_deref());
-    let title_color = if hovered {
-        theme::show_tint(cover)
-    } else if greyed {
-        theme::nezumi()
+    let title_rest = if greyed { theme::nezumi() } else { theme::washi() };
+    let title_tint = theme::show_tint(cover);
+    let title_el = div()
+        .h(px(40.))
+        .overflow_hidden()
+        .line_clamp(2)
+        .text_size(theme::TEXT_CARD_TITLE)
+        .line_height(px(20.))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(title_rest)
+        .child(title);
+    let title_el: gpui::AnyElement = if hovered {
+        title_el
+            .with_animation(
+                "title-tint",
+                Animation::new(HOVER_FADE).with_easing(ease_out_quint()),
+                move |el, delta| el.text_color(theme::mix(title_rest, title_tint, delta)),
+            )
+            .into_any_element()
     } else {
-        theme::washi()
+        title_el.into_any_element()
+    };
+    let meta = div()
+        .h(px(16.))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .text_size(theme::TEXT_META)
+        .line_height(px(16.))
+        .text_color(theme::nezumi())
+        .child(div().min_w_0().truncate().child(next_action(show)))
+        .child(
+            div()
+                .flex_none()
+                .font(theme::tabular(gpui::FontWeight::NORMAL))
+                .child(progress_text(show)),
+        );
+    let meta: gpui::AnyElement = if hovered {
+        meta.with_animation(
+            "meta-brighten",
+            Animation::new(HOVER_FADE).with_easing(ease_out_quint()),
+            |el, delta| el.text_color(theme::mix(theme::nezumi(), theme::nezumi_light(), delta)),
+        )
+        .into_any_element()
+    } else {
+        meta.into_any_element()
     };
     let caption = div()
         .h(px(CAPTION_HEIGHT))
-        .px(px(8.))
-        .py(px(8.))
+        .px(px(2.))
+        .pt(px(10.))
+        .pb(px(8.))
         .flex()
         .flex_col()
         .gap(px(2.))
-        .child(
-            div()
-                .h(px(16.))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .text_size(theme::TEXT_META)
-                .line_height(px(16.))
-                .text_color(if hovered { theme::nezumi_light() } else { theme::nezumi() })
-                .child(div().min_w_0().truncate().child(next_action(show)))
-                .child(div().flex_none().child(progress_text(show))),
-        )
-        .child(
-            div()
-                .h(px(42.))
-                .overflow_hidden()
-                .line_clamp(2)
-                .text_size(theme::TEXT_CARD_TITLE)
-                .line_height(px(21.))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(title_color)
-                .child(title),
-        );
+        .child(meta)
+        .child(title_el);
 
     let open_key = key.clone();
     let on_open = handlers.on_open.clone();

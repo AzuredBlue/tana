@@ -1,72 +1,131 @@
-//! Palette, type scale, shape and spacing tokens.
+//! Palette, type scale, shape and spacing tokens. The values are kisetsu's
+//! default theme with the "Subtle" tint (kisetsu `css/tokens.css`).
 #![allow(dead_code)]
 
 use gpui::{Hsla, Pixels, Rgba, px, rgb};
 
 // Palette ------------------------------------------------------------------------------------
 
-/// Window background.
+/// Window background (`--bg`).
 pub fn ai() -> Hsla {
-    rgb(0x000000).into()
+    rgb(0x0F1118).into()
 }
-/// Surfaces: sheets, hovered rows, poster placeholder (kisetsu Subtle `--surface`).
+/// Surfaces: sheets, hovered rows, poster placeholder (`--surface`).
 pub fn kon() -> Hsla {
     rgb(0x161820).into()
 }
-/// Controls at rest, selected tab ground (kisetsu Subtle `--raised`).
+/// Controls at rest (`--raised`).
 pub fn kon_raised() -> Hsla {
     rgb(0x22242C).into()
 }
-/// Dividers and control edges (kisetsu Subtle `--line-soft`).
+/// Controls on hover (`--raised2`).
+pub fn kon_raised2() -> Hsla {
+    rgb(0x2B2D36).into()
+}
+/// Selected ground: the current tab, a chosen row (`--tonal`).
+pub fn tonal() -> Hsla {
+    rgb(0x282D3E).into()
+}
+/// Dividers (`--line`).
 pub fn line() -> Hsla {
+    rgb(0x30333A).into()
+}
+/// Quiet dividers and the sheet's edge (`--line-soft`).
+pub fn line_soft() -> Hsla {
     rgb(0x23262D).into()
 }
-/// Primary text.
+/// The ground of a text field (`--field`).
+pub fn field() -> Hsla {
+    rgb(0x0C0E15).into()
+}
+/// A text field's edge (`--line-field`).
+pub fn line_field() -> Hsla {
+    rgb(0x494D59).into()
+}
+/// Primary text (`--text`).
 pub fn washi() -> Hsla {
-    rgb(0xECE5D6).into()
+    rgb(0xEEF0F6).into()
 }
-/// Secondary text, counts.
+/// Secondary text, counts (`--text-3`).
 pub fn nezumi() -> Hsla {
-    rgb(0x9A9CB0).into()
+    rgb(0xA6A7AD).into()
 }
-/// Secondary text one step brighter: a hovered card's meta line (kisetsu `--text-2`).
+/// Secondary text one step brighter: a hovered card's meta line (`--text-2`).
 pub fn nezumi_light() -> Hsla {
     rgb(0xC5C7CD).into()
 }
-/// The one app accent.
-pub fn kaki() -> Hsla {
-    rgb(0xF08A3E).into()
+/// The one app accent, wisteria (kisetsu `--ac`): Play, focus ring, current tab, unwatched tab.
+pub fn fuji() -> Hsla {
+    rgb(0xA5B6F8).into()
 }
-/// Watched check marks only.
+/// The accent one step brighter, for text on a `tonal` ground (`--ac-soft`).
+pub fn fuji_soft() -> Hsla {
+    rgb(0xB8C8FF).into()
+}
+/// Text and icons drawn on an accent fill (`--ac-ink`).
+pub fn ink() -> Hsla {
+    rgb(0x13161F).into()
+}
+/// Watched check marks only (`--ok`).
 pub fn matcha() -> Hsla {
-    rgb(0x9CC27A).into()
+    rgb(0x61DA92).into()
 }
-/// Errors only.
+/// Errors only (`--bad`).
 pub fn beni() -> Hsla {
-    rgb(0xE8707A).into()
+    rgb(0xFF888E).into()
 }
 
-pub const KAKI_RGB: Rgba = Rgba { r: 0.941, g: 0.541, b: 0.243, a: 1.0 };
+pub const FUJI_RGB: Rgba = Rgba { r: 0.647, g: 0.714, b: 0.973, a: 1.0 };
 
 // Type ---------------------------------------------------------------------------------------
 
-pub const FONT_SANS: &str = "IBM Plex Sans";
-pub const FONT_CONDENSED: &str = "IBM Plex Sans Condensed";
+/// Inter, the same family as kisetsu, embedded at 400, 500, 600 and 700.
+pub const FONT_SANS: &str = "Inter";
 
-pub const TEXT_META: Pixels = px(12.);
+/// Inter at `weight` with tabular figures, for counts and episode numbers that stack in columns.
+/// Use it with `.font(...)`, which also sets the family and the weight.
+pub fn tabular(weight: gpui::FontWeight) -> gpui::Font {
+    gpui::Font {
+        family: FONT_SANS.into(),
+        features: gpui::FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)])),
+        fallbacks: None,
+        weight,
+        style: gpui::FontStyle::Normal,
+    }
+}
+
+/// Kisetsu's floor: 13 px for any text, 14 px for rows and controls.
+pub const TEXT_META: Pixels = px(13.);
 pub const TEXT_SECONDARY: Pixels = px(13.);
 pub const TEXT_BODY: Pixels = px(14.);
-pub const TEXT_CARD_TITLE: Pixels = px(16.);
-pub const TEXT_SECTION: Pixels = px(20.);
-pub const TEXT_SHEET_TITLE: Pixels = px(28.);
-pub const TEXT_SHOW_TITLE: Pixels = px(40.);
+pub const TEXT_CARD_TITLE: Pixels = px(14.);
+pub const TEXT_SECTION: Pixels = px(18.);
+pub const TEXT_SHEET_TITLE: Pixels = px(22.);
+pub const TEXT_SHOW_TITLE: Pixels = px(36.);
 
 // Shape and spacing --------------------------------------------------------------------------
 
 pub const RADIUS_POSTER: Pixels = px(6.);
-pub const RADIUS_CONTROL: Pixels = px(4.);
+pub const RADIUS_CONTROL: Pixels = px(6.);
 pub const GUTTER: Pixels = px(32.);
 pub const SHEET_WIDTH: Pixels = px(440.);
+
+/// `a` mixed towards `b` by `t` (0 to 1), in RGB.
+pub fn mix(a: Hsla, b: Hsla, t: f32) -> Hsla {
+    let (a, b): (Rgba, Rgba) = (a.into(), b.into());
+    Rgba {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a + (b.a - a.a) * t,
+    }
+    .into()
+}
+
+/// Ground of the typographic poster: the accent at 14% over the window background.
+pub fn placeholder_ground() -> Hsla {
+    mix(rgb(0x0A0C13).into(), fuji(), 0.14)
+}
 
 // Per-show accent ----------------------------------------------------------------------------
 
@@ -78,10 +137,10 @@ fn luminance(c: Rgba) -> f32 {
     0.2126 * channel_lum(c.r) + 0.7152 * channel_lum(c.g) + 0.0722 * channel_lum(c.b)
 }
 
-/// WCAG contrast of `ai` text on `bg`.
-fn contrast_with_ai(bg: Hsla) -> f32 {
-    let ai_lum = luminance(rgb(0x000000));
-    (luminance(bg.into()) + 0.05) / (ai_lum + 0.05)
+/// WCAG contrast of `ink` text on `bg`.
+fn contrast_with_ink(bg: Hsla) -> f32 {
+    let ink_lum = luminance(ink().into());
+    (luminance(bg.into()) + 0.05) / (ink_lum + 0.05)
 }
 
 fn parse_cover(cover_color: Option<&str>) -> Option<Hsla> {
@@ -94,7 +153,7 @@ fn parse_cover(cover_color: Option<&str>) -> Option<Hsla> {
     Some(color)
 }
 
-/// A light tint of the show's hue for the hovered title (`kaki` without one).
+/// A light tint of the show's hue for the hovered title (`fuji_soft` without one).
 pub fn show_tint(cover_color: Option<&str>) -> Hsla {
     match parse_cover(cover_color) {
         Some(mut c) => {
@@ -102,15 +161,15 @@ pub fn show_tint(cover_color: Option<&str>) -> Hsla {
             c.s = c.s.min(0.7);
             c
         }
-        None => kaki(),
+        None => fuji_soft(),
     }
 }
 
-/// AniList's `#rrggbb` cover colour, lightened until `ai` text on it is at least 4.5:1.
-/// Falls back to `kaki` when absent or unparsable.
+/// AniList's `#rrggbb` cover colour, lightened until `ink` text on it is at least 4.5:1.
+/// Falls back to `fuji` when absent or unparsable.
 pub fn show_accent(cover_color: Option<&str>) -> Hsla {
-    let Some(mut color) = parse_cover(cover_color) else { return kaki() };
-    while contrast_with_ai(color) < 4.5 && color.l < 0.95 {
+    let Some(mut color) = parse_cover(cover_color) else { return fuji() };
+    while contrast_with_ink(color) < 4.5 && color.l < 0.95 {
         color.l += 0.02;
     }
     color

@@ -542,11 +542,11 @@ impl Element for TextElement {
                         point(left + cursor_pos, bounds.top()),
                         size(px(2.), bounds.bottom() - bounds.top()),
                     ),
-                    theme::kaki(),
+                    theme::fuji(),
                 )),
             )
         } else {
-            let mut tint = theme::kaki();
+            let mut tint = theme::fuji();
             tint.a = 0.35;
             (
                 Some(fill(
@@ -626,10 +626,10 @@ impl Render for TextInput {
             .px(px(10.))
             .flex()
             .items_center()
-            .bg(theme::kon_raised())
+            .bg(theme::field())
             .rounded(theme::RADIUS_CONTROL)
-            .border_2()
-            .border_color(if focused { theme::kaki() } else { gpui::transparent_black() })
+            .border_1()
+            .border_color(if focused { theme::fuji() } else { theme::line_field() })
             .text_color(theme::washi())
             .text_size(theme::TEXT_BODY)
             .line_height(px(20.))

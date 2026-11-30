@@ -43,16 +43,16 @@ fn button_base(
     b.child(label)
 }
 
-/// Persimmon fill, `ai` text. The one call to action on a surface.
+/// Wisteria fill, `ink` text. The one call to action on a surface.
 pub fn button_primary(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     icon: Option<&'static str>,
 ) -> Stateful<Div> {
-    button_base(id, label.into(), icon, theme::ai())
-        .bg(theme::kaki())
-        .text_color(theme::ai())
-        .hover(|s| s.opacity(0.9))
+    button_base(id, label.into(), icon, theme::ink())
+        .bg(theme::fuji())
+        .text_color(theme::ink())
+        .hover(|s| s.bg(theme::fuji_soft()))
 }
 
 /// `kon_raised` ground, `washi` text.
@@ -61,12 +61,10 @@ pub fn button_secondary(
     label: impl Into<SharedString>,
     icon: Option<&'static str>,
 ) -> Stateful<Div> {
-    let mut hover = theme::kon_raised();
-    hover.l += 0.04;
     button_base(id, label.into(), icon, theme::washi())
         .bg(theme::kon_raised())
         .text_color(theme::washi())
-        .hover(move |s| s.bg(hover))
+        .hover(|s| s.bg(theme::kon_raised2()))
 }
 
 /// A 32 px square, icon only. Transparent at rest, `kon_raised` on hover.
@@ -81,7 +79,7 @@ pub fn icon_button(id: impl Into<ElementId>, icon: &'static str) -> Stateful<Div
         .rounded(theme::RADIUS_CONTROL)
         .cursor_pointer()
         .hover(|s| s.bg(theme::kon_raised()))
-        .child(svg().path(icon).size(px(18.)).flex_none().text_color(theme::washi()))
+        .child(svg().path(icon).size(px(18.)).flex_none().text_color(theme::nezumi_light()))
 }
 
 pub struct TabItem {
@@ -89,39 +87,43 @@ pub struct TabItem {
     pub count: usize,
 }
 
-/// Tabs with a plain `nezumi` count and a 2 px `kaki` underline on the current one. Each tab is
-/// as tall as its parent, so the underline sits on the parent's bottom edge.
+/// Tabs as kisetsu's navigation: the current one sits on the `tonal` ground with the accent's
+/// soft tone for its label, the others are `nezumi` and lift to `kon_raised` on hover. The count
+/// is plain text.
 pub fn tabs(
     items: Vec<TabItem>,
     current: usize,
     on_select: impl Fn(usize, &mut Window, &mut App) + 'static,
 ) -> Div {
     let on_select = Rc::new(on_select);
-    div().h_full().flex().gap(px(20.)).children(items.into_iter().enumerate().map(
-        |(ix, item)| {
-            let on_select = on_select.clone();
-            let is_current = ix == current;
-            div()
-                .id(("tab", ix))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .border_b_2()
-                .border_color(if is_current { theme::kaki() } else { gpui::transparent_black() })
-                .cursor_pointer()
-                .text_size(theme::TEXT_BODY)
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(if is_current { theme::washi() } else { theme::nezumi() })
-                .child(item.label)
-                .child(
-                    div()
-                        .text_color(theme::nezumi())
-                        .font_weight(gpui::FontWeight::NORMAL)
-                        .child(item.count.to_string()),
-                )
-                .on_click(move |_, window, cx| on_select(ix, window, cx))
-        },
-    ))
+    div().flex().gap(px(4.)).children(items.into_iter().enumerate().map(|(ix, item)| {
+        let on_select = on_select.clone();
+        let is_current = ix == current;
+        let tab = div()
+            .id(("tab", ix))
+            .h(px(32.))
+            .px(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .rounded(theme::RADIUS_CONTROL)
+            .cursor_pointer()
+            .text_size(theme::TEXT_BODY)
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .child(item.label)
+            .child(
+                div()
+                    .text_size(theme::TEXT_SECONDARY)
+                    .font(theme::tabular(gpui::FontWeight::NORMAL))
+                    .child(item.count.to_string()),
+            )
+            .on_click(move |_, window, cx| on_select(ix, window, cx));
+        if is_current {
+            tab.bg(theme::tonal()).text_color(theme::fuji_soft())
+        } else {
+            tab.text_color(theme::nezumi()).hover(|s| s.bg(theme::kon_raised()).text_color(theme::washi()))
+        }
+    }))
 }
 
 /// A 440 px sheet on the right edge over a scrim. Place it last in the root element. Clicking the
@@ -135,8 +137,7 @@ pub fn sheet(
     let on_close = Rc::new(on_close);
     let close_scrim = on_close.clone();
     let close_button = on_close;
-    let mut scrim = theme::ai();
-    scrim.a = 0.6;
+    let scrim = gpui::black().opacity(0.55);
     let width = theme::SHEET_WIDTH;
 
     div()
@@ -149,7 +150,12 @@ pub fn sheet(
                 .absolute()
                 .inset_0()
                 .bg(scrim)
-                .on_click(move |_, window, cx| close_scrim(window, cx)),
+                .on_click(move |_, window, cx| close_scrim(window, cx))
+                .with_animation(
+                    "sheet-scrim-fade",
+                    Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
+                    |el, delta| el.opacity(delta),
+                ),
         )
         .child(
             div()
@@ -161,7 +167,7 @@ pub fn sheet(
                 .w(width)
                 .bg(theme::kon())
                 .border_l_1()
-                .border_color(theme::line())
+                .border_color(theme::line_soft())
                 .flex()
                 .flex_col()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -231,7 +237,7 @@ pub fn heading(text: impl Into<SharedString>) -> Div {
     div()
         .text_size(theme::TEXT_SECTION)
         .line_height(px(26.))
-        .font_weight(gpui::FontWeight::MEDIUM)
+        .font_weight(gpui::FontWeight::SEMIBOLD)
         .child(text.into())
 }
 
@@ -260,7 +266,7 @@ pub fn stepper(
         match action {
             Some(action) => b
                 .cursor_pointer()
-                .hover(|s| s.opacity(0.8))
+                .hover(|s| s.bg(theme::kon_raised2()))
                 .on_click(move |_, window, cx| action(window, cx)),
             None => b.opacity(0.5),
         }
@@ -297,8 +303,8 @@ pub fn radio_row(
         .justify_center()
         .rounded(px(4.))
         .border_1()
-        .border_color(if selected { theme::kaki() } else { theme::nezumi() })
-        .children(selected.then(|| div().size(px(8.)).rounded(px(2.)).bg(theme::kaki())));
+        .border_color(if selected { theme::fuji() } else { theme::nezumi() })
+        .children(selected.then(|| div().size(px(8.)).rounded(px(2.)).bg(theme::fuji())));
     div()
         .id(id)
         .min_h(px(36.))
