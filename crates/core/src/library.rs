@@ -11,9 +11,14 @@ use crate::matcher::{ACCEPTABLE, CONFIDENT, TitleKey, best_match, score_media, t
 use crate::model::{Cache, FolderLink, ListEntry, ListStatus, LocalProgress, Media, UserData};
 use crate::scan::{FolderScan, VideoFile};
 
-/// The key links are saved under: the folder's path.
+/// The key links are saved under: the folder's path. On Windows paths are case-insensitive and
+/// take both separators, so the key is lowercased with `\`.
 pub fn link_key(path: &Path) -> String {
-    path.to_string_lossy().into_owned()
+    key_for(&path.to_string_lossy(), cfg!(windows))
+}
+
+fn key_for(path: &str, windows: bool) -> String {
+    if windows { path.replace('/', "\\").to_lowercase() } else { path.to_owned() }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -501,6 +506,12 @@ fn make_show(
 mod tests {
     use super::*;
     use crate::parse::parse_file_name;
+
+    #[test]
+    fn link_keys_ignore_case_and_slashes_on_windows_only() {
+        assert_eq!(key_for("D:/Anime/Ao Ashi", true), key_for(r"d:\anime\AO ASHI", true));
+        assert_ne!(key_for("/a/Show", false), key_for("/a/show", false));
+    }
 
     fn media(id: i32, romaji: &str, english: Option<&str>) -> Media {
         Media {

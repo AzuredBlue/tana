@@ -70,10 +70,28 @@ fn build_command(name: &str, program: &str, args: &[String], file: &Path) -> Res
 /// The system's default program, run as a process of our own so it can be timed.
 #[cfg(windows)]
 fn launch_default(file: &Path) -> Result<Option<Waiter>> {
+    use std::os::windows::process::CommandExt;
+
     // `start /wait` returns when the program the file is associated with exits.
+    let Some(args) = cmd_start_args(&file.to_string_lossy()) else {
+        // A name cmd.exe would mangle (`%`): open it untimed instead.
+        open_with_default(file)?;
+        return Ok(None);
+    };
     let mut cmd = Command::new("cmd");
-    cmd.args(["/c", "start", "", "/wait"]).arg(file);
+    cmd.raw_arg(args);
     spawn_timed(cmd).map(Some).context("Could not open the file with the system's default program")
+}
+
+/// The arguments for `cmd`: `/c start "" /wait "<file>"`, with the path in quotes so spaces,
+/// brackets, `&`, `^` and parentheses stay literal. `None` for a path that quotes cannot protect:
+/// `%` is expanded by cmd even inside quotes, and `"` cannot be quoted.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn cmd_start_args(file: &str) -> Option<String> {
+    if file.contains(['%', '"', '\r', '\n']) {
+        return None;
+    }
+    Some(format!("/c start \"\" /wait \"{file}\""))
 }
 
 /// The default handler's `Exec` is resolved and run directly; when that fails, `xdg-open` runs
@@ -453,6 +471,16 @@ fn detect_platform() -> Vec<DetectedPlayer> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cmd_start_quotes_tricky_names() {
+        let file = r"C:\Anime\Ao Ashi S2\[SubsPlease] Ao Ashi S2 - 01 (1080p) [6DCF3E95].mkv";
+        assert_eq!(cmd_start_args(file).unwrap(), format!("/c start \"\" /wait \"{file}\""));
+        let amp = r"C:\Anime\Tom & Jerry ^ (2024)\Tom & Jerry - 01.mkv";
+        assert!(cmd_start_args(amp).unwrap().ends_with(&format!("/wait \"{amp}\"")));
+        assert_eq!(cmd_start_args(r"C:\Anime\100%\a.mkv"), None);
+        assert_eq!(cmd_start_args("C:\\a\"b.mkv"), None);
+    }
 
     const MPV: &str = "[Desktop Entry]
 Type=Application
