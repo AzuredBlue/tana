@@ -21,7 +21,8 @@ const ICONS: &[(&str, &[u8])] = &[
     ("icons/link.svg", include_bytes!("../assets/icons/link.svg")),
     ("icons/reset.svg", include_bytes!("../assets/icons/reset.svg")),
     ("icons/more.svg", include_bytes!("../assets/icons/more.svg")),
-    ("icons/film.svg", include_bytes!("../assets/icons/film.svg")),
+    ("icons/list.svg", include_bytes!("../assets/icons/list.svg")),
+    ("icons/sliders.svg", include_bytes!("../assets/icons/sliders.svg")),
     ("icons/check-all.svg", include_bytes!("../assets/icons/check-all.svg")),
     ("icons/chevron-down.svg", include_bytes!("../assets/icons/chevron-down.svg")),
     ("icons/chevron-up.svg", include_bytes!("../assets/icons/chevron-up.svg")),
@@ -45,7 +46,8 @@ pub const ICON_UNLINK: &str = "icons/unlink.svg";
 pub const ICON_LINK: &str = "icons/link.svg";
 pub const ICON_RESET: &str = "icons/reset.svg";
 pub const ICON_MORE: &str = "icons/more.svg";
-pub const ICON_FILM: &str = "icons/film.svg";
+pub const ICON_LIST: &str = "icons/list.svg";
+pub const ICON_SLIDERS: &str = "icons/sliders.svg";
 pub const ICON_CHECK_ALL: &str = "icons/check-all.svg";
 pub const ICON_CHEVRON_DOWN: &str = "icons/chevron-down.svg";
 pub const ICON_CHEVRON_UP: &str = "icons/chevron-up.svg";

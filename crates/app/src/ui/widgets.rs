@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, AnyView, App, AppContext as _, Context, Div, ElementId, InteractiveElement,
+    Animation, AnimationExt, AnyElement, AnyView, App, AppContext as _, Context, Div, ElementId, InteractiveElement,
     IntoElement, MouseButton, ParentElement, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement, Stateful, Styled, Window, actions, div, ease_out_quint, px, svg,
 };
@@ -125,6 +125,34 @@ pub fn icon_button_tip(
     icon_button(id, icon).tooltip(tip(text))
 }
 
+/// The 56 px header of a sheet or the show panel: the title, a close icon, a hairline under it.
+pub fn panel_header(
+    title: impl Into<SharedString>,
+    on_close: impl Fn(&mut Window, &mut App) + 'static,
+) -> Div {
+    div()
+        .h(px(56.))
+        .px(px(20.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_between()
+        .border_b_1()
+        .border_color(theme::line_soft())
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(theme::TEXT_SECTION)
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(title.into()),
+        )
+        .child(
+            icon_button_tip("panel-close", ICON_CLOSE, "Close")
+                .on_click(move |_, window, cx| on_close(window, cx)),
+        )
+}
+
 /// A 440 px sheet on the right edge over a scrim. Place it last in the root element. Clicking the
 /// scrim or the close button calls `on_close`; Esc is the `Dismiss` action, handled by the root.
 pub fn sheet(
@@ -171,25 +199,7 @@ pub fn sheet(
                 .flex_col()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
-                    div()
-                        .h(px(64.))
-                        .px(px(24.))
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(theme::TEXT_SHEET_TITLE)
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child(title.into()),
-                        )
-                        .child(
-                            icon_button("sheet-close", ICON_CLOSE)
-                                .on_click(move |_, window, cx| close_button(window, cx)),
-                        ),
+                    panel_header(title, move |window, cx| close_button(window, cx)),
                 )
                 .child(
                     div()
@@ -273,21 +283,113 @@ pub fn stepper(
     div()
         .flex()
         .items_center()
-        .gap(px(8.))
+        .gap(px(4.))
         .child(side("minus", ICON_MINUS, on_minus))
         .child(
+            // The value sits in a field box, so it reads as an input and not as floating text.
             div()
-                .min_w(px(40.))
-                .text_center()
+                .w(px(48.))
+                .h(px(32.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(theme::RADIUS_CONTROL)
+                .bg(theme::field())
                 .text_size(theme::TEXT_CARD_TITLE)
-                .font_weight(gpui::FontWeight::MEDIUM)
+                .font(theme::tabular(gpui::FontWeight::MEDIUM))
                 .child(value.into()),
         )
         .child(side("plus", ICON_PLUS, on_plus))
 }
 
-/// One option of a single-choice list: a 16 px square mark (filled when selected), a label and an
-/// optional quiet note.
+/// A settings row: the label on top with optional actions at its right, the body below, and a
+/// hairline under the row.
+pub fn row(
+    label: impl Into<SharedString>,
+    actions: Option<AnyElement>,
+    body: impl IntoElement,
+) -> Div {
+    div()
+        .py(px(14.))
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .border_b_1()
+        .border_color(theme::line_soft())
+        .child(
+            div()
+                .min_h(px(32.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(row_label(label))
+                .children(actions),
+        )
+        .child(body)
+}
+
+/// The label of a row: 13 px, medium, one step brighter than quiet text.
+pub fn row_label(label: impl Into<SharedString>) -> Div {
+    div()
+        .flex_none()
+        .text_size(theme::TEXT_SECONDARY)
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(theme::nezumi_light())
+        .child(label.into())
+}
+
+/// A settings row with its label on the left and the control on the right, for short controls.
+pub fn row_inline(label: impl Into<SharedString>, control: impl IntoElement) -> Div {
+    div()
+        .py(px(14.))
+        .min_h(px(60.))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(16.))
+        .border_b_1()
+        .border_color(theme::line_soft())
+        .child(row_label(label))
+        .child(control)
+}
+
+/// Two or three exclusive options side by side: a `kon_raised` track, the chosen one on `tonal`.
+pub fn segmented(id: &'static str, options: Vec<(&'static str, bool, PlainAction)>) -> Div {
+    div()
+        .h(px(28.))
+        .p(px(2.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(2.))
+        .rounded(theme::RADIUS_CONTROL)
+        .bg(theme::kon_raised())
+        .children(options.into_iter().enumerate().map(|(ix, (label, selected, action))| {
+            let segment = div()
+                .id(ElementId::Name(format!("{id}-{ix}").into()))
+                .h(px(24.))
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .rounded(px(4.))
+                .text_size(theme::TEXT_BODY)
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .cursor_pointer()
+                .child(label)
+                .on_click(move |_, window, cx| action(window, cx));
+            if selected {
+                segment.bg(theme::tonal()).text_color(theme::fuji_soft())
+            } else {
+                segment
+                    .text_color(theme::nezumi())
+                    .hover(|s| s.bg(theme::kon_raised2()).text_color(theme::washi()))
+            }
+        }))
+}
+
+/// One option of a single-choice list: a 16 px radio circle (filled when selected), a label and
+/// an optional quiet note.
 pub fn radio_row(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -300,10 +402,10 @@ pub fn radio_row(
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(4.))
+        .rounded_full()
         .border_1()
         .border_color(if selected { theme::fuji() } else { theme::nezumi() })
-        .children(selected.then(|| div().size(px(8.)).rounded(px(2.)).bg(theme::fuji())));
+        .children(selected.then(|| div().size(px(8.)).rounded_full().bg(theme::fuji())));
     div()
         .id(id)
         .min_h(px(36.))

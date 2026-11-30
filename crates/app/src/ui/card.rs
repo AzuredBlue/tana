@@ -6,18 +6,20 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, BoxShadow, Corner, Div, ElementId, Entity, InteractiveElement,
-    IntoElement, ObjectFit, ParentElement, Pixels, SharedString, StatefulInteractiveElement,
-    Styled, StyledImage, Window, anchored, deferred, div, ease_out_quint, img, point, px, svg,
+    Animation, AnimationExt, AnyElement, App, BoxShadow, Div, ElementId, Entity,
+    InteractiveElement, IntoElement, ObjectFit, ParentElement, Pixels, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, Window, div, ease_out_quint, img, point, px,
+    svg,
 };
 use gpui::prelude::FluentBuilder as _;
 use tana_core::library::{Show, ShowKey};
 
-use crate::assets::{ICON_CHECK, ICON_FILM, ICON_FOLDER, ICON_GEAR, ICON_LINK, ICON_PLAY};
+use crate::assets::{
+    ICON_CHECK, ICON_FOLDER, ICON_GEAR, ICON_LINK, ICON_LIST, ICON_PLAY, ICON_SLIDERS,
+};
 use crate::theme;
 use crate::ui::image_cache::LruImageCache;
-use crate::ui::menu::{flyout, menu_divider, menu_item};
-use crate::ui::widgets::button_primary;
+use crate::ui::widgets::{button_primary, tip};
 
 pub type CardAction = Rc<dyn Fn(&ShowKey, &mut Window, &mut App)>;
 
@@ -120,8 +122,9 @@ pub fn placeholder(title: SharedString) -> Div {
         )
 }
 
-/// One row of the card menu. Runs `action`, closing the menu first.
-fn menu_row(
+/// One round button of the card's menu: no text, the label is its tooltip. Runs `action` after
+/// closing the menu.
+fn menu_button(
     id: &'static str,
     icon: &'static str,
     label: impl Into<SharedString>,
@@ -130,10 +133,26 @@ fn menu_row(
     action: &CardAction,
 ) -> AnyElement {
     let (key, action, close) = (key.clone(), action.clone(), handlers.on_menu_close.clone());
-    menu_item(id, icon, label, move |window, cx| {
-        close(&key, window, cx);
-        action(&key, window, cx);
-    })
+    div()
+        .id(id)
+        .size(px(34.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(theme::button_on_art())
+        .shadow(on_art_shadow())
+        .cursor_pointer()
+        .hover(|s| s.bg(theme::button_on_art_hover()))
+        .tooltip(tip(label))
+        .child(svg().path(icon).size(px(16.)).text_color(theme::washi()))
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            close(&key, window, cx);
+            action(&key, window, cx);
+        })
+        .into_any_element()
 }
 
 /// Soft lift under the round buttons drawn over the art (`0 2px 8px` at 45% black).
@@ -146,27 +165,22 @@ fn on_art_shadow() -> Vec<BoxShadow> {
     }]
 }
 
-/// The flyout opened by the gear: surface ground, soft edge, kisetsu's shadow. Anchored to the
-/// poster's top-right edge and drawn above the neighbouring cards; GPUI flips it to the left
-/// when there is no room at the window's edge.
-fn card_menu(show: &Show, handlers: &CardHandlers, poster_width: Pixels) -> gpui::AnyElement {
+/// The menu opened by the gear: round icon buttons stacked under it along the poster's right
+/// edge, the way AniList stacks its card buttons. Icons only; each has its label as a tooltip.
+fn menu_stack(show: &Show, handlers: &CardHandlers) -> AnyElement {
     let key = &show.key;
-    let close_key = key.clone();
-    let close = handlers.on_menu_close.clone();
-    let mut rows: Vec<AnyElement> = Vec::new();
+    let mut buttons: Vec<AnyElement> = Vec::new();
     if show.is_greyed() {
-        rows.push(menu_row("m-link", ICON_LINK, "Link folder\u{2026}", key, handlers, &handlers.on_link_folder));
+        buttons.push(menu_button("m-link", ICON_LINK, "Link folder", key, handlers, &handlers.on_link_folder));
     } else {
-        rows.push(menu_row("m-page", ICON_FILM, "Folder view", key, handlers, &handlers.on_open));
+        buttons.push(menu_button("m-page", ICON_LIST, "Folder view", key, handlers, &handlers.on_open));
     }
-    rows.push(menu_row("m-settings", ICON_GEAR, "Show settings\u{2026}", key, handlers, &handlers.on_settings));
+    buttons.push(menu_button("m-settings", ICON_SLIDERS, "Show settings", key, handlers, &handlers.on_settings));
     if show.folder.is_some() {
-        rows.push(menu_row("m-folder", ICON_FOLDER, "Open folder", key, handlers, &handlers.on_open_folder));
+        buttons.push(menu_button("m-folder", ICON_FOLDER, "Open folder", key, handlers, &handlers.on_open_folder));
     }
     if let Some(ep) = show.next_episode {
-        // Marking changes state; the rows above only navigate.
-        rows.push(menu_divider());
-        rows.push(menu_row(
+        buttons.push(menu_button(
             "m-watched",
             ICON_CHECK,
             format!("Mark episode {ep} watched"),
@@ -175,12 +189,13 @@ fn card_menu(show: &Show, handlers: &CardHandlers, poster_width: Pixels) -> gpui
             &handlers.on_mark_next,
         ));
     }
-    let menu = flyout("card-menu", 232., rows, move |window, cx| close(&close_key, window, cx));
     div()
-        .absolute()
-        .top_0()
-        .left(poster_width)
-        .child(deferred(anchored().anchor(Corner::TopLeft).child(menu)))
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(8.))
+        .children(buttons)
+        .with_animation("menu-fade", Animation::new(HOVER_FADE), |el, delta| el.opacity(delta))
         .into_any_element()
 }
 
@@ -257,26 +272,46 @@ pub fn poster_card(
         let mut controls = div().absolute().inset_0();
         let menu_key = key.clone();
         let on_menu = handlers.on_menu.clone();
+        let on_menu_close = handlers.on_menu_close.clone();
+        let gear = div()
+            .id("settings")
+            .size(px(34.))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(theme::button_on_art())
+            .shadow(on_art_shadow())
+            .cursor_pointer()
+            .hover(|s| s.bg(theme::button_on_art_hover()))
+            .child(svg().path(ICON_GEAR).size(px(16.)).text_color(theme::washi()))
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                if menu_open {
+                    on_menu_close(&menu_key, window, cx);
+                } else {
+                    on_menu(&menu_key, window, cx);
+                }
+            });
+        // The gear and, when open, its menu stacked under it. A press anywhere else closes it.
+        let close_key = key.clone();
+        let close = handlers.on_menu_close.clone();
         controls = controls.child(
             div()
-                .id("settings")
+                .id("card-actions")
                 .absolute()
                 .top(px(8.))
                 .right(px(8.))
-                .size(px(34.))
                 .flex()
+                .flex_col()
                 .items_center()
-                .justify_center()
-                .rounded_full()
-                .bg(theme::button_on_art())
-                .shadow(on_art_shadow())
-                .cursor_pointer()
-                .hover(|s| s.bg(theme::button_on_art_hover()))
-                .child(svg().path(ICON_GEAR).size(px(16.)).text_color(theme::washi()))
-                .on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    on_menu(&menu_key, window, cx);
-                }),
+                .gap(px(8.))
+                .when(menu_open, |d| {
+                    d.on_mouse_down_out(move |_, window, cx| close(&close_key, window, cx))
+                })
+                .child(gear)
+                .children(menu_open.then(|| menu_stack(show, handlers))),
         );
 
         if greyed {
@@ -414,8 +449,7 @@ pub fn poster_card(
                 .relative()
                 .w(width)
                 .h(poster_h)
-                .child(poster)
-                .children(menu_open.then(|| card_menu(show, handlers, width))),
+                .child(poster),
         )
         .child(caption)
         .on_hover(move |hovered, window, cx| on_hover(&hover_key, *hovered, window, cx))
