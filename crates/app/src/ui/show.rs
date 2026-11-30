@@ -17,6 +17,7 @@ use crate::assets::{ICON_CHECK, ICON_CHEVRON_LEFT, ICON_FOLDER, ICON_GEAR, ICON_
 use crate::theme;
 use crate::ui::card::{placeholder, poster_path};
 use crate::ui::image_cache::LruImageCache;
+use crate::ui::titlebar;
 use crate::ui::widgets::{
     button_primary, button_secondary, ellipsize_middle, heading, human_size,
 };
@@ -142,6 +143,7 @@ fn overlay_button(id: &'static str, icon: &'static str, label: String) -> Statef
 impl TanaApp {
     pub(crate) fn render_show(
         &mut self,
+        window: &gpui::Window,
         key: &ShowKey,
         images: &Entity<LruImageCache>,
         cx: &mut Context<Self>,
@@ -384,19 +386,21 @@ impl TanaApp {
             .left_0()
             .right_0()
             .h(px(56.))
-            .px(px(24.))
+            .pl(px(24.))
+            .pr(titlebar::bar_right_padding(window))
             .flex()
             .items_center()
-            .justify_between()
             .child(
                 overlay_button("back", ICON_CHEVRON_LEFT, back_label)
                     .on_click(cx.listener(|app, _, _, cx| app.back_to_shelf(cx))),
             )
+            .child(titlebar::drag_area(window))
             .child({
                 let key = key.clone();
                 overlay_button("show-settings", ICON_GEAR, "Show settings".into())
                     .on_click(cx.listener(move |app, _, _, cx| app.open_show_settings(&key, cx)))
-            });
+            })
+            .children(titlebar::controls(window, true));
 
         let mut hasher = std::hash::DefaultHasher::new();
         std::hash::Hash::hash(&key, &mut hasher);

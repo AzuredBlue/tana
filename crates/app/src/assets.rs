@@ -25,6 +25,9 @@ const ICONS: &[(&str, &[u8])] = &[
     ("icons/check-all.svg", include_bytes!("../assets/icons/check-all.svg")),
     ("icons/chevron-down.svg", include_bytes!("../assets/icons/chevron-down.svg")),
     ("icons/chevron-up.svg", include_bytes!("../assets/icons/chevron-up.svg")),
+    ("icons/win-minimize.svg", include_bytes!("../assets/icons/win-minimize.svg")),
+    ("icons/win-maximize.svg", include_bytes!("../assets/icons/win-maximize.svg")),
+    ("icons/win-restore.svg", include_bytes!("../assets/icons/win-restore.svg")),
 ];
 
 pub const ICON_PLAY: &str = "icons/play.svg";
@@ -46,6 +49,9 @@ pub const ICON_FILM: &str = "icons/film.svg";
 pub const ICON_CHECK_ALL: &str = "icons/check-all.svg";
 pub const ICON_CHEVRON_DOWN: &str = "icons/chevron-down.svg";
 pub const ICON_CHEVRON_UP: &str = "icons/chevron-up.svg";
+pub const ICON_WIN_MINIMIZE: &str = "icons/win-minimize.svg";
+pub const ICON_WIN_MAXIMIZE: &str = "icons/win-maximize.svg";
+pub const ICON_WIN_RESTORE: &str = "icons/win-restore.svg";
 
 pub struct Assets;
 

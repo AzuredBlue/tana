@@ -7,5 +7,6 @@ pub mod shelf;
 pub mod sheet_app;
 pub mod sheet_show;
 pub mod show;
+pub mod titlebar;
 #[allow(dead_code)]
 pub mod widgets;

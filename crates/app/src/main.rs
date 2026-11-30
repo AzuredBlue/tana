@@ -27,6 +27,7 @@ use crate::assets::{Assets, ICON_FOLDER, ICON_GEAR, ICON_REFRESH};
 use crate::ui::card::{CardAction, CardHandlers};
 use crate::ui::image_cache::LruImageCache;
 use crate::ui::input::{InputEvent, TextInput};
+use crate::ui::titlebar;
 use crate::ui::shelf::{
     build_items, empty_state, grid_layout, new_list_state, poster_cache_capacity, shelf_list,
 };
@@ -604,23 +605,20 @@ impl TanaApp {
 
     /// Wordmark, filter, refresh and settings. Until a library folder is chosen only the wordmark
     /// shows: there is nothing to filter, sync or set up yet.
-    fn top_bar(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let bar = div()
+    fn top_bar(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+        let mut bar = div()
             .h(px(64.))
             .flex_none()
-            .px(theme::GUTTER)
+            .pl(theme::GUTTER)
+            .pr(titlebar::bar_right_padding(window))
             .flex()
             .items_center()
             .gap(px(32.));
-        if self.settings.library_dirs.is_empty() {
-            return bar;
-        }
-        let refresh_color =
-            if self.status.syncing { theme::fuji() } else { theme::nezumi_light() };
-        bar.child(div().w(px(280.)).flex_none().child(self.filter.clone()))
-            .child(div().flex_1())
-            .children(self.sync_error_view(cx))
-            .child(
+        if !self.settings.library_dirs.is_empty() {
+            let refresh_color =
+                if self.status.syncing { theme::fuji() } else { theme::nezumi_light() };
+            bar = bar.child(div().w(px(280.)).flex_none().child(self.filter.clone()));
+            bar = bar.child(titlebar::drag_area(window)).children(self.sync_error_view(cx)).child(
                 div()
                     .flex()
                     .gap(px(4.))
@@ -633,7 +631,11 @@ impl TanaApp {
                         icon_button_tip("app-settings", ICON_GEAR, "Settings")
                             .on_click(cx.listener(|app, _, _, cx| app.open_app_settings(cx))),
                     ),
-            )
+            );
+        } else {
+            bar = bar.child(titlebar::drag_area(window));
+        }
+        bar.children(titlebar::controls(window, false))
     }
 
     /// A quiet line when a library folder is not there (an unmounted drive).
@@ -752,7 +754,7 @@ impl Render for TanaApp {
         }
         let page = match &self.route {
             Route::Shelf => {
-                let top_bar = self.top_bar(cx);
+                let top_bar = self.top_bar(window, cx);
                 let notice = self.missing_notice();
                 let content = self.content(window, cx);
                 div()
@@ -772,7 +774,7 @@ impl Render for TanaApp {
                     .show_images
                     .get_or_insert_with(|| cx.new(|cx| LruImageCache::new(SHOW_CACHE_CAPACITY, cx)))
                     .clone();
-                div().size_full().child(self.render_show(&key, &images, cx)).into_any_element()
+                div().size_full().child(self.render_show(window, &key, &images, cx)).into_any_element()
             }
         };
 
@@ -805,6 +807,7 @@ impl Render for TanaApp {
             )
             .children(sheet_view)
             .child(toast_area(&toasts))
+            .children(titlebar::frame(window))
     }
 }
 
@@ -841,6 +844,10 @@ fn main() {
                     title: Some("tana".into()),
                     ..Default::default()
                 }),
+                // Linux: ask for no compositor title bar; the top bar is the title bar. The
+                // compositor may still refuse, see `ui::titlebar`.
+                #[cfg(target_os = "linux")]
+                window_decorations: Some(gpui::WindowDecorations::Client),
                 app_id: Some("tana".into()),
                 ..Default::default()
             },
