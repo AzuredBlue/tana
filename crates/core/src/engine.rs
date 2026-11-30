@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use crate::anilist::{AniList, AniListError};
 use crate::images;
+use crate::import;
 use crate::library::{self, Shelf, ShowKey};
 use crate::model::{Cache, ListEntry, Media, PlayerChoice, Settings, UserData, now};
 use crate::players::{self, DetectedPlayer};
@@ -59,6 +60,8 @@ pub enum Command {
     /// Forget the link entirely: automatic matching again.
     ResetLink { folder: PathBuf },
     SetOffset { folder: PathBuf, offset: Option<i32> },
+    /// Takes the folder answers out of goanime's `cache.json` (its `FOLDER` map) as manual links.
+    ImportGoanime { cache_file: PathBuf },
     SetProgress { key: ShowKey, episode: u32 },
     /// Opens the best file of the episode. Progress moves only if the player stays open long
     /// enough (see [`counts_as_watched`]).
@@ -612,6 +615,7 @@ impl Engine {
                 self.mark_user();
                 self.shelf_dirty = true;
             }
+            Command::ImportGoanime { cache_file } => self.import_goanime(&cache_file),
             Command::SetProgress { key, episode } => {
                 library::set_progress(&mut self.user, &key, episode, now());
                 self.mark_user();
@@ -702,6 +706,39 @@ impl Engine {
         link.searched = true;
         self.mark_user();
         self.rematch();
+    }
+
+    /// Manual links from goanime's folder map. A path inside a scanned show folder (goanime
+    /// remembers a film's file) links that folder; one the scan does not know is kept as it is,
+    /// for when its drive is mounted. A folder the user already linked by hand is left alone.
+    fn import_goanime(&mut self, cache_file: &Path) {
+        let pairs = match std::fs::read_to_string(cache_file) {
+            Ok(text) => import::goanime_folders(&text),
+            Err(e) => Err(format!("cannot read {}: {e}", cache_file.display())),
+        };
+        let pairs = match pairs {
+            Ok(p) => p,
+            Err(e) => return self.toast(format!("goanime import failed: {e}")),
+        };
+        let mut imported = 0;
+        for (id, path) in pairs {
+            let scanned = |p: &Path| self.scans.iter().any(|s| s.path == p);
+            let folder = match path.parent() {
+                Some(parent) if !scanned(&path) && scanned(parent) => parent.to_path_buf(),
+                _ => path,
+            };
+            let link = self.user.links.entry(library::link_key(&folder)).or_default();
+            if link.manual {
+                continue;
+            }
+            link.media_id = Some(id);
+            link.manual = true;
+            link.searched = true;
+            imported += 1;
+        }
+        self.mark_user();
+        self.rematch();
+        self.toast(format!("Imported {imported} folders from goanime"));
     }
 
     fn update_settings(&mut self, mut settings: Settings) {
@@ -1388,6 +1425,43 @@ mod tests {
         h.handle.send(Command::Search { query: "Unknown Thing".into() });
         h.wait(|e| matches!(e, Event::SearchResults { .. }).then_some(()));
         assert_eq!(h.searches(), 1);
+    }
+
+    #[test]
+    fn goanime_folder_answers_become_manual_links() {
+        let h = Harness::start("me", &[UNKNOWN], frieren_fake());
+        h.wait_shelf(|s| s.shows.iter().any(|s| s.folder.is_some()));
+        // goanime recorded a file inside the folder, and a folder that is not on disk (yet).
+        let file = h.lib.join(UNKNOWN.0).join(UNKNOWN.1);
+        let json = format!(
+            r#"{{"ANILIST": {{"entries": []}}, "FOLDER": {{"10": {file:?}, "77": "/mnt/Storage/Media/Gone"}}}}"#
+        );
+        let cache_file = h.lib.parent().unwrap().join("goanime-cache.json");
+        std::fs::write(&cache_file, json).unwrap();
+        h.handle.send(Command::ImportGoanime { cache_file });
+        let toast = h.wait(|e| match e {
+            Event::Toast(t) if t.contains("Imported") => Some(t.clone()),
+            _ => None,
+        });
+        assert!(toast.contains("2 folders"), "{toast}");
+        let shelf = h.wait_shelf(|s| {
+            s.shows.iter().any(|s| s.key == ShowKey::Media(10) && s.folder.as_ref().is_some_and(|f| f.name == UNKNOWN.0))
+        });
+        assert!(shelf.unlinked_folders.is_empty());
+    }
+
+    #[test]
+    fn a_wrong_goanime_file_is_reported_and_changes_nothing() {
+        let h = Harness::start("me", &[UNKNOWN], frieren_fake());
+        h.wait_shelf(|_| true);
+        let cache_file = h.lib.parent().unwrap().join("not-goanime.json");
+        std::fs::write(&cache_file, "{\"hello\": 1}").unwrap();
+        h.handle.send(Command::ImportGoanime { cache_file });
+        let toast = h.wait(|e| match e {
+            Event::Toast(t) if t.contains("goanime") => Some(t.clone()),
+            _ => None,
+        });
+        assert!(toast.contains("FOLDER"), "{toast}");
     }
 
     #[test]
