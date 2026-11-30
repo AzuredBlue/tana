@@ -278,6 +278,10 @@ pub struct Show {
     pub unwatched_downloaded: u32,
     pub total_episodes: Option<u32>,
     pub last_file_at: i64,
+    /// When the user last moved on in this show, epoch seconds: the newer of AniList's list entry
+    /// and tana's own progress (0 when neither exists). goanime sorted its list by this, so the
+    /// show being watched sat on top.
+    pub last_watched_at: i64,
     /// `<posters_dir>/<id>.jpg` when downloaded. Filled by the engine.
     pub poster: Option<PathBuf>,
     /// `<banners_dir>/<id>.jpg` when downloaded. Filled by the engine.
@@ -514,6 +518,7 @@ fn make_show(
         unwatched_downloaded,
         total_episodes,
         last_file_at: folder.map_or(0, |f| f.modified),
+        last_watched_at: local.map_or(0, |l| l.at).max(entry.map_or(0, |e| e.updated_at)),
         poster: None,
         banner: None,
     }
@@ -1000,15 +1005,19 @@ mod tests {
         assert_eq!(show.next_episode, Some(2));
         assert_eq!(show.unwatched_downloaded, 2);
 
+        assert_eq!(show.last_watched_at, 1000);
+
         // Local progress older than AniList's loses.
         set_progress(&mut user, &ShowKey::Media(2), 3, 500);
         let show = build_shelf(&[f.clone()], &cache, &user, 0).shows.remove(0);
         assert_eq!((show.progress, show.progress_source), (1, ProgressSource::AniList));
+        assert_eq!(show.last_watched_at, 1000);
 
         // Newer local wins, even when lower (a reset in tana).
         set_progress(&mut user, &ShowKey::Media(2), 0, 2000);
         let show = build_shelf(&[f.clone()], &cache, &user, 0).shows.remove(0);
         assert_eq!((show.progress, show.progress_source), (0, ProgressSource::Local));
+        assert_eq!(show.last_watched_at, 2000);
         assert_eq!(show.next_episode, Some(1));
 
         // Watched everything downloaded; episode 4 is missing: nothing to play next.
