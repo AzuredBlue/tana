@@ -414,12 +414,26 @@ fn make_show(
         .unwrap_or_default();
     let offset = link.and_then(|l| l.offset).unwrap_or_else(|| auto_offset(&numbered, media));
 
+    // A film or one-episode special has no number in its file name: its only feature file is
+    // episode 1, whatever the name seems to say.
+    let feature = folder.filter(|_| media.is_some_and(Media::is_single_feature)).and_then(|f| {
+        let mut direct = f.files.iter().filter(|v| !v.in_subfolder && !v.parsed.extra);
+        match (direct.next(), direct.next()) {
+            (Some(only), None) => Some(only.path.as_path()),
+            _ => None,
+        }
+    });
+
     let mut by_number: BTreeMap<u32, Vec<VideoFile>> = BTreeMap::new();
     let mut extras = Vec::new();
     for file in folder.map(|f| f.files.as_slice()).unwrap_or_default() {
-        let number = match (file.in_subfolder || file.parsed.extra, file.parsed.episode) {
-            (false, Some(e)) => u32::try_from(e as i64 + offset as i64).ok().filter(|&n| n >= 1),
-            _ => None,
+        let number = if feature == Some(file.path.as_path()) {
+            Some(1)
+        } else {
+            match (file.in_subfolder || file.parsed.extra, file.parsed.episode) {
+                (false, Some(e)) => u32::try_from(e as i64 + offset as i64).ok().filter(|&n| n >= 1),
+                _ => None,
+            }
         };
         match number {
             Some(n) => by_number.entry(n).or_default().push(file.clone()),
@@ -860,6 +874,79 @@ mod tests {
         assert_eq!(show.total_episodes, Some(24));
         assert_eq!(show.last_file_at, 300);
         assert!(!show.is_greyed());
+    }
+
+    fn heron_setup(format: &str) -> (FolderScan, Cache, UserData) {
+        let name = "[Okay-Subs] The Boy and the Heron (2023) (UHD BD 1108p) [CC33DF8A]";
+        let f = folder(name, &[("[Okay-Subs] The Boy and the Heron (2023) (UHD BD 1108p) [CC33DF8A].mkv", 100)]);
+        let mut m = media(9, "Kimitachi wa Dou Ikiru ka", Some("The Boy and the Heron"));
+        m.format = Some(format.into());
+        m.episodes = Some(1);
+        m.status = Some("FINISHED".into());
+        let cache = cache_with(vec![m], vec![entry(9, ListStatus::Planning, 0, 10)]);
+        let mut user = UserData::default();
+        user.links.insert(link_key(&f.path), FolderLink { media_id: Some(9), ..Default::default() });
+        (f, cache, user)
+    }
+
+    #[test]
+    fn a_film_file_with_no_number_is_its_episode_one() {
+        let (f, cache, user) = heron_setup("MOVIE");
+        let shelf = build_shelf(&[f], &cache, &user, 1);
+        let show = &shelf.shows[0];
+        assert_eq!(show.episodes.len(), 1);
+        assert_eq!(show.next_episode, Some(1));
+        assert!(show.best_file(1).is_some());
+        assert!(show.extras.is_empty());
+        assert_eq!(show.total_episodes, Some(1));
+    }
+
+    #[test]
+    fn a_film_file_that_parses_a_stray_number_is_still_episode_one() {
+        let name = "Sing.a.Bit.of.Harmony.Movie.1080p.Dual.Audio.BDRip.10.bits.DD.x265-EMBER";
+        let f = folder(name, &[("Sing.a.Bit.of.Harmony.Movie.1080p.Dual.Audio.BDRip.10.bits.DD.x265-EMBER.mkv", 1)]);
+        let mut m = media(11, "Sing a Bit of Harmony", None);
+        m.format = Some("MOVIE".into());
+        let cache = cache_with(vec![m], vec![entry(11, ListStatus::Current, 0, 10)]);
+        let mut user = UserData::default();
+        user.links.insert(link_key(&f.path), FolderLink { media_id: Some(11), ..Default::default() });
+        let show = &build_shelf(&[f], &cache, &user, 1).shows[0];
+        assert_eq!(show.next_episode, Some(1));
+    }
+
+    #[test]
+    fn an_unnumbered_file_of_a_series_stays_an_extra() {
+        let (f, mut cache, user) = heron_setup("TV");
+        cache.media.get_mut(&9).unwrap().episodes = Some(12);
+        let show = &build_shelf(&[f], &cache, &user, 1).shows[0];
+        assert!(show.episodes.iter().all(|e| e.files.is_empty()));
+        assert_eq!(show.extras.len(), 1);
+        assert_eq!(show.next_episode, None);
+    }
+
+    #[test]
+    fn a_film_folder_with_extras_plays_the_feature() {
+        let (mut f, cache, user) = heron_setup("MOVIE");
+        let mut nced = file("Heron NCED.mkv", 5);
+        nced.in_subfolder = true;
+        f.files.push(nced);
+        let show = &build_shelf(&[f], &cache, &user, 1).shows[0];
+        assert_eq!(show.next_episode, Some(1));
+        assert_eq!(show.extras.len(), 1);
+    }
+
+    #[test]
+    fn a_pack_folder_is_matched_by_its_own_name_not_its_parents() {
+        let f = folder(
+            "Series / [Judas] Mob Psycho 100 (Season 3)",
+            &[("[Judas] Mob Psycho 100 - S03E01.mkv", 1), ("[Judas] Mob Psycho 100 - S03E02.mkv", 1)],
+        );
+        let mob3 = media(30, "Mob Psycho 100 III", Some("Mob Psycho 100 Season 3"));
+        let mob1 = media(31, "Mob Psycho 100", None);
+        let cache = all_listed(vec![mob3, mob1]);
+        let mut user = UserData::default();
+        match_locally(&[f.clone()], &cache, &mut user);
+        assert_eq!(linked(&user, &f), Some(30));
     }
 
     fn ranma_total(next_airing: Option<(u32, i64)>, files: &[(&str, i64)]) -> Option<u32> {

@@ -51,6 +51,11 @@ impl Media {
         }
     }
 
+    /// A film, or anything AniList counts as one episode: one file holds all of it.
+    pub fn is_single_feature(&self) -> bool {
+        self.format.as_deref() == Some("MOVIE") || self.episodes == Some(1)
+    }
+
     /// Episodes that have aired so far, when AniList knows.
     pub fn aired_episodes(&self) -> Option<u32> {
         match (&self.status, self.next_airing) {
