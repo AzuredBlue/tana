@@ -4,7 +4,6 @@
 pub mod anilist;
 pub mod engine;
 pub mod images;
-pub mod import;
 pub mod players;
 pub mod watch;
 pub mod matcher;

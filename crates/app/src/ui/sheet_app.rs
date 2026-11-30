@@ -1,4 +1,4 @@
-//! The app settings sheet: library folders, AniList, player, titles and the goanime import.
+//! The app settings sheet: library folders, AniList, player, and titles.
 //! Short enough to show without scrolling at 820 px of window height.
 
 use std::rc::Rc;
@@ -7,7 +7,6 @@ use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, px, svg,
 };
-use tana_core::engine::Command;
 use tana_core::model::{PlayerChoice, TitleLanguage};
 
 use crate::assets::{ICON_FOLDER, ICON_MINUS, ICON_PLUS};
@@ -31,7 +30,6 @@ impl TanaApp {
             .child(self.anilist_row())
             .child(self.player_row(cx))
             .child(self.titles_row(cx))
-            .child(self.import_row(cx))
             .into_any_element()
     }
 
@@ -195,22 +193,6 @@ impl TanaApp {
                     option("English", TitleLanguage::English, cx),
                     option("Romaji", TitleLanguage::Romaji, cx),
                 ],
-            ),
-        )
-        .into_any_element()
-    }
-
-    /// Takes goanime's folder answers (its `cache.json`) in as manual links. The engine says how
-    /// many it imported.
-    fn import_row(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        row_inline(
-            "Import",
-            button_secondary("import-goanime", "Import from goanime\u{2026}", None).on_click(
-                cx.listener(|app, _, _, cx| {
-                    app.pick_path(false, cx, |app, cache_file, _| {
-                        app.engine.send(Command::ImportGoanime { cache_file });
-                    });
-                }),
             ),
         )
         .into_any_element()
