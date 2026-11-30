@@ -35,7 +35,6 @@ actions!(
         Cut,
         Copy,
         Enter,
-        Escape,
     ]
 );
 
@@ -56,7 +55,6 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("home", Home, ctx),
         KeyBinding::new("end", End, ctx),
         KeyBinding::new("enter", Enter, ctx),
-        KeyBinding::new("escape", Escape, ctx),
     ]);
 }
 
@@ -64,8 +62,6 @@ pub fn bind_keys(cx: &mut App) {
 pub enum InputEvent {
     Changed(String),
     Submitted(String),
-    /// Esc pressed: the field gave up focus and the owner should take it back.
-    Escaped,
 }
 
 pub struct TextInput {
@@ -170,11 +166,6 @@ impl TextInput {
 
     fn enter(&mut self, _: &Enter, _: &mut Window, cx: &mut Context<Self>) {
         cx.emit(InputEvent::Submitted(self.content.to_string()));
-    }
-
-    fn escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
-        window.blur();
-        cx.emit(InputEvent::Escaped);
     }
 
     fn on_mouse_down(
@@ -626,7 +617,6 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::enter))
-            .on_action(cx.listener(Self::escape))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))

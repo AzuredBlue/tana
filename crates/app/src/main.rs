@@ -148,22 +148,20 @@ impl TanaApp {
         .detach();
 
         let filter = TextInput::new(cx, "Filter shows");
-        cx.subscribe_in(&filter, window, |this, _, event: &InputEvent, window, cx| match event {
+        cx.subscribe_in(&filter, window, |this, _, event: &InputEvent, _window, cx| match event {
             InputEvent::Changed(text) => {
                 this.filter_text = text.clone();
                 cx.notify();
             }
-            InputEvent::Escaped => window.focus(&this.focus),
             InputEvent::Submitted(_) => {}
         })
         .detach();
 
         let search_input = TextInput::new(cx, "Search AniList");
-        cx.subscribe_in(&search_input, window, |this, _, event: &InputEvent, window, cx| {
+        cx.subscribe_in(&search_input, window, |this, _, event: &InputEvent, _window, cx| {
             match event {
                 InputEvent::Changed(text) => this.search_changed(text.clone(), cx),
                 InputEvent::Submitted(text) => this.search_now(text.clone(), cx),
-                InputEvent::Escaped => window.focus(&this.focus),
             }
         })
         .detach();
@@ -172,11 +170,10 @@ impl TanaApp {
         let first_input = TextInput::new(cx, "AniList username");
         for input in [&user_input, &first_input] {
             let this_input = input.clone();
-            cx.subscribe_in(input, window, move |this, _, event: &InputEvent, window, cx| {
+            cx.subscribe_in(input, window, move |this, _, event: &InputEvent, _window, cx| {
                 match event {
                     InputEvent::Submitted(text) => this.commit_username(text.clone(), cx),
-                    InputEvent::Escaped => window.focus(&this.focus),
-                    InputEvent::Changed(_) => {}
+                        InputEvent::Changed(_) => {}
                 }
             })
             .detach();
@@ -476,11 +473,21 @@ impl TanaApp {
 
     // ---- actions ----
 
-    fn dismiss(&mut self, _: &Dismiss, _: &mut Window, cx: &mut Context<Self>) {
+    /// Esc. The text fields do not bind it, so it reaches here even while typing: one press closes
+    /// the sheet, or goes back from the show page, or (shelf, filter focused) clears the filter
+    /// and returns focus to the shelf.
+    fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
         if self.sheet.is_some() {
             self.close_sheet(cx);
+            window.focus(&self.focus);
         } else if matches!(self.route, Route::Show(_)) {
             self.back_to_shelf(cx);
+            window.focus(&self.focus);
+        } else if self.filter.focus_handle(cx).is_focused(window) {
+            self.filter.update(cx, |input, cx| input.set_text("", cx));
+            self.filter_text.clear();
+            window.focus(&self.focus);
+            cx.notify();
         }
     }
 
