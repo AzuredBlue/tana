@@ -7,9 +7,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, App, Div, ElementId, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement, Stateful, Styled,
-    Window, actions, div, ease_out_quint, px, svg,
+    Animation, AnimationExt, AnyView, App, AppContext as _, Context, Div, ElementId, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Stateful, Styled, Window, actions, div, ease_out_quint, px, svg,
 };
 
 use crate::assets::{ICON_CLOSE, ICON_MINUS, ICON_PLUS};
@@ -69,6 +69,15 @@ pub fn button_secondary(
 
 /// A 32 px square, icon only. Transparent at rest, `kon_raised` on hover.
 pub fn icon_button(id: impl Into<ElementId>, icon: &'static str) -> Stateful<Div> {
+    icon_button_with(id, icon, theme::nezumi_light())
+}
+
+/// The same with the icon in `color`.
+pub fn icon_button_with(
+    id: impl Into<ElementId>,
+    icon: &'static str,
+    color: gpui::Hsla,
+) -> Stateful<Div> {
     div()
         .id(id)
         .size(px(32.))
@@ -79,7 +88,41 @@ pub fn icon_button(id: impl Into<ElementId>, icon: &'static str) -> Stateful<Div
         .rounded(theme::RADIUS_CONTROL)
         .cursor_pointer()
         .hover(|s| s.bg(theme::kon_raised()))
-        .child(svg().path(icon).size(px(18.)).flex_none().text_color(theme::nezumi_light()))
+        .child(svg().path(icon).size(px(18.)).flex_none().text_color(color))
+}
+
+/// The tooltip view: `kon_raised2` ground, 13 px `washi`, 6 px radius. Created by GPUI only
+/// while the pointer rests on its element.
+pub struct Tip(SharedString);
+
+impl Render for Tip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(theme::RADIUS_CONTROL)
+            .bg(theme::kon_raised2())
+            .font_family(theme::FONT_SANS)
+            .text_size(theme::TEXT_SECONDARY)
+            .line_height(px(18.))
+            .text_color(theme::washi())
+            .child(self.0.clone())
+    }
+}
+
+/// Builds the tooltip for `.tooltip(...)`.
+pub fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = text.into();
+    move |_window, cx| cx.new(|_| Tip(text.clone())).into()
+}
+
+/// An `icon_button` with a tooltip.
+pub fn icon_button_tip(
+    id: impl Into<ElementId>,
+    icon: &'static str,
+    text: impl Into<SharedString>,
+) -> Stateful<Div> {
+    icon_button(id, icon).tooltip(tip(text))
 }
 
 /// A 440 px sheet on the right edge over a scrim. Place it last in the root element. Clicking the

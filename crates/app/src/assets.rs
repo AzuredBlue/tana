@@ -17,6 +17,14 @@ const ICONS: &[(&str, &[u8])] = &[
     ("icons/plus.svg", include_bytes!("../assets/icons/plus.svg")),
     ("icons/minus.svg", include_bytes!("../assets/icons/minus.svg")),
     ("icons/external-link.svg", include_bytes!("../assets/icons/external-link.svg")),
+    ("icons/unlink.svg", include_bytes!("../assets/icons/unlink.svg")),
+    ("icons/link.svg", include_bytes!("../assets/icons/link.svg")),
+    ("icons/reset.svg", include_bytes!("../assets/icons/reset.svg")),
+    ("icons/more.svg", include_bytes!("../assets/icons/more.svg")),
+    ("icons/film.svg", include_bytes!("../assets/icons/film.svg")),
+    ("icons/check-all.svg", include_bytes!("../assets/icons/check-all.svg")),
+    ("icons/chevron-down.svg", include_bytes!("../assets/icons/chevron-down.svg")),
+    ("icons/chevron-up.svg", include_bytes!("../assets/icons/chevron-up.svg")),
 ];
 
 pub const ICON_PLAY: &str = "icons/play.svg";
@@ -30,6 +38,14 @@ pub const ICON_CLOSE: &str = "icons/close.svg";
 pub const ICON_PLUS: &str = "icons/plus.svg";
 pub const ICON_MINUS: &str = "icons/minus.svg";
 pub const ICON_EXTERNAL_LINK: &str = "icons/external-link.svg";
+pub const ICON_UNLINK: &str = "icons/unlink.svg";
+pub const ICON_LINK: &str = "icons/link.svg";
+pub const ICON_RESET: &str = "icons/reset.svg";
+pub const ICON_MORE: &str = "icons/more.svg";
+pub const ICON_FILM: &str = "icons/film.svg";
+pub const ICON_CHECK_ALL: &str = "icons/check-all.svg";
+pub const ICON_CHEVRON_DOWN: &str = "icons/chevron-down.svg";
+pub const ICON_CHEVRON_UP: &str = "icons/chevron-up.svg";
 
 pub struct Assets;
 

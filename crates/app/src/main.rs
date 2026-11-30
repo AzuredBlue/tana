@@ -16,21 +16,24 @@ use gpui::{
     App, Application, Bounds, Context, Entity, FocusHandle, Focusable, FontWeight,
     InteractiveElement, IntoElement, KeyBinding, ListState, ParentElement, PathPromptOptions,
     Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, TitlebarOptions,
-    Window, WindowBounds, WindowOptions, div, prelude::*, px, relative, size,
+    Window, WindowBounds, WindowOptions, div, prelude::*, px, relative, size, svg,
 };
 use tana_core::engine::{self, Command, Event, ImageKind, SyncStatus};
 use tana_core::library::{Shelf, Show, ShowKey};
 use tana_core::model::{self, Media, Settings};
 use tana_core::players::DetectedPlayer;
 
-use crate::assets::{Assets, ICON_GEAR, ICON_REFRESH};
+use crate::assets::{Assets, ICON_FOLDER, ICON_GEAR, ICON_REFRESH};
 use crate::ui::card::{CardAction, CardHandlers};
 use crate::ui::image_cache::LruImageCache;
 use crate::ui::input::{InputEvent, TextInput};
 use crate::ui::shelf::{
     build_items, empty_state, grid_layout, new_list_state, poster_cache_capacity, shelf_list,
 };
-use crate::ui::widgets::{Dismiss, FocusFilter, icon_button, sheet, toast_area};
+use crate::ui::widgets::{
+    Dismiss, FocusFilter, ellipsize_middle, icon_button_tip, icon_button_with, sheet, tip,
+    toast_area,
+};
 
 pub(crate) enum Route {
     Shelf,
@@ -136,7 +139,7 @@ impl TanaApp {
         })
         .detach();
 
-        let filter = TextInput::new(cx, "Filter shows");
+        let filter = TextInput::with_icon(cx, "Filter shows", assets::ICON_SEARCH);
         cx.subscribe_in(&filter, window, |this, _, event: &InputEvent, _window, cx| match event {
             InputEvent::Changed(text) => {
                 this.filter_text = text.clone();
@@ -555,14 +558,26 @@ impl TanaApp {
 
     // ---- views ----
 
-    /// "Syncing…", "Synced 2 min ago", or the error with a retry link.
-    fn status_view(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let quiet = div().text_size(theme::TEXT_SECONDARY).text_color(theme::nezumi());
+    /// The refresh tooltip: "Syncing…", "Synced 2 min ago", or what is missing.
+    pub(crate) fn sync_text(&self) -> String {
         if self.status.syncing {
-            return quiet.child("Syncing\u{2026}").into_any_element();
+            return "Syncing\u{2026}".into();
         }
-        if let Some(error) = &self.status.error {
-            return div()
+        if self.status.error.is_some() {
+            return "Sync again".into();
+        }
+        match self.status.last_synced {
+            Some(at) => format!("Synced {}", relative_time(at)),
+            None if !self.settings.anilist_user.is_empty() => "Not synced yet".into(),
+            None => "Sync with AniList".into(),
+        }
+    }
+
+    /// The last sync's error with a retry link, only while there is one.
+    fn sync_error_view(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let error = self.status.error.as_ref()?;
+        Some(
+            div()
                 .flex()
                 .items_center()
                 .gap(px(8.))
@@ -583,49 +598,65 @@ impl TanaApp {
                         .hover(|s| s.text_color(theme::fuji()))
                         .child("Retry")
                         .on_click(cx.listener(|app, _, _, _| app.engine.send(Command::SyncNow))),
-                )
-                .into_any_element();
-        }
-        match self.status.last_synced {
-            Some(at) => quiet.child(format!("Synced {}", relative_time(at))).into_any_element(),
-            None if !self.settings.anilist_user.is_empty() => {
-                quiet.child("Not synced yet").into_any_element()
-            }
-            None => quiet.into_any_element(),
-        }
+                ),
+        )
     }
 
+    /// Wordmark, filter, refresh and settings. Until a library folder is chosen only the wordmark
+    /// shows: there is nothing to filter, sync or set up yet.
     fn top_bar(&self, cx: &mut Context<Self>) -> gpui::Div {
-        div()
+        let bar = div()
             .h(px(64.))
             .flex_none()
             .px(theme::GUTTER)
             .flex()
             .items_center()
-            .gap(px(32.))
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(20.))
-                    .line_height(relative(1.1))
-                    .child("tana"),
-            )
+            .gap(px(32.));
+        if self.settings.library_dirs.is_empty() {
+            return bar;
+        }
+        let refresh_color =
+            if self.status.syncing { theme::fuji() } else { theme::nezumi_light() };
+        bar.child(div().w(px(280.)).flex_none().child(self.filter.clone()))
             .child(div().flex_1())
-            .children((!self.settings.library_dirs.is_empty()).then(|| {
-                div().w(px(240.)).flex_none().child(self.filter.clone())
-            }))
-            .child(self.status_view(cx))
+            .children(self.sync_error_view(cx))
             .child(
                 div()
                     .flex()
                     .gap(px(4.))
-                    .child(icon_button("refresh", ICON_REFRESH).on_click(cx.listener(
-                        |app, _, _, _| app.engine.send(Command::SyncNow),
-                    )))
-                    .child(icon_button("app-settings", ICON_GEAR).on_click(cx.listener(
-                        |app, _, _, cx| app.open_app_settings(cx),
-                    ))),
+                    .child(
+                        icon_button_with("refresh", ICON_REFRESH, refresh_color)
+                            .tooltip(tip(self.sync_text()))
+                            .on_click(cx.listener(|app, _, _, _| app.engine.send(Command::SyncNow))),
+                    )
+                    .child(
+                        icon_button_tip("app-settings", ICON_GEAR, "Settings")
+                            .on_click(cx.listener(|app, _, _, cx| app.open_app_settings(cx))),
+                    ),
             )
+    }
+
+    /// A quiet line when a library folder is not there (an unmounted drive).
+    fn missing_notice(&self) -> Option<gpui::Div> {
+        let first = self.shelf.missing_dirs.first()?;
+        let path = ellipsize_middle(&first.to_string_lossy(), 56);
+        let text = match self.shelf.missing_dirs.len() {
+            1 => format!("Library folder {path} is not available"),
+            n => format!("Library folder {path} and {} more are not available", n - 1),
+        };
+        Some(
+            div()
+                .flex_none()
+                .px(theme::GUTTER)
+                .h(px(24.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_size(theme::TEXT_SECONDARY)
+                .text_color(theme::nezumi())
+                .child(svg().path(ICON_FOLDER).size(px(14.)).flex_none().text_color(theme::nezumi()))
+                .child(div().min_w_0().truncate().child(text)),
+        )
     }
 
     fn content(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -722,12 +753,14 @@ impl Render for TanaApp {
         let page = match &self.route {
             Route::Shelf => {
                 let top_bar = self.top_bar(cx);
+                let notice = self.missing_notice();
                 let content = self.content(window, cx);
                 div()
                     .size_full()
                     .flex()
                     .flex_col()
                     .child(top_bar)
+                    .children(notice)
                     .child(div().flex_1().min_h_0().child(content))
                     .into_any_element()
             }

@@ -13,7 +13,7 @@ use gpui::{
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, KeyBinding,
     LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
     ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div,
-    fill, point, prelude::*, px, relative, size,
+    fill, point, prelude::*, px, relative, size, svg,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -65,6 +65,7 @@ pub enum InputEvent {
 }
 
 pub struct TextInput {
+    icon: Option<&'static str>,
     focus_handle: FocusHandle,
     content: SharedString,
     placeholder: SharedString,
@@ -81,8 +82,21 @@ impl EventEmitter<InputEvent> for TextInput {}
 
 impl TextInput {
     pub fn new(cx: &mut App, placeholder: impl Into<SharedString>) -> Entity<Self> {
-        let placeholder = placeholder.into();
+        Self::build(cx, placeholder.into(), None)
+    }
+
+    /// A field with a 16 px icon before the text.
+    pub fn with_icon(
+        cx: &mut App,
+        placeholder: impl Into<SharedString>,
+        icon: &'static str,
+    ) -> Entity<Self> {
+        Self::build(cx, placeholder.into(), Some(icon))
+    }
+
+    fn build(cx: &mut App, placeholder: SharedString, icon: Option<&'static str>) -> Entity<Self> {
         cx.new(|cx| Self {
+            icon,
             focus_handle: cx.focus_handle(),
             content: "".into(),
             placeholder,
@@ -633,8 +647,17 @@ impl Render for TextInput {
             .text_color(theme::washi())
             .text_size(theme::TEXT_BODY)
             .line_height(px(20.))
+            .gap(px(8.))
+            .children(self.icon.map(|icon| {
+                svg().path(icon).size(px(16.)).flex_none().text_color(theme::nezumi())
+            }))
             .child(
-                div().w_full().h(px(20.)).overflow_hidden().child(TextElement { input: cx.entity() }),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(20.))
+                    .overflow_hidden()
+                    .child(TextElement { input: cx.entity() }),
             )
     }
 }
