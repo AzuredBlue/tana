@@ -33,7 +33,13 @@ pub fn clock() -> Instant {
 
 /// Records the "ms since main" origin for TANA_TRACE_STARTUP (called by `run` if you haven't).
 pub fn mark_start() {
-    START.get_or_init(Instant::now);
+    START.get_or_init(|| {
+        if std::env::var_os("TANA_TRACE_STARTUP").is_some_and(|v| v == "1") {
+            let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            eprintln!("[startup] START_NS={ns}");
+        }
+        Instant::now()
+    });
 }
 
 fn trace(what: &str) {
@@ -599,10 +605,20 @@ impl<A: App> Runner<A> {
         st.surface.resize(w, h).ok();
         st.painted = (size.width, size.height);
         st.cx.redraw = false;
+        let first = !st.first_done;
+        if first {
+            trace("redraw requested");
+        }
         let Ok(mut buf) = st.surface.buffer_mut() else { return };
+        if first {
+            trace("buffer mapped");
+        }
         {
             let mut p = Painter::new(&mut buf, size.width as usize, size.height as usize, st.cx.scale);
             self.app.paint(&mut st.cx, &mut p);
+        }
+        if first {
+            trace("painted");
         }
         // No `pre_present_notify()` on purpose: on KWin the frame callback it requests is not
         // answered until a commit that follows the last configure ack, and while one is pending
@@ -676,6 +692,7 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
             el.exit();
             return;
         };
+        trace("surface ready");
         let scale = window.scale_factor() as f32;
         let ps = window.inner_size();
         let mut cx = Cx {
@@ -694,7 +711,9 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
             vtimers: Vec::new(),
             engine_on: false,
         };
+        trace("text ready");
         self.app.init(&mut cx);
+        trace("app init done");
         self.st = Some(State {
             cx,
             surface,
