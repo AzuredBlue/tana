@@ -2,8 +2,11 @@
 //! kit user messages; commands sent before it exists are queued and flushed on start.
 
 use std::path::Path;
+use std::sync::Arc;
 
-use tana_core::engine::{self, Command, Dirs, EngineHandle, Event};
+use tana_core::anilist::{AniListError, Result as AniResult};
+use tana_core::engine::{self, AniListApi, Command, Dirs, EngineHandle, Event};
+use tana_core::model::{ListEntry, Media, PlayerChoice};
 use tana_kit::Proxy;
 
 pub enum Msg {
@@ -20,6 +23,34 @@ pub fn dirs() -> Dirs {
         Some(root) => Dirs::under(Path::new(&root)),
         None => Dirs::system(),
     }
+}
+
+/// An AniList that is never reachable: every call fails at once, without touching the network
+/// (and so without touching the governor). Used by scripted runs.
+struct Offline;
+
+impl AniListApi for Offline {
+    fn fetch_list_full(&self, _: &str) -> AniResult<(Vec<ListEntry>, Vec<Media>)> {
+        Err(AniListError::Network("offline test run".into()))
+    }
+    fn fetch_list_light(&self, _: &str) -> AniResult<Vec<ListEntry>> {
+        Err(AniListError::Network("offline test run".into()))
+    }
+    fn fetch_media(&self, _: &[i32]) -> AniResult<Vec<Media>> {
+        Err(AniListError::Network("offline test run".into()))
+    }
+    fn search_by_hand(&self, _: &str) -> AniResult<Vec<Media>> {
+        Err(AniListError::Network("offline test run".into()))
+    }
+}
+
+/// `TANA_FAKE_PLAYER=<program>`: Play runs `<program> <episode file>` (timed, like a real
+/// player) whatever player the settings choose.
+fn fake_player(program: String) -> engine::Launcher {
+    Arc::new(move |_, file| {
+        let choice = PlayerChoice::Command { name: "Fake player".into(), program: program.clone(), args: vec!["{file}".into()] };
+        tana_core::players::launch(&choice, file)
+    })
 }
 
 #[derive(Default)]
@@ -40,14 +71,28 @@ impl Link {
         self.handle.is_some()
     }
 
-    pub fn start(&mut self, proxy: Proxy<Msg>, poster_width: u32) {
+    /// `offline`: no AniList and no image downloads at all (scripted tests). Only honoured with
+    /// `TANA_ROOT`, so it can never touch the real folders.
+    pub fn start(&mut self, proxy: Proxy<Msg>, poster_width: u32, offline: bool) {
         if self.handle.is_some() {
             return;
         }
         let forward = move |ev: Event| proxy.send(Msg::Engine(ev));
         let handle = if std::env::var_os("TANA_ROOT").is_some() {
-            let mut config = engine::Config::new(dirs(), Box::new(tana_core::anilist::AniList::new()));
+            let mut config = if offline {
+                let mut c = engine::Config::new(dirs(), Box::new(Offline));
+                c.fetch_image = Arc::new(|_, _, _, _| Ok(None));
+                c
+            } else {
+                engine::Config::new(dirs(), Box::new(tana_core::anilist::AniList::new()))
+            };
             config.poster_width = poster_width;
+            if let Some(program) = std::env::var_os("TANA_FAKE_PLAYER").filter(|p| !p.is_empty()) {
+                config.launcher = fake_player(program.to_string_lossy().into_owned());
+            } else if offline {
+                // a test must never start the user's real player
+                config.launcher = Arc::new(|_, _| Err(std::io::Error::other("No player in a scripted run (set TANA_FAKE_PLAYER).").into()));
+            }
             engine::spawn_with(config, forward)
         } else {
             engine::spawn(forward, poster_width)

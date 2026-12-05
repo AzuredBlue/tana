@@ -22,6 +22,14 @@ use crate::paint::{Painter, Rect};
 use crate::text::Text;
 
 static START: OnceLock<Instant> = OnceLock::new();
+/// Virtual time added to the real clock by script mode (`wait`), in nanoseconds.
+static VIRTUAL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// "Now" for timers, toasts and animations: the real clock plus whatever a `TANA_SCRIPT` run has
+/// skipped with `wait`. Identical to `Instant::now()` outside script mode.
+pub fn clock() -> Instant {
+    Instant::now() + Duration::from_nanos(VIRTUAL_NS.load(std::sync::atomic::Ordering::Relaxed))
+}
 
 /// Records the "ms since main" origin for TANA_TRACE_STARTUP (called by `run` if you haven't).
 pub fn mark_start() {
@@ -34,6 +42,8 @@ fn trace(what: &str) {
         eprintln!("[startup] {t:7.2} ms  {what}");
     }
 }
+
+mod script;
 
 // ---- public types --------------------------------------------------------------------------
 
@@ -162,6 +172,12 @@ pub trait App: 'static {
     fn event(&mut self, cx: &mut Cx<Self::Msg>, ev: Event<Self::Msg>);
     /// Paint the whole window. Called only after `cx.request_redraw()` (or a resize/scale change).
     fn paint(&mut self, cx: &mut Cx<Self::Msg>, p: &mut Painter);
+    /// `TANA_SCRIPT` runs call this once before `init`: fix animation time steps etc.
+    fn script_mode(&mut self) {}
+    /// Script `expect <key> <text>`: a short description of some app state, `None` if unknown.
+    fn script_query(&mut self, _key: &str) -> Option<String> {
+        None
+    }
 }
 
 // ---- proxy and timers ----------------------------------------------------------------------
@@ -269,9 +285,22 @@ pub struct Cx<M: Send + 'static> {
     mouse: (f32, f32),
     exit: bool,
     timer: Option<Sender<(Instant, u64)>>,
+    /// Script mode: timers wait here for the virtual clock instead of a timer thread.
+    script: bool,
+    vtimers: Vec<(Instant, u64)>,
+    engine_on: bool,
 }
 
 impl<M: Send + 'static> Cx<M> {
+    /// Script mode: the script said `engine on`, so the app may start its engine thread even
+    /// though there is no window.
+    pub fn engine_on(&self) -> bool {
+        self.engine_on
+    }
+    /// True while a `TANA_SCRIPT` run drives the app (no window, virtual clock).
+    pub fn scripted(&self) -> bool {
+        self.script
+    }
     pub fn proxy(&self) -> Proxy<M> {
         self.proxy.clone()
     }
@@ -294,6 +323,10 @@ impl<M: Send + 'static> Cx<M> {
     }
     /// Delivers `Event::Timer(token)` after `d`.
     pub fn after(&mut self, d: Duration, token: u64) {
+        if self.script {
+            self.vtimers.push((clock() + d, token));
+            return;
+        }
         if self.timer.is_none() {
             self.timer = spawn_timer_thread(self.proxy.clone());
         }
@@ -364,6 +397,30 @@ struct Wheel {
     dy: f32,
     last: Option<Instant>,
     active: bool,
+}
+
+impl Wheel {
+    /// Advances the smooth scroll by one frame: the step to deliver as `Event::Scroll`.
+    fn step(&mut self) -> Option<(f32, f32)> {
+        if !self.active {
+            return None;
+        }
+        let now = clock();
+        let dt = self.last.map(|l| now.saturating_duration_since(l).as_secs_f32()).unwrap_or(0.016).clamp(0.001, 0.05);
+        let f = 1.0 - (-dt / SCROLL_TAU).exp();
+        let (mut sx, mut sy) = (self.dx * f, self.dy * f);
+        if (self.dx - sx).abs() < 0.5 && (self.dy - sy).abs() < 0.5 {
+            sx = self.dx;
+            sy = self.dy;
+            self.active = false;
+            self.last = None;
+        } else {
+            self.last = Some(now);
+        }
+        self.dx -= sx;
+        self.dy -= sy;
+        Some((sx, sy))
+    }
 }
 
 struct State<M: Send + 'static> {
@@ -535,21 +592,7 @@ impl<A: App> Runner<A> {
         let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
 
         // advance smooth scrolling (events are delivered right before the frame)
-        if st.wheel.active {
-            let now = Instant::now();
-            let dt = st.wheel.last.map(|l| (now - l).as_secs_f32()).unwrap_or(0.016).clamp(0.001, 0.05);
-            let f = 1.0 - (-dt / SCROLL_TAU).exp();
-            let (mut sx, mut sy) = (st.wheel.dx * f, st.wheel.dy * f);
-            if (st.wheel.dx - sx).abs() < 0.5 && (st.wheel.dy - sy).abs() < 0.5 {
-                sx = st.wheel.dx;
-                sy = st.wheel.dy;
-                st.wheel.active = false;
-                st.wheel.last = None;
-            } else {
-                st.wheel.last = Some(now);
-            }
-            st.wheel.dx -= sx;
-            st.wheel.dy -= sy;
+        if let Some((sx, sy)) = st.wheel.step() {
             self.app.event(&mut st.cx, Event::Scroll { dx: sx, dy: sy });
         }
 
@@ -647,6 +690,9 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
             mouse: (-1.0, -1.0),
             exit: false,
             timer: None,
+            script: false,
+            vtimers: Vec::new(),
+            engine_on: false,
         };
         self.app.init(&mut cx);
         self.st = Some(State {
@@ -781,13 +827,13 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
                 } else {
                     self.dispatch(Event::MouseUp { button: b, x, y });
                     let st = self.st.as_mut().unwrap();
-                    if b == MouseButton::Left {
-                        if let Some((px, py)) = st.press.take() {
-                            if (px - x).abs() < 6.0 && (py - y).abs() < 6.0 {
-                                let count = st.last_click.map(|l| l.3).unwrap_or(1);
-                                self.dispatch(Event::Click { button: b, x, y, count });
-                            }
-                        }
+                    if b == MouseButton::Left
+                        && let Some((px, py)) = st.press.take()
+                        && (px - x).abs() < 6.0
+                        && (py - y).abs() < 6.0
+                    {
+                        let count = st.last_click.map(|l| l.3).unwrap_or(1);
+                        self.dispatch(Event::Click { button: b, x, y, count });
                     }
                 }
                 self.flush(el);
@@ -848,6 +894,9 @@ fn run_headless<A: App>(mut app: A, opts: WindowOpts, out: String) {
         mouse: (-1.0, -1.0),
         exit: false,
         timer: None,
+        script: false,
+        vtimers: Vec::new(),
+        engine_on: false,
     };
     app.init(&mut cx);
     let (pw, ph) = ((size.0 * scale).round() as usize, (size.1 * scale).round() as usize);
@@ -896,6 +945,9 @@ fn run_headless<A: App>(mut app: A, opts: WindowOpts, out: String) {
 pub fn run<A: App>(app: A, opts: WindowOpts) {
     mark_start();
     tune_malloc();
+    if let Some(path) = std::env::var("TANA_SCRIPT").ok().filter(|s| !s.is_empty()) {
+        return script::run(app, opts, path);
+    }
     if let Some(out) = std::env::var("TANA_SCREENSHOT").ok().filter(|s| !s.is_empty()) {
         return run_headless(app, opts, out);
     }

@@ -1,0 +1,29 @@
+# App settings sheet: open from the gear, scroll it, toggle a switch, close it three ways.
+engine on
+wait_for provisional false
+click 1125 24
+expect sheet settings
+wait 1500
+shot $SHOTS/settings-top.png
+expect user fixture-user
+# the sheet scrolls
+wheelpx 400
+wait 300
+shot $SHOTS/settings-scrolled.png
+# the close button (top right of the sheet) closes it
+click 1251 76
+wait 800
+expect sheet none
+# the scrim closes it
+click 1125 24
+wait 1500
+expect sheet settings
+click 200 400
+wait 800
+expect sheet none
+# Escape closes it
+click 1125 24
+wait 1500
+key Escape
+wait 800
+expect sheet none

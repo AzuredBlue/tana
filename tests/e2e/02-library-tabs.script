@@ -1,0 +1,26 @@
+# Top-level tabs: each library opens, Home returns, Back from a tab does not leave the app.
+engine on
+wait_for provisional false
+click 307 24
+expect_route library:Seasonal
+wait 500
+snap seasonal
+shot $SHOTS/seasonal.png
+click 203 24
+expect_route library:Non seasonal
+wait 500
+expect_diff seasonal 0 60 1280 700
+click 390 24
+expect_route library:Movies
+click 110 24
+expect_route home
+# a tab click with the mouse already on it changes nothing
+click 110 24
+expect_route home
+# the "See all" link of a home row opens its library
+wait 500
+click 1225 498
+expect_route library:Non seasonal
+# the mouse back button goes back to home
+click 600 600 back
+expect_route home

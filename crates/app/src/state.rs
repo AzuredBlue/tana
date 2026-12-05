@@ -89,6 +89,8 @@ pub struct AppState {
     pub card_menu: Option<CardMenu>,
     pub pending_play: Option<(ShowKey, u32)>,
     pub exit_on_player_closed: bool,
+    /// Paths "opened" in a scripted run (the system opener is not started there).
+    pub opened: Vec<PathBuf>,
     pub link: Link,
     /// `TANA_HOVER=<shelf index>` draws that show's cards as hovered (screenshots).
     pub force_hover: Option<usize>,
@@ -135,6 +137,7 @@ impl AppState {
             card_menu: None,
             pending_play: None,
             exit_on_player_closed: false,
+            opened: Vec::new(),
             link: Link::default(),
             force_hover: std::env::var("TANA_HOVER").ok().and_then(|v| v.parse().ok()),
             home: Default::default(),
@@ -244,7 +247,7 @@ impl AppState {
 
     pub fn toast(&mut self, text: impl Into<String>, kind: ToastKind) {
         let life = Duration::from_secs(if kind == ToastKind::Error { 6 } else { 3 });
-        self.toasts.push(Toast { text: text.into(), kind, until: Instant::now() + life });
+        self.toasts.push(Toast { text: text.into(), kind, until: tana_kit::app::clock() + life });
         if self.toasts.len() > 3 {
             self.toasts.remove(0);
         }
@@ -253,7 +256,7 @@ impl AppState {
 
     /// Drops expired toasts; true when any went. Asks for a timer for the rest.
     pub fn prune_toasts(&mut self) -> bool {
-        let now = Instant::now();
+        let now = tana_kit::app::clock();
         let n = self.toasts.len();
         self.toasts.retain(|t| t.until > now);
         if let Some(next) = self.toasts.iter().map(|t| t.until).min() {

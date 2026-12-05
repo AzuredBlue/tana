@@ -1,0 +1,17 @@
+# Play uses the fake player (TANA_FAKE_PLAYER): it records the episode path, nothing real starts.
+engine on
+wait_for provisional false
+expect_no_file $TANA_FAKE_OUT
+click 307 24
+click 122 262
+expect_route show:Seasonal / Dandadan
+wait 800
+# "Play episode 1"
+click 315 384
+expect toast Playing episode 1
+wait_real 800
+expect_file $TANA_FAKE_OUT Dandadan - 01
+# a click on an episode row plays that episode
+click 400 599
+wait_real 800
+expect_file $TANA_FAKE_OUT Dandadan - 02

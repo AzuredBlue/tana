@@ -129,7 +129,20 @@ fn run_dialog(target: &Target) -> Outcome {
 }
 
 /// Opens the dialog on its own thread; the answer arrives as `Msg::Picked`.
-pub fn spawn(target: Target, proxy: Proxy<Msg>) {
+///
+/// `TANA_PICK=<path>|cancel|unavailable` answers at once instead (tests); a scripted run without
+/// it answers `Unavailable`, so a test can never open a real dialog on the user's desktop.
+pub fn spawn(target: Target, proxy: Proxy<Msg>, scripted: bool) {
+    let canned = match std::env::var("TANA_PICK") {
+        Ok(v) if v == "cancel" => Some(Outcome::Cancelled),
+        Ok(v) if v == "unavailable" => Some(Outcome::Unavailable),
+        Ok(v) if !v.is_empty() => Some(Outcome::Chosen(PathBuf::from(v))),
+        _ => scripted.then_some(Outcome::Unavailable),
+    };
+    if let Some(outcome) = canned {
+        proxy.send(Msg::Picked(target, outcome));
+        return;
+    }
     let spawned = std::thread::Builder::new().name("picker".into()).spawn({
         let (target, proxy) = (target.clone(), proxy.clone());
         move || {

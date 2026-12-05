@@ -1,0 +1,30 @@
+# Show settings sheet: open from the show page, change the progress, close.
+engine on
+wait_for provisional false
+click 307 24
+click 122 262
+expect_route show:Seasonal / Dandadan
+wait 800
+click 1173 84
+expect sheet show-settings:Seasonal / Dandadan
+expect show Dandadan
+wait 1500
+shot $SHOTS/show-settings.png
+# progress +1 (the stepper in the Progress section)
+click 968 695
+wait_for progress:Dandadan 1
+click 968 695
+wait_for progress:Dandadan 2
+# Mark all watched, then Reset progress
+click 947 743
+wait_for progress:Dandadan 3
+expect toast Marked 3 episodes watched
+click 1117 743
+wait_for progress:Dandadan 0
+# Escape closes the sheet but stays on the show
+key Escape
+wait 800
+expect sheet none
+expect_route show:Seasonal / Dandadan
+wait 300
+shot $SHOTS/show-after-progress.png

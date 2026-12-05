@@ -1,0 +1,26 @@
+# Open a show from a library card, look at its episodes, and go back.
+engine on
+wait_for provisional false
+click 307 24
+click 122 262
+expect_route show:Seasonal / Dandadan
+expect show Dandadan
+expect_eq progress:Dandadan 0
+expect_eq next:Dandadan 1
+wait 800
+shot $SHOTS/show.png
+# the back button (top left) returns to the library with its tab still selected
+click 52 84
+expect_route library:Seasonal
+# open it again, leave with the keyboard
+click 122 262
+expect_route show:Seasonal / Dandadan
+wait 500
+key Escape
+expect_route library:Seasonal
+# a card of the home page opens the same page
+click 110 24
+click 122 246
+expect show Cowboy Bebop
+click 52 84
+expect_route home

@@ -30,6 +30,8 @@ struct Tana {
     ui: UiState,
     actions: Vec<Action>,
     start_sent: bool,
+    /// The focused widget at the end of the last frame (for `TANA_SCRIPT` checks).
+    focus: Option<tana_kit::widgets::Id>,
 }
 
 impl App for Tana {
@@ -47,7 +49,7 @@ impl App for Tana {
         match ev {
             Event::User(Msg::StartEngine) => {
                 let width = poster_width_for_card(theme::CARD_W, self.st.scale);
-                self.st.link.start(cx.proxy(), width);
+                self.st.link.start(cx.proxy(), width, cx.scripted());
             }
             Event::User(Msg::Picked(target, outcome)) => {
                 action::apply(&mut self.st, cx, Action::Picked(target, outcome));
@@ -103,7 +105,11 @@ impl App for Tana {
     fn paint(&mut self, cx: &mut Cx<Msg>, p: &mut Painter) {
         p.clear(theme::BG);
         let (st, actions) = (&mut self.st, &mut self.actions);
-        self.ui.run(cx, p, |ui| screens::root(ui, st, actions));
+        let focus = &mut self.focus;
+        self.ui.run(cx, p, |ui| {
+            screens::root(ui, st, actions);
+            *focus = ui.focus();
+        });
         if !self.actions.is_empty() {
             for a in std::mem::take(&mut self.actions) {
                 action::apply(&mut self.st, cx, a);
@@ -111,12 +117,90 @@ impl App for Tana {
             // A click changed the state: draw the result.
             cx.request_redraw();
         }
-        if !self.start_sent && !cx.headless() {
+        // Scripted runs start the engine only on `engine on`, and only on a TANA_ROOT fixture.
+        let engine_wanted = if cx.scripted() { cx.engine_on() && std::env::var_os("TANA_ROOT").is_some() } else { !cx.headless() };
+        if !self.start_sent && engine_wanted {
             // The engine starts after this frame is presented (the message is handled after it).
             self.start_sent = true;
             cx.proxy().send(Msg::StartEngine);
         }
         self.flush_timer(cx);
+    }
+
+    fn script_mode(&mut self) {
+        // one animation step per painted frame, as the script clock advances 16 ms per frame
+        self.ui.set_dt(0.016);
+    }
+
+    fn script_query(&mut self, key: &str) -> Option<String> {
+        self.query(key)
+    }
+}
+
+impl Tana {
+    /// `expect <key> <text>` in TANA_SCRIPT runs. Keys: route, sheet, show (the open show's
+    /// title), focus, toast, libs, shows, count:<library>, progress:<title>, filter, user,
+    /// players, engine, provisional, status, settings, scroll (home), picker.
+    fn query(&self, key: &str) -> Option<String> {
+        let st = &self.st;
+        let title = |k: &tana_core::library::ShowKey| st.show(k).map(|s| s.title.clone()).unwrap_or_else(|| format!("{k:?}"));
+        let (name, arg) = key.split_once(':').unwrap_or((key, ""));
+        Some(match name {
+            "route" => match &st.route {
+                state::Route::Home => "home".into(),
+                state::Route::Library(n) => format!("library:{n}"),
+                state::Route::Show(k) => format!("show:{}", title(k)),
+                state::Route::Onboarding => format!("onboarding:{}", st.onboarding.step),
+            },
+            "sheet" => match &st.sheet {
+                None => "none".into(),
+                Some(state::Sheet::AppSettings) => "settings".into(),
+                Some(state::Sheet::ShowSettings(k)) => format!("show-settings:{}", title(k)),
+            },
+            "show" => match (&st.route, &st.sheet) {
+                (_, Some(state::Sheet::ShowSettings(k))) | (state::Route::Show(k), _) => title(k),
+                _ => "none".into(),
+            },
+            // `focus` alone: the focused id (a hash), or none. `focus:<name>[:<n>]`: whether the
+            // widget `id(name, n)` has the focus (names are in the screens, e.g. ob-user, filter).
+            "focus" if arg.is_empty() => match self.focus {
+                Some(id) => format!("{id}"),
+                None => "none".into(),
+            },
+            "focus" => {
+                let (n, i) = arg.split_once(':').unwrap_or((arg, "0"));
+                (self.focus == Some(tana_kit::ui::id(n, i.parse().unwrap_or(0)))).to_string()
+            }
+            "toast" => st.toasts.iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join(" | "),
+            "libs" => st.libs.iter().map(|l| l.name.as_str()).collect::<Vec<_>>().join(","),
+            "shows" => st.shelf.shows.iter().map(|s| s.title.as_str()).collect::<Vec<_>>().join(","),
+            // keys have no spaces: `_` stands for one in a library name (`count:Non_seasonal`),
+            // and a show is found by a part of its title (`progress:Dandadan`)
+            "count" if !arg.is_empty() => {
+                let want = arg.replace('_', " ");
+                st.libs.iter().find(|l| l.name == want)?.count.to_string()
+            }
+            "count" => st.shelf.shows.len().to_string(),
+            "progress" => {
+                let s = st.shelf.shows.iter().find(|s| s.title.contains(arg))?;
+                format!("{}", s.progress)
+            }
+            "next" => {
+                let s = st.shelf.shows.iter().find(|s| s.title.contains(arg))?;
+                s.next_episode.map(|e| e.to_string()).unwrap_or_else(|| "none".into())
+            }
+            "filter" => st.filter.text().to_string(),
+            "user" => st.settings.anilist_user.clone(),
+            "players" => st.players.len().to_string(),
+            "engine" => if st.link.started() { "on" } else { "off" }.into(),
+            "provisional" => st.shelf.provisional.to_string(),
+            "status" => format!("{:?}", st.status),
+            "settings" => format!("{:?}", st.settings),
+            "scroll" => format!("{:.0}", st.home.scroll.offset),
+            "opened" => st.opened.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(","),
+            "picker" => format!("busy={:?} manual={:?}", st.picker.busy, st.picker.manual),
+            _ => return None,
+        })
     }
 }
 
@@ -130,6 +214,6 @@ impl Tana {
 
 fn main() {
     let boot = engine::load_boot(&engine_link::dirs());
-    let app = Tana { st: AppState::new(boot), ui: UiState::new(theme::palette()), actions: Vec::new(), start_sent: false };
+    let app = Tana { st: AppState::new(boot), ui: UiState::new(theme::palette()), actions: Vec::new(), start_sent: false, focus: None };
     tana_kit::run(app, WindowOpts::default());
 }

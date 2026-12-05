@@ -1,0 +1,20 @@
+# Mark an episode watched from the show page: toast, progress, "up next" moves on. Saved in user.json.
+engine on
+wait_for provisional false
+click 307 24
+click 122 262
+expect_route show:Seasonal / Dandadan
+wait 800
+# the check box of episode 1
+click 60 543
+expect toast Marked episode 1 watched
+wait_for progress:Dandadan 1
+expect_eq next:Dandadan 2
+wait 500
+shot $SHOTS/watched.png
+# the toast leaves by itself (virtual time)
+wait 3500
+expect_eq toast
+# the progress reaches user.json (the engine saves one second after the last change)
+wait_real 1400
+expect_file $TANA_ROOT/config/user.json folder:

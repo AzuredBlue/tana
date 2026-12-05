@@ -1,0 +1,14 @@
+# Known gap: Tab walks the bar then the content, Enter/Space activate the focused
+# widget, arrows move card focus, `p` plays. The kit has focus ids but no traversal yet, so this
+# script is expected to fail (xfail); when it starts passing e2e.sh says XPASS: drop the header.
+# xfail
+engine on
+wait_for provisional false
+key Tab
+expect_not focus none
+key Tab
+key Tab
+key Tab
+key Enter
+wait 500
+expect_not route home

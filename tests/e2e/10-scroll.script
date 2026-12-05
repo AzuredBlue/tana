@@ -1,0 +1,40 @@
+# Scrolling: the home page (wheel, keys), a library page and the show page move and stop at the ends.
+engine on
+wait_for provisional false
+wait 500
+expect_eq scroll 0
+# the wheel goes to what is under the pointer (an empty spot: no hover effects in the pictures)
+move 1100 420
+wait 500
+snap top
+wheel 5
+wait 800
+expect_gt scroll 100
+expect_diff top 0 60 1280 700
+snap down
+# scrolling back up returns exactly to the top
+wheel -20
+wait 1500
+expect_eq scroll 0
+expect_same top 0 60 1280 700
+# no endless frames after the scroll came to rest
+wait_idle
+expect_idle
+# a short window makes the show page scroll too
+size 1280x360
+click 307 24
+click 122 262
+wait 800
+move 640 250
+snap showtop
+wheel 6
+wait 1200
+expect_diff showtop 0 60 1280 300
+wheel -20
+wait 1500
+expect_same showtop 0 60 1280 300
+# back to a tall window: the page reflows, nothing is stuck
+size 1280x800
+wait 500
+expect_route show:Seasonal / Dandadan
+wait_idle

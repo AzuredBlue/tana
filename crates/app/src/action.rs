@@ -87,7 +87,7 @@ fn apply_action(st: &mut AppState, cx: &mut Cx<Msg>, a: Action) {
         Action::Pick(t) => {
             st.picker.busy = Some(t.clone());
             st.picker.manual = None;
-            crate::picker::spawn(t, cx.proxy());
+            crate::picker::spawn(t, cx.proxy(), cx.scripted());
         }
         Action::Picked(t, outcome) => {
             st.picker.busy = None;
@@ -114,6 +114,9 @@ fn apply_action(st: &mut AppState, cx: &mut Cx<Msg>, a: Action) {
             st.link.send(Command::SetProgress { key, episode });
             st.toast(format!("Marked episode {episode} watched"), ToastKind::Info);
         }
+        // Scripted runs never start the system opener (a file manager would appear on the
+        // desktop); they only record the path (script key `opened`).
+        Action::OpenFolder(p) | Action::OpenFile(p) if cx.scripted() => st.opened.push(p),
         Action::OpenFolder(p) => {
             if players::open_with_default(&p).is_err() {
                 st.toast("Couldn't open the folder.", ToastKind::Error);

@@ -1,0 +1,17 @@
+# Boot with a fixture library: the engine scans it, the home page shows it, nothing asks AniList.
+engine on
+wait_for provisional false
+expect route home
+expect_eq count 7
+expect_eq libs Non seasonal,Seasonal,Movies
+expect_eq count:Seasonal 3
+expect_eq count:Non_seasonal 2
+expect_eq count:Movies 2
+# The nested folder Seasonal/Fall 2025/<show> still belongs to Seasonal.
+expect shows Kaiju No. 8
+# Offline: the sync failed, the shelf is still there.
+expect status Could not reach AniList
+expect sheet none
+wait 500
+expect_pixel 5 5 0D1017 40
+shot $SHOTS/home.png

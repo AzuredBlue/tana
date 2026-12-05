@@ -1,0 +1,35 @@
+# First run: no user.json. Step 1 picks the library folder (TANA_PICK answers for the dialog),
+# step 2 asks for the AniList username. The fixture is offline, so the name is never verified.
+# fresh
+engine on
+wait_for route onboarding:0
+shot $SHOTS/onboarding-1.png
+# "Continue" does nothing without a folder
+click 833 514
+wait 300
+expect route onboarding:0
+# Add folder: the canned dialog answer is the fixture library
+click 468 514
+wait_for settings Anime
+wait 500
+shot $SHOTS/onboarding-folder.png
+click 833 466
+wait_for route onboarding:1
+wait 800
+shot $SHOTS/onboarding-2.png
+# The username field is not focused by itself (a gap: see 13-onboarding-autofocus), click it.
+click 640 456
+expect focus:ob-user true
+type some-user
+shot $SHOTS/onboarding-typed.png
+key Enter
+# Offline, AniList cannot answer; the app goes on to the home page and retries later (the
+# "unreachable" branch of the check), with the shelf from the folder.
+wait_for route home
+wait_for user some-user
+expect_eq count 7
+wait 800
+shot $SHOTS/onboarding-done.png
+# (the engine saves one second after the change)
+wait_real 1400
+expect_file $TANA_ROOT/config/user.json some-user
