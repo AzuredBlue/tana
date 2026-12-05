@@ -71,8 +71,9 @@ impl App for Tana {
                     EngineEvent::PlayerClosed if self.st.exit_on_player_closed => cx.exit(),
                     _ => {}
                 }
-                self.st.on_engine(e);
-                cx.request_redraw();
+                if self.st.on_engine(e) {
+                    cx.request_redraw();
+                }
             }
             Event::Wake => {
                 if self.st.images.as_mut().is_some_and(|c| !c.poll().is_empty()) {

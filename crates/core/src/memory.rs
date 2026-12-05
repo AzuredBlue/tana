@@ -13,6 +13,31 @@ pub fn release_unused() {
     }
 }
 
+/// Drops the page-table entries of the executable code (read-only, executable, file-backed
+/// private mappings: nothing in them is ever modified, so no data is lost). The pages stay in the
+/// page cache and come back as cheap minor faults, so code that ran once (startup, a sync) stops
+/// counting towards resident memory. The UI does the same before each frame. Linux only.
+pub fn release_code() {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else { return };
+        for line in maps.lines() {
+            let mut f = line.split_ascii_whitespace();
+            let (Some(range), Some(perms)) = (f.next(), f.next()) else { continue };
+            if perms != "r-xp" || !f.nth(3).is_some_and(|p| p.starts_with('/')) {
+                continue;
+            }
+            let Some((a, b)) = range.split_once('-') else { continue };
+            let (Ok(a), Ok(b)) = (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16)) else { continue };
+            // SAFETY: MADV_DONTNEED on a clean, file-backed, read-only mapping only drops page
+            // table entries; the next access maps the page again from the page cache.
+            unsafe {
+                libc::madvise(a as *mut libc::c_void, b - a, libc::MADV_DONTNEED);
+            }
+        }
+    }
+}
+
 /// Stack for the threads tana starts: they walk folders, parse JSON and run TLS, none of which
 /// needs the 2 MiB default (the pages are only reserved, but a smaller stack caps a runaway).
 pub const THREAD_STACK: usize = 1024 * 1024;

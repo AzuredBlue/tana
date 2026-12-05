@@ -27,6 +27,8 @@ use crate::paths;
 
 /// Least time between two `Shelf` events.
 const EMIT_GAP: Duration = Duration::from_millis(250);
+/// How long after the first shelf the watcher and a due sync wait (the UI's first paint).
+const STARTUP_GAP: Duration = Duration::from_millis(60);
 /// Wait after a change before saving.
 const SAVE_DELAY: Duration = Duration::from_secs(1);
 const FULL_SYNC_EVERY: i64 = 24 * 3600;
@@ -444,6 +446,8 @@ struct Engine {
     missing_retry_at: i64,
     save_at: Option<Instant>,
     last_emit: Option<Instant>,
+    /// When the work that can wait for the UI's first paint starts (watcher, sync, refresh).
+    startup_at: Option<Instant>,
 
     // Work flags.
     shelf_dirty: bool,
@@ -519,6 +523,7 @@ impl Engine {
             missing_retry_at: 0,
             save_at: None,
             last_emit: None,
+            startup_at: None,
             shelf_dirty: false,
             user_dirty: false,
             cache_dirty: false,
@@ -556,8 +561,10 @@ impl Engine {
         self.emit_status();
         self.emit(Event::Settings(self.user.settings.clone()));
         self.emit_shelf();
-        self.start_watcher();
         self.reschedule_sync();
+        // The UI paints the shelf now, and that paint is the memory peak: the watcher, a due
+        // sync (TLS) and the code they touch wait until it is done.
+        self.startup_at = Some(Instant::now() + STARTUP_GAP);
         memory::release_unused();
 
         loop {
@@ -594,6 +601,9 @@ impl Engine {
 
     fn next_due(&self) -> Option<Duration> {
         let now_s = now();
+        if let Some(at) = self.startup_at {
+            return Some(at.saturating_duration_since(Instant::now()));
+        }
         let mut best = None;
         if let Some(t) = self.sync_due {
             best = min_opt(best, secs_until(t, now_s));
@@ -615,9 +625,20 @@ impl Engine {
     }
 
     fn tick(&mut self) {
+        if let Some(at) = self.startup_at {
+            if Instant::now() < at {
+                return;
+            }
+            self.startup_at = None;
+            self.start_watcher();
+            memory::release_unused();
+            memory::release_code();
+        }
         let now_s = now();
         if self.sync_due.is_some_and(|t| t <= now_s) {
             self.do_sync();
+            // The TLS and JSON code the sync ran should not stay resident while idle.
+            memory::release_code();
         }
         if self.refresh_due().is_some_and(|t| t <= now_s) {
             self.do_refresh();

@@ -280,7 +280,14 @@ impl AppState {
     // ---- engine ------------------------------------------------------------------------------
 
     /// Applies an engine event (the ones that need the window are handled by the caller first).
-    pub fn on_engine(&mut self, ev: Event) {
+    /// Returns whether the screen may have changed: an unchanged status or settings (the engine
+    /// repeats them at startup) must not cost a repaint, which is the memory peak.
+    pub fn on_engine(&mut self, ev: Event) -> bool {
+        match ev {
+            Event::Status(s) if self.status == s => return false,
+            Event::Settings(s) if self.settings_loaded && self.settings == s => return false,
+            _ => {}
+        }
         match ev {
             Event::Shelf(shelf) => {
                 self.shelf = shelf;
@@ -319,6 +326,7 @@ impl AppState {
             }
             Event::Playing { .. } | Event::PlayerClosed => {}
         }
+        true
     }
 
     /// Whether `show` matches the filter text (case-insensitive substring of either title or
