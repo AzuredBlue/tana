@@ -90,6 +90,7 @@ fn thumb(ui: &mut Ui, st: &mut AppState, r: Rect, show: &Show) {
     }
 }
 
+#[inline(never)]
 pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     let body = sheet_frame(ui, st, out, "Show settings");
     let Some(Sheet::ShowSettings(key)) = st.sheet_shown().cloned() else { return };

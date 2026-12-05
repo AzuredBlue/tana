@@ -59,6 +59,7 @@ fn window_controls(ui: &mut Ui, st: &AppState, out: &mut Vec<Action>, x0: f32) {
     }
 }
 
+#[inline(never)]
 pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     let (w, _) = ui.size;
     let bar = Rect::new(0.0, 0.0, w, BAR_H);

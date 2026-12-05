@@ -19,6 +19,7 @@ pub struct State {
 
 const STEP: f32 = CARD_W + CARD_GAP;
 
+#[inline(never)]
 pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     let view = st.content;
     let shelf = st.shelf.clone();

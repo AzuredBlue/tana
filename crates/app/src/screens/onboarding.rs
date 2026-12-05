@@ -40,6 +40,7 @@ pub fn check_answered(base: &SyncStatus, now: &SyncStatus) -> bool {
     now != base && !now.unknown_user && !now.syncing && (now.last_synced != base.last_synced || now.error.is_some())
 }
 
+#[inline(never)]
 pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     if !st.onboarding.started {
         st.onboarding.started = true;
