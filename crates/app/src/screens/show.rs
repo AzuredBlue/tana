@@ -207,6 +207,24 @@ pub fn row_kind(show: &Show, ep: &Episode) -> RowKind {
     }
 }
 
+/// "Aired 3 days ago" for episode `n`. AniList only knows the next airing, so earlier episodes are
+/// counted back from it a week apiece (right for a weekly show, and nothing is said without it).
+pub fn aired_label(show: &Show, n: u32, now: i64) -> Option<String> {
+    let (next, at) = show.media.as_ref()?.next_airing?;
+    if n >= next {
+        return None;
+    }
+    let secs = now - (at - i64::from(next - n) * 7 * 86_400);
+    if secs < 0 {
+        return None;
+    }
+    Some(match secs / 86_400 {
+        0 => "Aired today".to_string(),
+        1 => "Aired yesterday".to_string(),
+        d => format!("Aired {d} days ago"),
+    })
+}
+
 /// Episodes the list shows: those with files and the aired ones without.
 pub fn listed(show: &Show) -> impl Iterator<Item = &Episode> {
     show.episodes.iter().filter(|e| e.aired || !e.files.is_empty())
@@ -266,6 +284,7 @@ struct Page<'a> {
     lift: f32,
 }
 
+#[inline(never)]
 pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     let Route::Show(key) = st.route.clone() else { return };
     let view = st.content;
@@ -612,6 +631,13 @@ fn episode_row(ui: &mut Ui, out: &mut Vec<Action>, pg: &Page, ep: &Episode, r: R
         ui.text(Rect::new(right - 72.0, r.y, 72.0, r.h), &human_size(f.size), &LABEL_MEDIUM.s, TEXT_3.fade(a), Align::Right);
     }
     right -= 72.0 + 12.0;
+    if ep.files.is_empty()
+        && let Some(t) = aired_label(show, n, tana_core::model::now())
+    {
+        // an aired episode without a file says when it aired, in the size column
+        ui.text(Rect::new(r.right() - 16.0 - 132.0, r.y, 132.0, r.h), &t, &LABEL_MEDIUM.s, TEXT_3.fade(a), Align::Right);
+        right -= 60.0;
+    }
     if ep.files.len() > 1 {
         let label = format!("{} files", ep.files.len());
         let b = Button::new(id("ep-files", n), &label)
@@ -682,6 +708,7 @@ pub fn demo_shelf(base: &Shelf) -> Shelf {
     show.unwatched_downloaded = 3;
     show.total_episodes = Some(12);
     if let Some(m) = &mut show.media {
+        m.next_airing = Some((9, tana_core::model::now() + 2 * 86_400));
         m.description = Some(
             "Taiki Inomata is a first-year student who spends his mornings practising badminton, and Chinatsu Kano is the senior he has quietly admired from the gym next door.<br><br>When circumstances put them under one roof, the distance between a boy chasing a goal and a girl chasing her own begins to shrink, one practice and one quiet walk home at a time. It&#039;s a slow burn."
                 .into(),
@@ -748,6 +775,21 @@ mod tests {
         let kinds: Vec<_> = s.episodes.iter().map(|e| row_kind(&s, e)).collect();
         assert_eq!(kinds, [RowKind::Watched, RowKind::Watched, RowKind::UpNext, RowKind::Normal, RowKind::Missing]);
         assert_eq!(listed(&s).count(), 5);
+    }
+
+    #[test]
+    fn aired_label_counts_back_weekly_from_the_next_airing() {
+        let mut s = show();
+        let now = 1_000_000_000;
+        let day = 86_400;
+        s.media.as_mut().unwrap().next_airing = Some((9, now + 2 * day));
+        assert_eq!(aired_label(&s, 8, now).as_deref(), Some("Aired 5 days ago"));
+        assert_eq!(aired_label(&s, 7, now).as_deref(), Some("Aired 12 days ago"));
+        assert_eq!(aired_label(&s, 9, now), None, "the next one has not aired");
+        s.media.as_mut().unwrap().next_airing = Some((9, now + 6 * day));
+        assert_eq!(aired_label(&s, 8, now).as_deref(), Some("Aired yesterday"));
+        s.media.as_mut().unwrap().next_airing = None;
+        assert_eq!(aired_label(&s, 8, now), None);
     }
 
     #[test]
