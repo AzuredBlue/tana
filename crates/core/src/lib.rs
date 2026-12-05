@@ -2,8 +2,10 @@
 //! AniList, matching, and keeping the user's progress.
 
 pub mod anilist;
+pub mod boot;
 pub mod engine;
 pub mod images;
+pub mod memory;
 pub mod players;
 pub mod watch;
 pub mod matcher;

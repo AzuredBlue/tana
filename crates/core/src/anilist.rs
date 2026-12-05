@@ -94,7 +94,6 @@ const MEDIA_FRAGMENT: &str = "fragment MediaFields on Media {
 }";
 
 pub struct AniList {
-    agent: ureq::Agent,
     governor: Mutex<Governor>,
     start: Instant,
     endpoint: String,
@@ -107,27 +106,26 @@ impl Default for AniList {
 }
 
 impl AniList {
+    /// Nothing is initialised here: no TLS, no connection. Each request builds its own agent and
+    /// drops it with the answer, so a client that syncs every few minutes keeps no TLS state
+    /// (certificate store, session buffers) in memory between requests.
     pub fn new() -> Self {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .timeout_global(Some(TIMEOUT))
-            .user_agent(user_agent())
-            // Requests are seconds to minutes apart; do not hold idle connections.
-            .max_idle_connections(0)
-            .build()
-            .into();
         Self {
-            agent,
             governor: Mutex::new(Governor::default()),
             start: Instant::now(),
             endpoint: ENDPOINT.to_string(),
         }
     }
 
-    /// The agent, so the image downloads can share the user agent and TLS setup (they do not
-    /// touch the governor: they go to the CDN, not the API).
-    pub fn agent(&self) -> &ureq::Agent {
-        &self.agent
+    fn make_agent() -> ureq::Agent {
+        ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_global(Some(TIMEOUT))
+            .user_agent(user_agent())
+            // Requests are seconds to minutes apart; do not hold idle connections.
+            .max_idle_connections(0)
+            .build()
+            .into()
     }
 
     /// The user's whole list with each entry's media, over as many chunks as it takes.
@@ -276,8 +274,8 @@ impl AniList {
     }
 
     fn send(&self, body: &str) -> std::result::Result<(u16, RateHeaders, String), String> {
-        let response = self
-            .agent
+        let agent = Self::make_agent();
+        let response = agent
             .post(&self.endpoint)
             .header("Content-Type", "application/json")
             .header("Accept", "application/json")
@@ -299,7 +297,10 @@ impl AniList {
             .limit(MAX_ANSWER_BYTES)
             .read_to_vec()
             .map_err(|e| e.to_string())?;
-        Ok((status, headers, String::from_utf8_lossy(&bytes).into_owned()))
+        // No second copy when the answer is valid UTF-8 (it always is).
+        let text = String::from_utf8(bytes)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+        Ok((status, headers, text))
     }
 }
 

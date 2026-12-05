@@ -34,6 +34,7 @@ impl LibraryWatcher {
         }
         std::thread::Builder::new()
             .name("tana-watch".into())
+            .stack_size(128 * 1024)
             .spawn(move || debounce(rx, on_change))
             .context("starting the watch thread")?;
         Ok(Self { _watcher: watcher })

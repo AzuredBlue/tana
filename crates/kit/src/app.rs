@@ -1,0 +1,775 @@
+//! Window, event loop and input: winit + softbuffer, redraw only on request.
+
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+use std::io::Write;
+use std::num::NonZeroU32;
+use std::rc::Rc;
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use softbuffer::{Context, Surface};
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalSize, PhysicalPosition};
+use winit::event::{ElementState, Ime, MouseButton as WButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{Key as WKey, NamedKey};
+use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+use winit::window::{CursorIcon, ResizeDirection, Window, WindowId};
+
+use crate::paint::{Painter, Rect};
+use crate::text::Text;
+
+static START: OnceLock<Instant> = OnceLock::new();
+
+/// Records the "ms since main" origin for TANA_TRACE_STARTUP (called by `run` if you haven't).
+pub fn mark_start() {
+    START.get_or_init(Instant::now);
+}
+
+fn trace(what: &str) {
+    if std::env::var_os("TANA_TRACE_STARTUP").is_some_and(|v| v == "1") {
+        let t = START.get().map(|s| s.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0);
+        eprintln!("[startup] {t:7.2} ms  {what}");
+    }
+}
+
+// ---- public types --------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct WindowOpts {
+    pub title: String,
+    /// Wayland app id / X11 class.
+    pub app_id: String,
+    /// Initial inner size, logical px.
+    pub size: (f64, f64),
+    pub min_size: (f64, f64),
+    /// OS decorations. Off by default: the app draws its own title bar.
+    pub decorations: bool,
+    /// Width of the invisible resize border (logical px) when there are no decorations.
+    pub resize_border: f32,
+}
+
+impl Default for WindowOpts {
+    fn default() -> Self {
+        WindowOpts {
+            title: "tana".into(),
+            app_id: "tana".into(),
+            size: (1280.0, 800.0),
+            min_size: (640.0, 400.0),
+            decorations: false,
+            resize_border: 6.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Mods {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub logo: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    /// Lower-case character, ignoring modifiers (space is `Char(' ')`).
+    Char(char),
+    Enter,
+    Escape,
+    Backspace,
+    Delete,
+    Tab,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    F(u8),
+    Other,
+}
+
+#[derive(Clone, Debug)]
+pub struct KeyEvent {
+    pub key: Key,
+    /// Text this key press produces (with modifiers applied), if any.
+    pub text: Option<String>,
+    pub mods: Mods,
+    pub repeat: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum ImeEvent {
+    Enabled,
+    /// Composition text and the cursor range (byte offsets) inside it.
+    Preedit(String, Option<(usize, usize)>),
+    Commit(String),
+    Disabled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cursor {
+    Default,
+    Pointer,
+    Text,
+    Grab,
+    NotAllowed,
+}
+
+pub enum Event<M> {
+    /// Logical size changed.
+    Resized { w: f32, h: f32 },
+    ScaleChanged(f32),
+    KeyDown(KeyEvent),
+    KeyUp(KeyEvent),
+    Ime(ImeEvent),
+    MouseMove { x: f32, y: f32 },
+    MouseLeave,
+    MouseDown { button: MouseButton, x: f32, y: f32, count: u32 },
+    MouseUp { button: MouseButton, x: f32, y: f32 },
+    /// Press and release within a few px; `count` is 2 for a double click.
+    Click { button: MouseButton, x: f32, y: f32, count: u32 },
+    /// Smoothed scroll step in logical px; positive `dy` scrolls down (content moves up).
+    Scroll { dx: f32, dy: f32 },
+    Focus(bool),
+    Timer(u64),
+    /// From `Proxy::send`.
+    User(M),
+    /// From `Proxy::wake` (e.g. an `ImageCache` result is ready).
+    Wake,
+    CloseRequested,
+}
+
+pub trait App: 'static {
+    type Msg: Send + 'static;
+    /// Called once after the window exists, before the first frame.
+    fn init(&mut self, _cx: &mut Cx<Self::Msg>) {}
+    fn event(&mut self, cx: &mut Cx<Self::Msg>, ev: Event<Self::Msg>);
+    /// Paint the whole window. Called only after `cx.request_redraw()` (or a resize/scale change).
+    fn paint(&mut self, cx: &mut Cx<Self::Msg>, p: &mut Painter);
+}
+
+// ---- proxy and timers ----------------------------------------------------------------------
+
+enum UserEvent<M> {
+    Msg(M),
+    Timer(u64),
+    Wake,
+}
+
+/// Wakes the UI from any thread.
+pub struct Proxy<M: Send + 'static> {
+    inner: Arc<Mutex<EventLoopProxy<UserEvent<M>>>>,
+}
+
+impl<M: Send + 'static> Clone for Proxy<M> {
+    fn clone(&self) -> Self {
+        Proxy { inner: self.inner.clone() }
+    }
+}
+
+impl<M: Send + 'static> Proxy<M> {
+    fn raw(&self, e: UserEvent<M>) {
+        let _ = self.inner.lock().unwrap().send_event(e);
+    }
+    /// Delivers `Event::User(m)` to the app.
+    pub fn send(&self, m: M) {
+        self.raw(UserEvent::Msg(m));
+    }
+    /// Delivers `Event::Wake`.
+    pub fn wake(&self) {
+        self.raw(UserEvent::Wake);
+    }
+    pub fn waker(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let p = self.clone();
+        Arc::new(move || p.wake())
+    }
+}
+
+fn spawn_timer_thread<M: Send + 'static>(proxy: Proxy<M>) -> Option<Sender<(Instant, u64)>> {
+    let (tx, rx) = channel::<(Instant, u64)>();
+    std::thread::Builder::new()
+        .name("kit-timer".into())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            let mut heap: BinaryHeap<Reverse<(Instant, u64)>> = BinaryHeap::new();
+            loop {
+                let now = Instant::now();
+                while let Some(Reverse((t, tok))) = heap.peek().copied() {
+                    if t > now {
+                        break;
+                    }
+                    heap.pop();
+                    proxy.raw(UserEvent::Timer(tok));
+                }
+                let got = match heap.peek() {
+                    Some(Reverse((t, _))) => match rx.recv_timeout(t.saturating_duration_since(Instant::now())) {
+                        Ok(v) => Some(v),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                        Err(_) => return,
+                    },
+                    None => match rx.recv() {
+                        Ok(v) => Some(v),
+                        Err(_) => return,
+                    },
+                };
+                if let Some(v) = got {
+                    heap.push(Reverse(v));
+                }
+            }
+        })
+        .ok()?;
+    Some(tx)
+}
+
+// ---- context -------------------------------------------------------------------------------
+
+/// Handle passed to every callback: window control, redraw requests, timers, text engine.
+pub struct Cx<M: Send + 'static> {
+    window: Rc<Window>,
+    proxy: Proxy<M>,
+    pub text: Text,
+    scale: f32,
+    size: (f32, f32),
+    redraw: bool,
+    cursor: Cursor,
+    mods: Mods,
+    mouse: (f32, f32),
+    exit: bool,
+    timer: Option<Sender<(Instant, u64)>>,
+}
+
+impl<M: Send + 'static> Cx<M> {
+    pub fn proxy(&self) -> Proxy<M> {
+        self.proxy.clone()
+    }
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+    /// Logical window size.
+    pub fn size(&self) -> (f32, f32) {
+        self.size
+    }
+    pub fn mods(&self) -> Mods {
+        self.mods
+    }
+    /// Last known mouse position (logical px).
+    pub fn mouse(&self) -> (f32, f32) {
+        self.mouse
+    }
+    pub fn request_redraw(&mut self) {
+        self.redraw = true;
+    }
+    /// Delivers `Event::Timer(token)` after `d`.
+    pub fn after(&mut self, d: Duration, token: u64) {
+        if self.timer.is_none() {
+            self.timer = spawn_timer_thread(self.proxy.clone());
+        }
+        if let Some(t) = &self.timer {
+            let _ = t.send((Instant::now() + d, token));
+        }
+    }
+    /// Cursor shown while the pointer is over the client area (re-set it on every MouseMove).
+    pub fn set_cursor(&mut self, c: Cursor) {
+        self.cursor = c;
+    }
+    pub fn drag_window(&self) {
+        let _ = self.window.drag_window();
+    }
+    pub fn minimize(&self) {
+        self.window.set_minimized(true);
+    }
+    pub fn is_maximized(&self) -> bool {
+        self.window.is_maximized()
+    }
+    pub fn toggle_maximize(&self) {
+        self.window.set_maximized(!self.window.is_maximized());
+    }
+    pub fn set_title(&self, t: &str) {
+        self.window.set_title(t);
+    }
+    pub fn exit(&mut self) {
+        self.exit = true;
+    }
+    /// Enable IME (call while a text field has focus).
+    pub fn set_ime_allowed(&self, on: bool) {
+        self.window.set_ime_allowed(on);
+    }
+    /// Where the IME candidate window should appear (logical px).
+    pub fn set_ime_area(&self, r: Rect) {
+        use winit::dpi::{LogicalPosition, LogicalSize};
+        self.window.set_ime_cursor_area(
+            LogicalPosition::new(r.x as f64, r.y as f64),
+            LogicalSize::new(r.w as f64, r.h as f64),
+        );
+    }
+}
+
+// ---- runner --------------------------------------------------------------------------------
+
+const LINE_PX: f32 = 48.0;
+const SCROLL_TAU: f32 = 0.040;
+
+struct Wheel {
+    dx: f32,
+    dy: f32,
+    last: Option<Instant>,
+    active: bool,
+}
+
+struct State<M: Send + 'static> {
+    cx: Cx<M>,
+    surface: Surface<Rc<Window>, Rc<Window>>,
+    _ctx: Context<Rc<Window>>,
+    wheel: Wheel,
+    press: Option<(f32, f32)>,
+    last_click: Option<(Instant, f32, f32, u32)>,
+    edge: Option<ResizeDirection>,
+    applied_cursor: Option<CursorIcon>,
+    painted: (u32, u32),
+    first_done: bool,
+    /// Address and byte length of the previous frame's buffer (the other softbuffer buffer).
+    prev_buf: Option<(usize, usize)>,
+}
+
+#[cfg(target_os = "linux")]
+fn release_pages((ptr, len): (usize, usize)) {
+    const PAGE: usize = 4096;
+    let start = (ptr + PAGE - 1) & !(PAGE - 1);
+    let end = (ptr + len) & !(PAGE - 1);
+    if end > start {
+        unsafe {
+            libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_DONTNEED);
+        }
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn release_pages(_: (usize, usize)) {}
+
+struct Runner<A: App> {
+    app: A,
+    opts: WindowOpts,
+    proxy: Proxy<A::Msg>,
+    st: Option<State<A::Msg>>,
+}
+
+fn cursor_icon(c: Cursor) -> CursorIcon {
+    match c {
+        Cursor::Default => CursorIcon::Default,
+        Cursor::Pointer => CursorIcon::Pointer,
+        Cursor::Text => CursorIcon::Text,
+        Cursor::Grab => CursorIcon::Grab,
+        Cursor::NotAllowed => CursorIcon::NotAllowed,
+    }
+}
+
+fn edge_cursor(d: ResizeDirection) -> CursorIcon {
+    match d {
+        ResizeDirection::North | ResizeDirection::South => CursorIcon::NsResize,
+        ResizeDirection::East | ResizeDirection::West => CursorIcon::EwResize,
+        ResizeDirection::NorthWest | ResizeDirection::SouthEast => CursorIcon::NwseResize,
+        ResizeDirection::NorthEast | ResizeDirection::SouthWest => CursorIcon::NeswResize,
+    }
+}
+
+fn edge_at(x: f32, y: f32, w: f32, h: f32, b: f32) -> Option<ResizeDirection> {
+    let (l, r, t, bt) = (x < b, x >= w - b, y < b, y >= h - b);
+    Some(match (l, r, t, bt) {
+        (true, _, true, _) => ResizeDirection::NorthWest,
+        (_, true, true, _) => ResizeDirection::NorthEast,
+        (true, _, _, true) => ResizeDirection::SouthWest,
+        (_, true, _, true) => ResizeDirection::SouthEast,
+        (true, ..) => ResizeDirection::West,
+        (_, true, ..) => ResizeDirection::East,
+        (_, _, true, _) => ResizeDirection::North,
+        (_, _, _, true) => ResizeDirection::South,
+        _ => return None,
+    })
+}
+
+fn map_button(b: WButton) -> MouseButton {
+    match b {
+        WButton::Left => MouseButton::Left,
+        WButton::Right => MouseButton::Right,
+        WButton::Middle => MouseButton::Middle,
+        _ => MouseButton::Other,
+    }
+}
+
+fn map_key(k: &WKey) -> Key {
+    match k {
+        WKey::Named(n) => match n {
+            NamedKey::Enter => Key::Enter,
+            NamedKey::Escape => Key::Escape,
+            NamedKey::Backspace => Key::Backspace,
+            NamedKey::Delete => Key::Delete,
+            NamedKey::Tab => Key::Tab,
+            NamedKey::ArrowLeft => Key::Left,
+            NamedKey::ArrowRight => Key::Right,
+            NamedKey::ArrowUp => Key::Up,
+            NamedKey::ArrowDown => Key::Down,
+            NamedKey::Home => Key::Home,
+            NamedKey::End => Key::End,
+            NamedKey::PageUp => Key::PageUp,
+            NamedKey::PageDown => Key::PageDown,
+            NamedKey::Space => Key::Char(' '),
+            NamedKey::F1 => Key::F(1),
+            NamedKey::F2 => Key::F(2),
+            NamedKey::F3 => Key::F(3),
+            NamedKey::F4 => Key::F(4),
+            NamedKey::F5 => Key::F(5),
+            NamedKey::F6 => Key::F(6),
+            NamedKey::F7 => Key::F(7),
+            NamedKey::F8 => Key::F(8),
+            NamedKey::F9 => Key::F(9),
+            NamedKey::F10 => Key::F(10),
+            NamedKey::F11 => Key::F(11),
+            NamedKey::F12 => Key::F(12),
+            _ => Key::Other,
+        },
+        WKey::Character(s) => s.chars().next().map(|c| Key::Char(c.to_lowercase().next().unwrap_or(c))).unwrap_or(Key::Other),
+        _ => Key::Other,
+    }
+}
+
+impl<A: App> Runner<A> {
+    /// Applies what an event handler asked for: cursor, redraw, exit.
+    fn flush(&mut self, el: &ActiveEventLoop) {
+        let Some(st) = self.st.as_mut() else { return };
+        let want = st.edge.map(edge_cursor).unwrap_or_else(|| cursor_icon(st.cx.cursor));
+        if st.applied_cursor != Some(want) {
+            st.applied_cursor = Some(want);
+            st.cx.window.set_cursor(want);
+        }
+        if st.cx.redraw || st.wheel.active {
+            st.cx.redraw = false;
+            st.cx.window.request_redraw();
+        }
+        if st.cx.exit {
+            el.exit();
+        }
+    }
+
+    fn dispatch(&mut self, ev: Event<A::Msg>) {
+        if let Some(st) = self.st.as_mut() {
+            self.app.event(&mut st.cx, ev);
+        }
+    }
+
+    fn redraw(&mut self) {
+        let Some(st) = self.st.as_mut() else { return };
+        let size = st.cx.window.inner_size();
+        let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
+
+        // advance smooth scrolling (events are delivered right before the frame)
+        if st.wheel.active {
+            let now = Instant::now();
+            let dt = st.wheel.last.map(|l| (now - l).as_secs_f32()).unwrap_or(0.016).clamp(0.001, 0.05);
+            let f = 1.0 - (-dt / SCROLL_TAU).exp();
+            let (mut sx, mut sy) = (st.wheel.dx * f, st.wheel.dy * f);
+            if (st.wheel.dx - sx).abs() < 0.5 && (st.wheel.dy - sy).abs() < 0.5 {
+                sx = st.wheel.dx;
+                sy = st.wheel.dy;
+                st.wheel.active = false;
+                st.wheel.last = None;
+            } else {
+                st.wheel.last = Some(now);
+            }
+            st.wheel.dx -= sx;
+            st.wheel.dy -= sy;
+            self.app.event(&mut st.cx, Event::Scroll { dx: sx, dy: sy });
+        }
+
+        st.surface.resize(w, h).ok();
+        st.painted = (size.width, size.height);
+        st.cx.redraw = false;
+        let Ok(mut buf) = st.surface.buffer_mut() else { return };
+        {
+            let mut p = Painter::new(&mut buf, size.width as usize, size.height as usize, st.cx.scale);
+            self.app.paint(&mut st.cx, &mut p);
+        }
+        // No `pre_present_notify()` on purpose: on KWin the frame callback it requests is not
+        // answered until a commit that follows the last configure ack, and while one is pending
+        // winit holds back every later redraw request (the UI freezes after the first frame).
+        // softbuffer's own back-buffer release wait paces us instead.
+        let cur = (buf.as_ptr() as usize, buf.len() * 4);
+        let _ = buf.present();
+
+        // softbuffer keeps two shm buffers and we repaint every pixel each frame, so their
+        // contents are dead once presented. When going idle, drop our page-table entries for
+        // both (the compositor has its own mapping; the data stays in the shm object) so they
+        // don't count towards our RSS. They fault back in, zero cost, on the next paint.
+        let idle = !(st.cx.redraw || st.wheel.active);
+        if idle {
+            release_pages(cur);
+            if let Some(prev) = st.prev_buf {
+                release_pages(prev);
+            }
+        }
+        st.prev_buf = Some(cur);
+
+        if !st.first_done {
+            st.first_done = true;
+            trace("first present");
+            if std::env::var_os("SPIKE_MEASURE").is_some_and(|v| v == "1") {
+                let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+                println!("FIRST_FRAME_NS={ns}");
+                let _ = std::io::stdout().flush();
+            }
+        }
+        if st.cx.redraw || st.wheel.active {
+            st.cx.redraw = false;
+            st.cx.window.request_redraw();
+        }
+    }
+}
+
+impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.st.is_some() {
+            return;
+        }
+        let o = &self.opts;
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut attrs = Window::default_attributes()
+            .with_title(o.title.clone())
+            .with_inner_size(LogicalSize::new(o.size.0, o.size.1))
+            .with_min_inner_size(LogicalSize::new(o.min_size.0, o.min_size.1))
+            .with_decorations(o.decorations);
+        #[cfg(target_os = "linux")]
+        {
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            use winit::platform::x11::WindowAttributesExtX11;
+            attrs = WindowAttributesExtWayland::with_name(attrs, o.app_id.clone(), "");
+            attrs = WindowAttributesExtX11::with_name(attrs, o.app_id.clone(), o.app_id.clone());
+        }
+        let Ok(window) = el.create_window(attrs) else {
+            el.exit();
+            return;
+        };
+        trace("window created");
+        let window = Rc::new(window);
+        let Ok(ctx) = Context::new(window.clone()) else {
+            el.exit();
+            return;
+        };
+        let Ok(surface) = Surface::new(&ctx, window.clone()) else {
+            el.exit();
+            return;
+        };
+        let scale = window.scale_factor() as f32;
+        let ps = window.inner_size();
+        let mut cx = Cx {
+            window: window.clone(),
+            proxy: self.proxy.clone(),
+            text: Text::new(scale),
+            scale,
+            size: (ps.width as f32 / scale, ps.height as f32 / scale),
+            redraw: true,
+            cursor: Cursor::Default,
+            mods: Mods::default(),
+            mouse: (-1.0, -1.0),
+            exit: false,
+            timer: None,
+        };
+        self.app.init(&mut cx);
+        self.st = Some(State {
+            cx,
+            surface,
+            _ctx: ctx,
+            wheel: Wheel { dx: 0.0, dy: 0.0, last: None, active: false },
+            press: None,
+            last_click: None,
+            edge: None,
+            applied_cursor: None,
+            painted: (0, 0),
+            first_done: false,
+            prev_buf: None,
+        });
+        self.flush(el);
+    }
+
+    fn user_event(&mut self, el: &ActiveEventLoop, ev: UserEvent<A::Msg>) {
+        self.dispatch(match ev {
+            UserEvent::Msg(m) => Event::User(m),
+            UserEvent::Timer(t) => Event::Timer(t),
+            UserEvent::Wake => Event::Wake,
+        });
+        self.flush(el);
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, ev: WindowEvent) {
+        let Some(st) = self.st.as_mut() else { return };
+        let scale = st.cx.scale;
+        match ev {
+            WindowEvent::CloseRequested => {
+                self.dispatch(Event::CloseRequested);
+                el.exit();
+            }
+            WindowEvent::RedrawRequested => {
+                self.redraw();
+                self.flush(el);
+            }
+            WindowEvent::Resized(s) => {
+                st.cx.size = (s.width as f32 / scale, s.height as f32 / scale);
+                let (w, h) = st.cx.size;
+                if (s.width, s.height) != st.painted {
+                    if st.first_done {
+                        st.cx.redraw = true;
+                    }
+                    self.dispatch(Event::Resized { w, h });
+                    self.flush(el);
+                }
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                let s = scale_factor as f32;
+                st.cx.scale = s;
+                st.cx.text.set_scale(s);
+                if st.first_done {
+                    st.cx.redraw = true;
+                }
+                self.dispatch(Event::ScaleChanged(s));
+                self.flush(el);
+            }
+            WindowEvent::Focused(f) => {
+                if !f {
+                    st.cx.mods = Mods::default();
+                }
+                self.dispatch(Event::Focus(f));
+                self.flush(el);
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                let s = m.state();
+                st.cx.mods = Mods { shift: s.shift_key(), ctrl: s.control_key(), alt: s.alt_key(), logo: s.super_key() };
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                let ke = KeyEvent {
+                    key: map_key(&event.key_without_modifiers()),
+                    text: event.text.as_ref().map(|t| t.to_string()),
+                    mods: st.cx.mods,
+                    repeat: event.repeat,
+                };
+                self.dispatch(if event.state == ElementState::Pressed { Event::KeyDown(ke) } else { Event::KeyUp(ke) });
+                self.flush(el);
+            }
+            WindowEvent::Ime(i) => {
+                self.dispatch(Event::Ime(match i {
+                    Ime::Enabled => ImeEvent::Enabled,
+                    Ime::Preedit(s, c) => ImeEvent::Preedit(s, c),
+                    Ime::Commit(s) => ImeEvent::Commit(s),
+                    Ime::Disabled => ImeEvent::Disabled,
+                }));
+                self.flush(el);
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let (x, y) = (position.x as f32 / scale, position.y as f32 / scale);
+                st.cx.mouse = (x, y);
+                let (w, h) = st.cx.size;
+                let b = if self.opts.decorations || st.cx.window.is_maximized() { 0.0 } else { self.opts.resize_border };
+                let edge = if b > 0.0 { edge_at(x, y, w, h, b) } else { None };
+                let was_edge = st.edge.is_some();
+                st.edge = edge;
+                if edge.is_some() {
+                    if !was_edge {
+                        self.dispatch(Event::MouseLeave);
+                    }
+                } else {
+                    self.dispatch(Event::MouseMove { x, y });
+                }
+                self.flush(el);
+            }
+            WindowEvent::CursorLeft { .. } => {
+                st.edge = None;
+                st.cx.mouse = (-1.0, -1.0);
+                self.dispatch(Event::MouseLeave);
+                self.flush(el);
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let (x, y) = st.cx.mouse;
+                let b = map_button(button);
+                if state == ElementState::Pressed {
+                    if let (Some(dir), MouseButton::Left) = (st.edge, b) {
+                        let _ = st.cx.window.drag_resize_window(dir);
+                        return;
+                    }
+                    let now = Instant::now();
+                    let count = match st.last_click {
+                        Some((t, lx, ly, c)) if now - t < Duration::from_millis(400) && (lx - x).abs() < 5.0 && (ly - y).abs() < 5.0 => (c + 1).min(3),
+                        _ => 1,
+                    };
+                    if b == MouseButton::Left {
+                        st.last_click = Some((now, x, y, count));
+                        st.press = Some((x, y));
+                    }
+                    self.dispatch(Event::MouseDown { button: b, x, y, count });
+                } else {
+                    self.dispatch(Event::MouseUp { button: b, x, y });
+                    let st = self.st.as_mut().unwrap();
+                    if b == MouseButton::Left {
+                        if let Some((px, py)) = st.press.take() {
+                            if (px - x).abs() < 6.0 && (py - y).abs() < 6.0 {
+                                let count = st.last_click.map(|l| l.3).unwrap_or(1);
+                                self.dispatch(Event::Click { button: b, x, y, count });
+                            }
+                        }
+                    }
+                }
+                self.flush(el);
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                match delta {
+                    MouseScrollDelta::LineDelta(x, y) => {
+                        st.wheel.dx -= x * LINE_PX;
+                        st.wheel.dy -= y * LINE_PX;
+                        st.wheel.active = true;
+                    }
+                    MouseScrollDelta::PixelDelta(PhysicalPosition { x, y }) => {
+                        let (dx, dy) = (-(x as f32) / scale, -(y as f32) / scale);
+                        self.dispatch(Event::Scroll { dx, dy });
+                    }
+                }
+                self.flush(el);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn tune_malloc() {
+    // A fixed mmap threshold stops glibc from growing it after the first big free, so large
+    // decode buffers keep being returned to the OS instead of fragmenting the heap.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
+        libc::mallopt(libc::M_ARENA_MAX, 1);
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn tune_malloc() {}
+
+/// Opens the window and runs the event loop until the app exits.
+pub fn run<A: App>(app: A, opts: WindowOpts) {
+    mark_start();
+    tune_malloc();
+    let Ok(el) = EventLoop::<UserEvent<A::Msg>>::with_user_event().build() else {
+        eprintln!("tana-kit: could not create the event loop");
+        return;
+    };
+    trace("event loop created");
+    el.set_control_flow(ControlFlow::Wait);
+    let proxy = Proxy { inner: Arc::new(Mutex::new(el.create_proxy())) };
+    let mut r = Runner { app, opts, proxy, st: None };
+    let _ = el.run_app(&mut r);
+}

@@ -9,14 +9,14 @@
 //! AniList is only asked about the user's own list: tana never searches it by itself, and without
 //! a username nothing is requested in the background.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::anilist::{AniList, AniListError};
-use crate::images;
+use crate::{boot, images, memory};
 use crate::library::{self, Shelf, ShowKey};
 use crate::model::{Cache, ListEntry, Media, PlayerChoice, Settings, UserData, now};
 use crate::players::{self, DetectedPlayer};
@@ -74,6 +74,11 @@ pub enum Command {
     DetectPlayers,
     /// The show page opened: download the banner if missing.
     WantBanner { media_id: i32 },
+    /// The cached poster width in pixels changed (a new card size or display scale). Posters
+    /// kept at another width are shrunk in place or downloaded again, in the background, and
+    /// each one announces itself with `ImageReady`; the shelf hides a poster that is too wide
+    /// until it is shrunk, so the UI never decodes more than it draws.
+    SetPosterWidth(u32),
     /// Flush saves and stop.
     Shutdown,
 }
@@ -149,6 +154,8 @@ pub struct Dirs {
     pub cache_file: PathBuf,
     pub posters_dir: PathBuf,
     pub banners_dir: PathBuf,
+    /// The last shelf, for the first frame (see [`load_boot_shelf`]).
+    pub boot_file: PathBuf,
 }
 
 impl Dirs {
@@ -159,6 +166,7 @@ impl Dirs {
             cache_file: paths::cache_file(),
             posters_dir: paths::posters_dir(),
             banners_dir: paths::banners_dir(),
+            boot_file: paths::boot_file(),
         }
     }
 
@@ -169,6 +177,7 @@ impl Dirs {
             cache_file: root.join("cache").join("cache.json"),
             posters_dir: root.join("cache").join("posters"),
             banners_dir: root.join("cache").join("banners"),
+            boot_file: root.join("cache").join("boot.json"),
         }
     }
 }
@@ -184,7 +193,7 @@ pub struct Config {
     pub api: Box<dyn AniListApi>,
     pub launcher: Launcher,
     pub fetch_image: ImageFetcher,
-    /// Width in device pixels the posters are kept at (see `images::poster_width_for_scale`).
+    /// Width in device pixels the posters are kept at (see `images::poster_width_for_card`).
     pub poster_width: u32,
     /// Watch the library folders for changes.
     pub watch: bool,
@@ -192,14 +201,15 @@ pub struct Config {
 
 impl Config {
     pub fn new(dirs: Dirs, api: Box<dyn AniListApi>) -> Self {
-        let agent = images::image_agent();
         Self {
             dirs,
             api,
-            launcher: Arc::new(|choice, file| players::launch(choice, file)),
+            launcher: Arc::new(players::launch),
+            // No shared agent: it would hold the TLS state between downloads. Each download
+            // builds its own (a connection is never reused anyway) and drops it when done.
             fetch_image: Arc::new(move |media, kind, dir, width| match kind {
-                ImageKind::Poster => images::ensure_poster(Some(&agent), media, dir, width),
-                ImageKind::Banner => images::ensure_banner(Some(&agent), media, dir),
+                ImageKind::Poster => images::ensure_poster(None, media, dir, width),
+                ImageKind::Banner => images::ensure_banner(None, media, dir),
             }),
             poster_width: images::POSTER_WIDTH,
             watch: true,
@@ -218,14 +228,32 @@ pub fn spawn(on_event: impl Fn(Event) + Send + 'static, poster_width: u32) -> En
     spawn_with(config, on_event)
 }
 
+/// The shelf as it was when the app last ran, read from `boot.json`: one file read and one
+/// parse, no folder scan, no network, no matching, no thread. Call it on the UI thread before
+/// the first frame, draw the cards, then [`spawn`] the engine; its first `Event::Shelf` (built
+/// from a real scan, `provisional == false`) replaces this one. `None` on a first run or when
+/// the file is missing or from another version. Typically 1 ms or less for tens of shows.
+pub fn load_boot_shelf(dirs: &Dirs) -> Option<Arc<Shelf>> {
+    boot::load(&dirs.boot_file).map(|b| b.shelf)
+}
+
+/// Same, with the settings the shelf was built with (library folders, language, user name), so
+/// the first frame can pick the shelf or onboarding without waiting for `Event::Settings`.
+pub fn load_boot(dirs: &Dirs) -> Option<boot::Boot> {
+    boot::load(&dirs.boot_file)
+}
+
 /// Same with injected folders, AniList backend, player launcher and image download.
 pub fn spawn_with(config: Config, on_event: impl Fn(Event) + Send + 'static) -> EngineHandle {
     let (tx, rx) = mpsc::channel();
     let handle = EngineHandle { tx: tx.clone() };
-    let result = std::thread::Builder::new().name("tana-engine".into()).spawn(move || {
-        let mut engine = Engine::new(config, Box::new(on_event), tx);
-        engine.run(rx);
-    });
+    let result = std::thread::Builder::new()
+        .name("tana-engine".into())
+        .stack_size(memory::THREAD_STACK)
+        .spawn(move || {
+            let mut engine = Engine::new(config, Box::new(on_event), tx);
+            engine.run(rx);
+        });
     if let Err(e) = result {
         log::error!("cannot start the engine thread: {e}");
     }
@@ -242,9 +270,87 @@ enum Msg {
 }
 
 struct ImageJob {
+    /// Only the id and the cover and banner URLs: a job never carries the descriptions.
     media: Media,
     kind: ImageKind,
     width: u32,
+}
+
+#[derive(Default)]
+struct ImageQueue {
+    jobs: VecDeque<ImageJob>,
+    running: bool,
+}
+
+/// Downloads and resizes images one at a time on a worker thread that exists only while there is
+/// work: with nothing queued no thread, no buffers and no TLS state stay behind (the worker
+/// hands its freed memory back to the system when it stops).
+struct ImagePool {
+    queue: Arc<Mutex<ImageQueue>>,
+    fetch: ImageFetcher,
+    tx: Sender<Msg>,
+    posters: PathBuf,
+    banners: PathBuf,
+}
+
+impl ImagePool {
+    /// Queues a job (banners go first: the user is waiting for the show page) and starts the
+    /// worker when it is not running.
+    fn push(&self, job: ImageJob) {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if job.kind == ImageKind::Banner {
+            queue.jobs.push_front(job);
+        } else {
+            queue.jobs.push_back(job);
+        }
+        if queue.running {
+            return;
+        }
+        queue.running = true;
+        drop(queue);
+        let (queue, fetch, tx) = (Arc::clone(&self.queue), Arc::clone(&self.fetch), self.tx.clone());
+        let (posters, banners) = (self.posters.clone(), self.banners.clone());
+        let spawned = std::thread::Builder::new()
+            .name("tana-images".into())
+            .stack_size(memory::THREAD_STACK)
+            .spawn(move || Self::work(&queue, &fetch, &tx, &posters, &banners));
+        if let Err(e) = spawned {
+            log::error!("cannot start the image thread: {e}");
+            let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            queue.running = false;
+            queue.jobs.clear();
+        }
+    }
+
+    fn work(queue: &Mutex<ImageQueue>, fetch: &ImageFetcher, tx: &Sender<Msg>, posters: &Path, banners: &Path) {
+        loop {
+            let job = {
+                let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
+                match queue.jobs.pop_front() {
+                    Some(job) => job,
+                    None => {
+                        queue.running = false;
+                        break;
+                    }
+                }
+            };
+            let dir = match job.kind {
+                ImageKind::Poster => posters,
+                ImageKind::Banner => banners,
+            };
+            let path = match fetch(&job.media, job.kind, dir, job.width) {
+                Ok(p) => p,
+                Err(e) => {
+                    log::warn!("image for {} failed: {e:#}", job.media.id);
+                    None
+                }
+            };
+            if tx.send(Msg::ImageDone { media_id: job.media.id, kind: job.kind, path }).is_err() {
+                break;
+            }
+        }
+        memory::release_unused();
+    }
 }
 
 /// Query text AniList searches are cached under.
@@ -343,13 +449,17 @@ struct Engine {
     shelf_dirty: bool,
     user_dirty: bool,
     cache_dirty: bool,
+    /// The shelf changed since `boot.json` was written.
+    boot_dirty: bool,
+    /// Hash of the bytes last written to `boot.json`: an unchanged shelf is not rewritten.
+    boot_hash: u64,
     /// The last scan found a library folder missing (an unmounted drive).
     scan_missed_dirs: bool,
     missing_check: bool,
     missing_tried: HashSet<i32>,
 
     // Images.
-    image_tx: Sender<ImageJob>,
+    image_pool: ImagePool,
     image_tried: HashSet<(i32, ImageKind)>,
     poster_width: u32,
     /// Posters whose file was checked against `poster_width` (the check reads the JPEG header).
@@ -371,39 +481,14 @@ impl Engine {
             cache.list_full_at = 0;
         }
 
-        // Image pool: two threads share one job queue and report back through the main channel.
-        let (image_tx, image_rx) = mpsc::channel::<ImageJob>();
-        let image_rx = Arc::new(Mutex::new(image_rx));
-        for n in 0..2 {
-            let rx = Arc::clone(&image_rx);
-            let tx = tx.clone();
-            let fetch = Arc::clone(&fetch_image);
-            let posters = dirs.posters_dir.clone();
-            let banners = dirs.banners_dir.clone();
-            let _ = std::thread::Builder::new().name(format!("tana-images-{n}")).spawn(move || {
-                loop {
-                    let job = match rx.lock() {
-                        Ok(rx) => rx.recv(),
-                        Err(_) => return,
-                    };
-                    let Ok(job) = job else { return };
-                    let dir = match job.kind {
-                        ImageKind::Poster => &posters,
-                        ImageKind::Banner => &banners,
-                    };
-                    let path = match fetch(&job.media, job.kind, dir, job.width) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            log::warn!("image for {} failed: {e:#}", job.media.id);
-                            None
-                        }
-                    };
-                    if tx.send(Msg::ImageDone { media_id: job.media.id, kind: job.kind, path }).is_err() {
-                        return;
-                    }
-                }
-            });
-        }
+        let image_pool = ImagePool {
+            queue: Arc::new(Mutex::new(ImageQueue::default())),
+            fetch: fetch_image,
+            tx: tx.clone(),
+            posters: dirs.posters_dir.clone(),
+            banners: dirs.banners_dir.clone(),
+        };
+        let poster_width = images::clamp_poster_width(poster_width);
 
         let status = SyncStatus {
             last_synced: Some(cache.list_synced_at).filter(|&t| t > 0),
@@ -437,10 +522,12 @@ impl Engine {
             shelf_dirty: false,
             user_dirty: false,
             cache_dirty: false,
+            boot_dirty: false,
+            boot_hash: 0,
             scan_missed_dirs: false,
             missing_check: false,
             missing_tried: HashSet::new(),
-            image_tx,
+            image_pool,
             image_tried: HashSet::new(),
             poster_width,
             poster_ok: HashSet::new(),
@@ -462,14 +549,16 @@ impl Engine {
     // ---- loop ----
 
     fn run(&mut self, rx: Receiver<Msg>) {
-        // The first shelf comes from the cache and the folders only: no network yet.
-        self.start_watcher();
+        // The first shelf comes from the cache and the folders only: no network yet, and the
+        // watcher (which walks every folder to add its watches) starts after it.
         self.rescan_folders();
         // The status first: the UI picks onboarding or shelf from both once it has the settings.
         self.emit_status();
         self.emit(Event::Settings(self.user.settings.clone()));
         self.emit_shelf();
+        self.start_watcher();
         self.reschedule_sync();
+        memory::release_unused();
 
         loop {
             let message = match self.next_due() {
@@ -497,6 +586,8 @@ impl Engine {
                 Err(RecvTimeoutError::Disconnected) => break,
             }
             self.tick();
+            // The engine sleeps next: hand back what the scan, the parse or the sync freed.
+            memory::release_unused();
         }
         self.save(true);
     }
@@ -656,6 +747,15 @@ impl Engine {
                 self.emit(Event::Players(found));
             }
             Command::WantBanner { media_id } => self.want_banner(media_id),
+            Command::SetPosterWidth(width) => {
+                let width = images::clamp_poster_width(width);
+                if width != self.poster_width {
+                    self.poster_width = width;
+                    self.poster_ok.clear();
+                    self.image_tried.retain(|&(_, kind)| kind != ImageKind::Poster);
+                    self.shelf_dirty = true;
+                }
+            }
         }
         false
     }
@@ -683,7 +783,7 @@ impl Engine {
                 if let Some(waiter) = waiter {
                     // If tana quits first the send fails and nothing is recorded.
                     let (tx, key) = (self.tx.clone(), key.clone());
-                    let spawned = std::thread::Builder::new().name("tana-player".into()).spawn(move || {
+                    let spawned = std::thread::Builder::new().name("tana-player".into()).stack_size(64 * 1024).spawn(move || {
                         let elapsed = waiter();
                         let _ = tx.send(Msg::Cmd(Command::PlayerClosed { key, episode: ep, elapsed }));
                     });
@@ -1151,7 +1251,15 @@ impl Engine {
             ImageKind::Banner => self.image_path(media.id, kind).is_some(),
         };
         if !done && self.image_tried.insert((media.id, kind)) {
-            let _ = self.image_tx.send(ImageJob { media: media.clone(), kind, width: self.poster_width });
+            // The job needs the id and the URLs, not the description and genres.
+            let slim = Media {
+                id: media.id,
+                cover_url: media.cover_url.clone(),
+                cover_large: media.cover_large.clone(),
+                banner_url: media.banner_url.clone(),
+                ..Media::default()
+            };
+            self.image_pool.push(ImageJob { media: slim, kind, width: self.poster_width });
         }
     }
 
@@ -1191,12 +1299,15 @@ impl Engine {
                 show.banner = self.image_path(media.id, ImageKind::Banner);
             }
         }
-        let wanted: Vec<Media> = shelf.shows.iter().filter_map(|s| s.media.clone()).collect();
         self.shelf = Arc::new(shelf);
         self.shelf_dirty = false;
         self.last_emit = Some(Instant::now());
+        self.boot_dirty = true;
+        self.save_at.get_or_insert(Instant::now() + SAVE_DELAY);
         self.emit(Event::Shelf(Arc::clone(&self.shelf)));
-        for media in &wanted {
+        // Only the id and URLs are needed, and the shelf is shared: no copy of the media.
+        let shelf = Arc::clone(&self.shelf);
+        for media in shelf.shows.iter().filter_map(|s| s.media.as_ref()) {
             self.queue_image(media, ImageKind::Poster);
         }
     }
@@ -1218,6 +1329,20 @@ impl Engine {
                 log::error!("saving cache.json: {e:#}");
             }
             self.cache_dirty = false;
+        }
+        if self.boot_dirty {
+            self.boot_dirty = false;
+            if let Some(bytes) = boot::encode(&self.shelf, &self.user.settings) {
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                std::hash::Hash::hash(&bytes, &mut hasher);
+                let hash = std::hash::Hasher::finish(&hasher);
+                if hash != self.boot_hash {
+                    match boot::write(&self.dirs.boot_file, &bytes) {
+                        Ok(()) => self.boot_hash = hash,
+                        Err(e) => log::warn!("saving boot.json: {e}"),
+                    }
+                }
+            }
         }
     }
 }
@@ -1373,6 +1498,88 @@ mod tests {
         assert_eq!(shelf.shows.len(), 1);
         assert_eq!(shelf.unlinked_folders.len(), 1);
         assert_eq!(h.searches(), 0);
+    }
+
+    #[test]
+    fn the_boot_shelf_is_saved_and_loads_without_a_scan() {
+        let h = Harness::start("me", &[("Seasonal/Frieren", FRIEREN.1)], frieren_fake());
+        let live = h.wait_shelf(|s| s.shows.iter().any(|s| s.key == ShowKey::Media(10)));
+        let dirs = Dirs::under(&h._tmp.0);
+        // Written about a second after the shelf changed.
+        let end = Instant::now() + Duration::from_secs(5);
+        while !dirs.boot_file.exists() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let boot = load_boot(&dirs).expect("boot.json");
+        assert!(boot.shelf.provisional);
+        assert_eq!(boot.settings.anilist_user, "me");
+        let show = boot.shelf.shows.iter().find(|s| s.key == ShowKey::Media(10)).expect("Frieren on the boot shelf");
+        assert_eq!((show.title.as_str(), show.category.as_str()), ("Frieren", "Seasonal"));
+        assert!(show.episodes.is_empty() && show.folder.as_ref().is_some_and(|f| f.files.is_empty()));
+        assert_eq!(load_boot_shelf(&dirs).map(|s| s.shows.len()), Some(boot.shelf.shows.len()));
+        // The live shelf is not provisional and still has its files.
+        assert!(!live.provisional);
+        assert!(live.shows.iter().any(|s| !s.episodes.is_empty()));
+    }
+
+    #[test]
+    fn shows_carry_the_category_folder() {
+        let h = Harness::start(
+            "",
+            &[
+                ("Seasonal/Frieren", FRIEREN.1),
+                ("Movies/Garden", "[RAI] The Garden of Words (BDRip 1080p) [19F46A7A].mkv"),
+                UNKNOWN,
+            ],
+            Fake::default(),
+        );
+        let shelf = h.wait_shelf(|_| true);
+        let cat = |t: &str| shelf.shows.iter().find(|s| s.title.contains(t)).unwrap().category.clone();
+        assert_eq!(cat("Frieren"), "Seasonal");
+        assert_eq!(cat("Garden"), "Movies");
+        assert_eq!(cat("Unknown Thing"), "");
+    }
+
+    #[test]
+    fn the_poster_width_can_change_while_running() {
+        let tmp = TempDir::new();
+        let lib = tmp.0.join("lib").join("Frieren");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(lib.join(FRIEREN.1), b"abc").unwrap();
+        let dirs = Dirs::under(&tmp.0);
+        let mut data = UserData::default();
+        data.settings.library_dirs = vec![tmp.0.join("lib")];
+        data.settings.anilist_user = "me".into();
+        store::save_user_to(&dirs.user_file, &data).unwrap();
+        let fake = frieren_fake();
+        fake.state.lock().unwrap().media.get_mut(&10).unwrap().cover_url = Some("https://example.invalid/c.jpg".into());
+        let widths = Arc::new(Mutex::new(Vec::new()));
+        let (tx, rx) = mpsc::channel();
+        let mut config = Config::new(dirs, Box::new(fake));
+        config.watch = false;
+        config.poster_width = 300;
+        let seen = Arc::clone(&widths);
+        config.fetch_image = Arc::new(move |_, kind, _, width| {
+            if kind == ImageKind::Poster {
+                seen.lock().unwrap().push(width);
+            }
+            Ok(None)
+        });
+        let handle = spawn_with(config, move |e| {
+            let _ = tx.send(e);
+        });
+        let wait_for = |width: u32| {
+            let end = Instant::now() + Duration::from_secs(10);
+            while !widths.lock().unwrap().contains(&width) {
+                assert!(Instant::now() < end, "no poster job at {width}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait_for(300);
+        handle.send(Command::SetPosterWidth(200));
+        wait_for(200);
+        handle.send(Command::Shutdown);
+        drop(rx);
     }
 
     #[test]

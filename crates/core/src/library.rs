@@ -8,6 +8,8 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use crate::matcher::{CONFIDENT, TitleKey,best_match, is_season_only, score_media, title_key};
 use crate::model::{Cache, FolderLink, ListEntry, ListStatus, LocalProgress, Media, Settings, UserData};
 use crate::scan::{CandidateDir, FolderScan, VideoFile, dir_key};
@@ -131,10 +133,12 @@ pub fn match_locally(scans: &[FolderScan], cache: &Cache, user: &mut UserData) {
         // What the list does not hold is not linked (a manual link is never touched).
         for scan in scans {
             let key = link_key(&scan.path);
-            if let Some(link) = user.links.get_mut(&key) {
-                if !link.manual && link.media_id.is_some() && !won.contains(&key) {
-                    link.media_id = None;
-                }
+            if let Some(link) = user.links.get_mut(&key)
+                && !link.manual
+                && link.media_id.is_some()
+                && !won.contains(&key)
+            {
+                link.media_id = None;
             }
         }
     }
@@ -303,7 +307,7 @@ pub fn set_progress(user: &mut UserData, key: &ShowKey, episode: u32, now: i64) 
 // The shelf
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ShowKey {
     Media(i32),
     Folder(PathBuf),
@@ -319,14 +323,14 @@ impl ShowKey {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProgressSource {
     Local,
     AniList,
     None,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Episode {
     /// AniList's number (the offset applied).
     pub number: u32,
@@ -335,7 +339,7 @@ pub struct Episode {
     pub aired: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Show {
     pub key: ShowKey,
     pub title: String,
@@ -362,9 +366,33 @@ pub struct Show {
     pub poster: Option<PathBuf>,
     /// `<banners_dir>/<id>.jpg` when downloaded. Filled by the engine.
     pub banner: Option<PathBuf>,
+    /// The folder between the library root and the show ("Seasonal", "Movies", "Series"), the
+    /// first level only; empty when the show sits directly in a library folder or has no folder.
+    pub category: String,
 }
 
 impl Show {
+    /// The show as saved for the boot shelf: what a card draws, without the file lists and the
+    /// long texts.
+    pub(crate) fn for_boot(&self) -> Show {
+        let mut show = self.clone();
+        show.episodes = Vec::new();
+        show.extras = Vec::new();
+        if let Some(folder) = &mut show.folder {
+            folder.files = Vec::new();
+        }
+        if let Some(media) = &mut show.media {
+            media.description = None;
+            media.synonyms = Vec::new();
+            media.genres = Vec::new();
+            media.site_url = None;
+            media.cover_url = None;
+            media.cover_large = None;
+            media.banner_url = None;
+        }
+        show
+    }
+
     /// On the AniList Watching list but with no folder.
     pub fn is_greyed(&self) -> bool {
         self.folder.is_none() && self.list_status.is_some_and(ListStatus::is_watching)
@@ -398,6 +426,10 @@ pub struct Shelf {
     /// shelf, and the engine looks again when the window regains focus. Filled by the engine.
     pub missing_dirs: Vec<PathBuf>,
     pub built_at: i64,
+    /// Loaded from the boot file (`engine::load_boot_shelf`), not built from a scan yet: cards
+    /// are complete, but `episodes`, `extras`, `folder.files` and the long texts are empty, so
+    /// do not offer play or the show page until a snapshot with `provisional == false` arrives.
+    pub provisional: bool,
 }
 
 /// The sections of the one shelf, in the order they are shown.
@@ -558,7 +590,7 @@ pub fn build_shelf(scans: &[FolderScan], cache: &Cache, user: &UserData, now: i6
         }
     }
 
-    Shelf { shows, unlinked_folders, missing_dirs: Vec::new(), built_at: now }
+    Shelf { shows, unlinked_folders, missing_dirs: Vec::new(), built_at: now, provisional: false }
 }
 
 fn make_show(
@@ -683,6 +715,7 @@ fn make_show(
         last_watched_at: local.map_or(0, |l| l.at).max(entry.map_or(0, |e| e.updated_at)),
         poster: None,
         banner: None,
+        category: folder.map(|f| f.category.clone()).unwrap_or_default(),
     }
 }
 
@@ -725,6 +758,7 @@ mod tests {
             name: name.into(),
             modified: files.iter().map(|f| f.modified).max().unwrap_or(0),
             files,
+            category: String::new(),
         }
     }
 

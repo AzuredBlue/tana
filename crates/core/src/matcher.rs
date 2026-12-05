@@ -6,7 +6,7 @@
 
 use std::sync::LazyLock;
 
-use regex::Regex;
+use regex_lite::Regex;
 
 use crate::model::Media;
 
@@ -75,7 +75,7 @@ pub fn simplify(s: &str) -> String {
 fn strip_title(title: &str) -> (String, Option<u32>, Option<i32>) {
     let mut year = None;
     let without_year = YEAR
-        .replace_all(title, |caps: &regex::Captures| {
+        .replace_all(title, |caps: &regex_lite::Captures| {
             year = caps
                 .get(1)
                 .or(caps.get(2))
@@ -87,7 +87,7 @@ fn strip_title(title: &str) -> (String, Option<u32>, Option<i32>) {
     let without_year = SEASON_RANGE.replace_all(&without_year, " ").into_owned();
     let mut season = None;
     let without_season = SEASON
-        .replace_all(&without_year, |caps: &regex::Captures| {
+        .replace_all(&without_year, |caps: &regex_lite::Captures| {
             let found = (1..=4)
                 .find_map(|i| caps.get(i).and_then(|m| m.as_str().parse().ok()))
                 .or_else(|| caps.get(5).and_then(|m| roman(m.as_str())))
@@ -213,10 +213,12 @@ pub fn best_match<'a>(
         return None;
     }
     // Two different shows that fit equally well: let the user decide.
-    if let Some(&(second, second_score)) = scored.get(1) {
-        if second.id != best.id && score - second_score < 0.02 && score < 1.0 {
-            return None;
-        }
+    if let Some(&(second, second_score)) = scored.get(1)
+        && second.id != best.id
+        && score - second_score < 0.02
+        && score < 1.0
+    {
+        return None;
     }
     Some((best, score))
 }

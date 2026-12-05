@@ -8,12 +8,14 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use serde::{Deserialize, Serialize};
+
 use crate::parse::{ParsedName, is_video, parse_file_name};
 
 /// How deep below a show folder videos are looked for.
 const MAX_DEPTH: usize = 4;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VideoFile {
     pub path: PathBuf,
     pub file_name: String,
@@ -25,7 +27,7 @@ pub struct VideoFile {
     pub in_subfolder: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FolderScan {
     /// The real folder: what links are keyed by.
     pub path: PathBuf,
@@ -35,6 +37,20 @@ pub struct FolderScan {
     pub files: Vec<VideoFile>,
     /// Newest file's modified time, epoch seconds.
     pub modified: i64,
+    /// The first folder between the library root and the show: `Seasonal` for
+    /// `Anime/Seasonal/<show>`, `Series` for `Anime/Series/<pack>/<Season 2>`. Empty when the
+    /// show sits directly in the root. See [`category_of`].
+    pub category: String,
+}
+
+/// The category of a show found under `root`: the first folder name between the root and the
+/// show's own folder (or, for a film file, the folder holding it), "" when there is none.
+pub fn category_of(root: &Path, show: &Path) -> String {
+    let Ok(rel) = show.strip_prefix(root) else { return String::new() };
+    let mut parts = rel.components();
+    // The last component is the show itself.
+    let (Some(first), Some(_)) = (parts.next(), parts.next()) else { return String::new() };
+    first.as_os_str().to_string_lossy().into_owned()
 }
 
 impl FolderScan {
@@ -124,7 +140,7 @@ fn sort_files(files: &mut [VideoFile]) {
 fn make_scan(path: PathBuf, name: String, mut files: Vec<VideoFile>) -> FolderScan {
     sort_files(&mut files);
     let modified = files.iter().map(|f| f.modified).max().unwrap_or(0);
-    FolderScan { path, name, files, modified }
+    FolderScan { path, name, files, modified, category: String::new() }
 }
 
 /// How many folders deep a library is searched for shows (a category, a pack, a season).
@@ -147,6 +163,9 @@ pub fn scan_library(roots: &[PathBuf]) -> Vec<FolderScan> {
         found.extend(loose.into_iter().map(film_scan));
         for child in subdirs(root) {
             scan_dir(&child, name_of(&child), 1, &mut found);
+        }
+        for scan in &mut found {
+            scan.category = category_of(root, &scan.path);
         }
         found.sort_by(|a, b| a.path.cmp(&b.path));
         out.extend(found);
@@ -407,6 +426,37 @@ mod tests {
         assert_eq!(scans[0].path, s2);
         assert_eq!(scans[0].files.iter().filter(|f| !f.in_subfolder).count(), 2);
         assert!(scans[0].name.ends_with("Fire Force S02 1080p Dual Audio BDRip 10 bits DD x265-EMBER"));
+    }
+
+    #[test]
+    fn category_is_the_first_folder_between_the_root_and_the_show() {
+        let dir = TempDir::new();
+        let root = dir.0.join("Anime");
+        touch(&root.join("Seasonal").join("Aoashi Season 2").join("[SubsPlease] Ao Ashi S2 - 01 (1080p) [6DCF3E95].mkv"), 1);
+        touch(&root.join("Seasonal").join("Blue Box Season 2").join("Blue.Box.S02E01.1080p.NF.WEB-DL.mkv"), 1);
+        touch(&root.join("Movies").join("[RAI] The Garden of Words (BDRip 1080p Hi10 FLAC) [19F46A7A].mkv"), 5);
+        touch(&root.join("Movies").join("[Okay-Subs] The Boy and the Heron (2023) (UHD BD 1108p) [CC33DF8A].mkv"), 6);
+        let s2 = root.join("Series").join("Fire Force S01-S02 1080p Dual Audio BDRip").join("Fire Force S02 1080p BDRip");
+        touch(&s2.join("Fire Force S02E01 1080p.mkv"), 1);
+        touch(&root.join("Series").join("Frieren").join("Frieren - 01.mkv"), 1);
+        touch(&root.join("Grand Blue Dreaming Season 3").join("Grand Blue - 01.mkv"), 1);
+        touch(&root.join("Your Name (2016) [1080p].mkv"), 9);
+        let scans = scan_library(&[root.clone()]);
+        let cat = |needle: &str| {
+            let s = scans.iter().find(|s| s.name.contains(needle)).unwrap_or_else(|| panic!("no {needle}"));
+            s.category.clone()
+        };
+        assert_eq!(cat("Aoashi"), "Seasonal");
+        assert_eq!(cat("Blue Box"), "Seasonal");
+        assert_eq!(cat("Garden of Words"), "Movies");
+        assert_eq!(cat("Boy and the Heron"), "Movies");
+        assert_eq!(cat("Fire Force S02"), "Series");
+        assert_eq!(cat("Frieren"), "Series");
+        assert_eq!(cat("Grand Blue"), "");
+        assert_eq!(cat("Your Name"), "");
+        assert_eq!(category_of(&root, &root.join("Show")), "");
+        assert_eq!(category_of(&root, &root.join("A").join("B").join("C")), "A");
+        assert_eq!(category_of(&root, Path::new("/elsewhere/Show")), "");
     }
 
     #[test]

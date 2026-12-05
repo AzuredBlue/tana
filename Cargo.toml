@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+# legacy/gpui-app is the old GPUI front end, kept only for reference until the new one has parity.
+members = ["crates/core", "crates/kit", "crates/app"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,32 +11,31 @@ publish = false
 
 [workspace.dependencies]
 tana-core = { path = "crates/core" }
-gpui = "0.2.2"
+tana-kit = { path = "crates/kit" }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.154"
 ureq = { version = "3.5.2", default-features = false, features = ["rustls", "json"] }
-regex = "1.12.2"
 strsim = "0.11"
 dirs = "6"
-image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 notify = "8"
 log = "0.4"
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 anyhow = "1"
+regex-lite = "0.1"
+zune-jpeg = "0.5.15"
+zune-core = "0.5.3"
+jpeg-encoder = "0.7"
+zune-png = "0.5"
+libc = "0.2"
 
-# gpui 0.2.2 pulls xattr 0.2.3 (via its http client), which reads `libc::ENOATTR`; recent libc
-# no longer exports it on Linux. The vendored copy uses ENODATA there, which is the same value.
-[patch.crates-io]
-xattr = { path = "vendor/xattr" }
-
+# Measured 2026-12-05 (spike): opt-level 3 + fat LTO launched in 30 ms against 56 ms for "s",
+# for 0.4 MB more binary. Launch time and memory outrank binary size.
 [profile.release]
 strip = true
-lto = "thin"
-codegen-units = 4
+lto = "fat"
+codegen-units = 1
 panic = "abort"
-opt-level = "s"
+opt-level = 3
 
-# The UI framework is large; optimise dependencies even in debug builds so the
-# app is usable while developing.
 [profile.dev.package."*"]
 opt-level = 2

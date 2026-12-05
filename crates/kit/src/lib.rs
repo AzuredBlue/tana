@@ -1,0 +1,20 @@
+//! tana-kit: a tiny CPU-rendered UI toolkit (winit + softbuffer + ab_glyph + zune-jpeg).
+//!
+//! Logical-pixel API over a physical-pixel buffer. Immediate mode: the app paints everything on
+//! `App::paint`, registers hit rectangles while painting, and asks for a redraw when state
+//! changes. Nothing runs (no timers, no polling) while idle.
+
+pub mod app;
+pub mod clipboard;
+pub mod icons;
+pub mod image;
+pub mod paint;
+pub mod text;
+pub mod widgets;
+
+pub use app::{App, Cursor, Cx, Event, ImeEvent, Key, KeyEvent, Mods, MouseButton, Proxy, WindowOpts, run};
+pub use icons::{Icon, Mask, icon};
+pub use image::{Image, ImageCache, Source};
+pub use paint::{Color, Painter, Rect, resize_cover};
+pub use text::{Text, TextStyle, Weight};
+pub use widgets::{FieldAction, FieldStyle, Hits, Id, Scroll, TextField, Tooltip, TooltipStyle};

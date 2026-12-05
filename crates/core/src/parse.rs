@@ -8,7 +8,7 @@
 use std::path::Path;
 use std::sync::LazyLock;
 
-use regex::Regex;
+use regex_lite::Regex;
 
 pub const VIDEO_EXTENSIONS: &[&str] = &[
     "mkv", "mp4", "m4v", "avi", "webm", "mov", "ts", "m2ts", "wmv", "flv", "ogm",
@@ -20,7 +20,7 @@ pub fn is_video(path: &Path) -> bool {
         .is_some_and(|ext| VIDEO_EXTENSIONS.iter().any(|v| v.eq_ignore_ascii_case(ext)))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct ParsedName {
     /// The show's name as the file spells it, cleaned of groups, tags and separators.
     pub title: String,
@@ -172,7 +172,7 @@ fn parse_stem(stem: &str, version: u32) -> ParsedName {
     let stem = TECH_DIGITS.replace_all(stem, " ");
     let mut text = BRACKETS.replace_all(&stem, " ").into_owned();
     text = PARENS
-        .replace_all(&text, |caps: &regex::Captures| {
+        .replace_all(&text, |caps: &regex_lite::Captures| {
             let inner = caps[1].trim();
             if inner.len() == 4 && inner.chars().all(|c| c.is_ascii_digit()) {
                 format!(" ({inner}) ")
@@ -215,7 +215,7 @@ fn parse_stem(stem: &str, version: u32) -> ParsedName {
         title_end = Some(caps.get(0).unwrap().start());
     } else {
         // A bare number: the last one that is not a resolution, codec, year or season.
-        let cleaned = NOISE.replace_all(&spaced, |caps: &regex::Captures| " ".repeat(caps[0].len()));
+        let cleaned = NOISE.replace_all(&spaced, |caps: &regex_lite::Captures| " ".repeat(caps[0].len()));
         let mut best: Option<(usize, u32, u32)> = None;
         for caps in BARE_NUM.captures_iter(&cleaned) {
             let m = caps.get(1).unwrap();
@@ -268,14 +268,14 @@ fn parse_stem(stem: &str, version: u32) -> ParsedName {
     let raw_title = NOISE.replace_all(raw_title, " ");
     let mut title = collapse_spaces(raw_title.trim_matches(|c: char| c == '-' || c.is_whitespace()));
 
-    if parsed.season.is_none() {
-        if let Some(caps) = SEASON_IN_TITLE.captures(&title) {
-            parsed.season = caps
-                .get(1)
-                .or(caps.get(2))
-                .or(caps.get(3))
-                .and_then(|m| m.as_str().parse().ok());
-        }
+    if parsed.season.is_none()
+        && let Some(caps) = SEASON_IN_TITLE.captures(&title)
+    {
+        parsed.season = caps
+            .get(1)
+            .or(caps.get(2))
+            .or(caps.get(3))
+            .and_then(|m| m.as_str().parse().ok());
     }
     // Drop a trailing " -" left behind.
     while title.ends_with(" -") || title.ends_with('-') {

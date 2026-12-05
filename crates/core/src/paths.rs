@@ -34,6 +34,11 @@ pub fn cache_file() -> PathBuf {
     cache_dir().join("cache.json")
 }
 
+/// `boot.json`: the last shelf, for a first frame before any scan (see `boot.rs`).
+pub fn boot_file() -> PathBuf {
+    cache_dir().join("boot.json")
+}
+
 /// Creates every folder tana writes to.
 pub fn ensure_dirs() -> std::io::Result<()> {
     for dir in [config_dir(), cache_dir(), posters_dir(), banners_dir()] {

@@ -158,7 +158,7 @@ fn spawn_detached(mut cmd: Command) -> Result<()> {
     }
     let mut child = cmd.spawn()?;
     // Reap it when it exits, so no zombie remains on Unix.
-    std::thread::spawn(move || {
+    let _ = std::thread::Builder::new().name("tana-reap".into()).stack_size(64 * 1024).spawn(move || {
         let _ = child.wait();
     });
     Ok(())
