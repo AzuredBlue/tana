@@ -390,6 +390,15 @@ impl<'a> Painter<'a> {
         self.blit_a8(x, y, m.w as usize, m.h as usize, m.data, c);
     }
 
+    /// Like `draw_mask`, mirrored left to right.
+    pub fn draw_mask_flipped(&mut self, m: &Mask, dst: Rect, c: Color) {
+        let flipped: Vec<u8> = m.data.chunks(m.w as usize).flat_map(|row| row.iter().rev().copied()).collect();
+        let d = self.phys(dst);
+        let x = d.x0 + ((d.x1 - d.x0) - m.w as i32).div_euclid(2);
+        let y = d.y0 + ((d.y1 - d.y0) - m.h as i32).div_euclid(2);
+        self.blit_a8(x, y, m.w as usize, m.h as usize, &flipped, c);
+    }
+
     /// Blends an A8 coverage bitmap at physical position (x, y).
     pub(crate) fn blit_a8(&mut self, x: i32, y: i32, w: usize, h: usize, data: &[u8], c: Color) {
         let vis = IRect { x0: x, y0: y, x1: x + w as i32, y1: y + h as i32 }.intersect(self.clip);

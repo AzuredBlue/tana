@@ -1,0 +1,194 @@
+//! Libraries and the home rows, derived once per shelf.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use tana_core::library::{Shelf, Show};
+use tana_core::model::{ListStatus, Settings};
+
+const MAX_PER_ROW: usize = 20;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Library {
+    pub name: String,
+    pub count: usize,
+    pub movies: bool,
+}
+
+pub struct HomeRow {
+    /// Stable per row kind, so a row keeps its scroll position across shelf updates.
+    pub key: u32,
+    pub title: String,
+    pub shows: Vec<usize>,
+    /// The library the "See all" link opens.
+    pub see_all: Option<String>,
+}
+
+/// The library each show belongs to (index into the list), for shows with a folder.
+pub fn libraries(shelf: &Shelf, settings: &Settings) -> (Vec<Library>, Vec<Option<usize>>) {
+    let roots = &settings.library_dirs;
+    // Root names that more than one root shares get their parent folder added.
+    let mut by_name: HashMap<String, usize> = HashMap::new();
+    for r in roots {
+        *by_name.entry(root_name(r)).or_default() += 1;
+    }
+    // (name, lowercase key, root index of the first show, movie-ish counters)
+    let mut libs: Vec<(String, usize, usize, usize)> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut assign = vec![None; shelf.shows.len()];
+    for (si, show) in shelf.shows.iter().enumerate() {
+        let Some(folder) = &show.folder else { continue };
+        let root = roots.iter().position(|r| folder.path.starts_with(r));
+        let name = if !show.category.is_empty() {
+            show.category.clone()
+        } else if let Some(ri) = root {
+            let n = root_name(&roots[ri]);
+            if by_name[&n] > 1 { format!("{n} ({})", parent_name(&roots[ri])) } else { n }
+        } else {
+            "Library".to_string()
+        };
+        let li = *index.entry(name.to_lowercase()).or_insert_with(|| {
+            libs.push((name, root.unwrap_or(usize::MAX), 0, 0));
+            libs.len() - 1
+        });
+        let l = &mut libs[li];
+        l.1 = l.1.min(root.unwrap_or(usize::MAX));
+        l.2 += 1;
+        if show.media.as_ref().is_some_and(|m| m.format.as_deref() == Some("MOVIE")) {
+            l.3 += 1;
+        }
+        assign[si] = Some(li);
+    }
+    let is_movie_name = |n: &str| matches!(n.to_lowercase().as_str(), "movies" | "movie" | "films" | "peliculas" | "filme");
+    let mut order: Vec<usize> = (0..libs.len()).collect();
+    order.sort_by_key(|&i| {
+        let (n, root, count, movies) = &libs[i];
+        (is_movie_name(n) || (*count > 0 && count == movies), *root, n.to_lowercase())
+    });
+    let mut new_index = vec![0; libs.len()];
+    let out = order
+        .iter()
+        .enumerate()
+        .map(|(pos, &i)| {
+            new_index[i] = pos;
+            let (n, _, count, movies) = &libs[i];
+            Library { name: n.clone(), count: *count, movies: is_movie_name(n) || (*count > 0 && count == movies) }
+        })
+        .collect();
+    for a in assign.iter_mut().flatten() {
+        *a = new_index[*a];
+    }
+    (out, assign)
+}
+
+fn root_name(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string_lossy().into_owned())
+}
+
+fn parent_name(p: &Path) -> String {
+    p.parent().map(root_name).unwrap_or_default()
+}
+
+/// Next up, Ready to start, Recently added per library, On your list not downloaded.
+pub fn home_rows(shelf: &Shelf, libs: &[Library], assign: &[Option<usize>]) -> Vec<HomeRow> {
+    let shows = &shelf.shows;
+    let with_folder = |s: &Show| s.folder.is_some();
+    let cap = |mut v: Vec<usize>| {
+        v.truncate(MAX_PER_ROW);
+        v
+    };
+    let mut rows = Vec::new();
+
+    let mut next: Vec<usize> =
+        (0..shows.len()).filter(|&i| with_folder(&shows[i]) && shows[i].progress > 0 && shows[i].next_episode.is_some()).collect();
+    next.sort_by_key(|&i| std::cmp::Reverse(shows[i].last_watched_at));
+    rows.push(HomeRow { key: 1, title: "Next up".into(), shows: cap(next), see_all: None });
+
+    let mut ready: Vec<usize> = (0..shows.len())
+        .filter(|&i| {
+            let s = &shows[i];
+            with_folder(s)
+                && s.progress == 0
+                && (s.next_episode.is_some() || s.unwatched_downloaded > 0)
+                && !matches!(s.list_status, Some(ListStatus::Completed | ListStatus::Dropped | ListStatus::Paused))
+        })
+        .collect();
+    ready.sort_by_key(|&i| std::cmp::Reverse(shows[i].last_file_at));
+    rows.push(HomeRow { key: 2, title: "Ready to start".into(), shows: cap(ready), see_all: None });
+
+    for (li, lib) in libs.iter().enumerate() {
+        let mut v: Vec<usize> = (0..shows.len()).filter(|&i| assign[i] == Some(li)).collect();
+        v.sort_by_key(|&i| std::cmp::Reverse(shows[i].last_file_at));
+        let title = if libs.len() > 1 { format!("Recently added in {}", lib.name) } else { "Recently added".to_string() };
+        rows.push(HomeRow { key: 100 + li as u32, title, shows: cap(v), see_all: Some(lib.name.clone()) });
+    }
+
+    let greyed: Vec<usize> = (0..shows.len()).filter(|&i| shows[i].is_greyed()).collect();
+    rows.push(HomeRow { key: 3, title: "On your list, not downloaded".into(), shows: cap(greyed), see_all: None });
+
+    rows.retain(|r| !r.shows.is_empty());
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tana_core::library::{ProgressSource, ShowKey};
+    use tana_core::model::Media;
+    use tana_core::scan::FolderScan;
+
+    fn show(root: &str, category: &str, name: &str, movie: bool) -> Show {
+        Show {
+            key: ShowKey::Folder(format!("{root}/{category}/{name}").into()),
+            title: name.into(),
+            media: movie.then(|| Media { format: Some("MOVIE".into()), ..Default::default() }),
+            folder: Some(FolderScan {
+                path: format!("{root}/{category}/{name}").into(),
+                name: name.into(),
+                files: Vec::new(),
+                modified: 0,
+                category: category.into(),
+            }),
+            list_status: None,
+            episodes: Vec::new(),
+            extras: Vec::new(),
+            offset: 0,
+            offset_manual: false,
+            progress: 0,
+            progress_source: ProgressSource::None,
+            next_episode: Some(1),
+            unwatched_downloaded: 1,
+            total_episodes: None,
+            last_file_at: 0,
+            last_watched_at: 0,
+            poster: None,
+            banner: None,
+            category: category.into(),
+        }
+    }
+
+    #[test]
+    fn libraries_follow_categories_roots_and_movies_last() {
+        let settings = Settings { library_dirs: vec!["/a/Anime".into(), "/b/Anime".into()], ..Default::default() };
+        let shelf = Shelf {
+            shows: vec![
+                show("/a/Anime", "movies", "X", true),
+                show("/a/Anime", "Seasonal", "S1", false),
+                show("/b/Anime", "Movies", "Y", true),
+                show("/a/Anime", "", "Loose", false),
+                show("/b/Anime", "", "Loose2", false),
+            ],
+            ..Default::default()
+        };
+        let (libs, assign) = libraries(&shelf, &settings);
+        let names: Vec<_> = libs.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, ["Anime (a)", "Seasonal", "Anime (b)", "movies"]);
+        assert_eq!(libs[3].count, 2);
+        assert_eq!(assign, [Some(3), Some(1), Some(3), Some(0), Some(2)]);
+        assert!(libs[3].movies && !libs[0].movies);
+        let rows = home_rows(&shelf, &libs, &assign);
+        assert_eq!(rows[0].title, "Ready to start");
+        assert_eq!(rows.len(), 1 + 4);
+        assert_eq!(rows[4].title, "Recently added in movies");
+    }
+}

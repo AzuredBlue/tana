@@ -234,6 +234,12 @@ impl ImageCache {
     pub fn bytes(&self) -> usize {
         self.bytes
     }
+
+    /// Changes the byte budget (e.g. when the window or the card size changes). Takes effect at
+    /// the next `poll`.
+    pub fn set_budget(&mut self, bytes: usize) {
+        self.budget = bytes;
+    }
 }
 
 #[cfg(target_os = "linux")]

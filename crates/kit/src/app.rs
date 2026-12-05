@@ -119,8 +119,9 @@ pub enum ImeEvent {
     Disabled,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Cursor {
+    #[default]
     Default,
     Pointer,
     Text,
@@ -169,20 +170,36 @@ enum UserEvent<M> {
     Wake,
 }
 
+enum ProxyInner<M: Send + 'static> {
+    Loop(Arc<Mutex<EventLoopProxy<UserEvent<M>>>>),
+    /// Headless mode: events wait here until the render loop drains them.
+    Queue(Arc<Mutex<Vec<UserEvent<M>>>>),
+}
+
 /// Wakes the UI from any thread.
 pub struct Proxy<M: Send + 'static> {
-    inner: Arc<Mutex<EventLoopProxy<UserEvent<M>>>>,
+    inner: ProxyInner<M>,
 }
 
 impl<M: Send + 'static> Clone for Proxy<M> {
     fn clone(&self) -> Self {
-        Proxy { inner: self.inner.clone() }
+        Proxy {
+            inner: match &self.inner {
+                ProxyInner::Loop(l) => ProxyInner::Loop(l.clone()),
+                ProxyInner::Queue(q) => ProxyInner::Queue(q.clone()),
+            },
+        }
     }
 }
 
 impl<M: Send + 'static> Proxy<M> {
     fn raw(&self, e: UserEvent<M>) {
-        let _ = self.inner.lock().unwrap().send_event(e);
+        match &self.inner {
+            ProxyInner::Loop(l) => {
+                let _ = l.lock().unwrap().send_event(e);
+            }
+            ProxyInner::Queue(q) => q.lock().unwrap().push(e),
+        }
     }
     /// Delivers `Event::User(m)` to the app.
     pub fn send(&self, m: M) {
@@ -238,7 +255,8 @@ fn spawn_timer_thread<M: Send + 'static>(proxy: Proxy<M>) -> Option<Sender<(Inst
 
 /// Handle passed to every callback: window control, redraw requests, timers, text engine.
 pub struct Cx<M: Send + 'static> {
-    window: Rc<Window>,
+    /// `None` in headless (screenshot) mode.
+    window: Option<Rc<Window>>,
     proxy: Proxy<M>,
     pub text: Text,
     scale: f32,
@@ -285,35 +303,52 @@ impl<M: Send + 'static> Cx<M> {
     pub fn set_cursor(&mut self, c: Cursor) {
         self.cursor = c;
     }
+    /// True in headless screenshot mode (no window, no engine should be started).
+    pub fn headless(&self) -> bool {
+        self.window.is_none()
+    }
+    /// The window; only the runner (which always has one) calls this.
+    fn win(&self) -> &Window {
+        self.window.as_deref().expect("window")
+    }
     pub fn drag_window(&self) {
-        let _ = self.window.drag_window();
+        if let Some(w) = &self.window {
+            let _ = w.drag_window();
+        }
     }
     pub fn minimize(&self) {
-        self.window.set_minimized(true);
+        if let Some(w) = &self.window {
+            w.set_minimized(true);
+        }
     }
     pub fn is_maximized(&self) -> bool {
-        self.window.is_maximized()
+        self.window.as_ref().is_some_and(|w| w.is_maximized())
     }
     pub fn toggle_maximize(&self) {
-        self.window.set_maximized(!self.window.is_maximized());
+        if let Some(w) = &self.window {
+            w.set_maximized(!w.is_maximized());
+        }
     }
     pub fn set_title(&self, t: &str) {
-        self.window.set_title(t);
+        if let Some(w) = &self.window {
+            w.set_title(t);
+        }
     }
     pub fn exit(&mut self) {
         self.exit = true;
     }
     /// Enable IME (call while a text field has focus).
     pub fn set_ime_allowed(&self, on: bool) {
-        self.window.set_ime_allowed(on);
+        if let Some(w) = &self.window {
+            w.set_ime_allowed(on);
+        }
     }
     /// Where the IME candidate window should appear (logical px).
     pub fn set_ime_area(&self, r: Rect) {
         use winit::dpi::{LogicalPosition, LogicalSize};
-        self.window.set_ime_cursor_area(
-            LogicalPosition::new(r.x as f64, r.y as f64),
-            LogicalSize::new(r.w as f64, r.h as f64),
-        );
+        if let Some(w) = &self.window {
+            w.set_ime_cursor_area(LogicalPosition::new(r.x as f64, r.y as f64), LogicalSize::new(r.w as f64, r.h as f64));
+        }
     }
 }
 
@@ -357,6 +392,29 @@ fn release_pages((ptr, len): (usize, usize)) {
 }
 #[cfg(not(target_os = "linux"))]
 fn release_pages(_: (usize, usize)) {}
+
+/// Drops our page-table entries for the executable code of the binary and its libraries
+/// (read-only, executable, file-backed, private mappings: nothing in them is ever modified, so
+/// this loses no data). The pages stay in the page cache and come back as cheap minor faults
+/// for whatever code runs next, so an idle app only counts the code it keeps using.
+#[cfg(target_os = "linux")]
+fn release_code() {
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else { return };
+    for line in maps.lines() {
+        let mut f = line.split_ascii_whitespace();
+        let (Some(range), Some(perms)) = (f.next(), f.next()) else { continue };
+        if perms != "r-xp" || !f.nth(3).is_some_and(|p| p.starts_with('/')) {
+            continue;
+        }
+        let Some((a, b)) = range.split_once('-') else { continue };
+        let (Ok(a), Ok(b)) = (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16)) else { continue };
+        unsafe {
+            libc::madvise(a as *mut libc::c_void, b - a, libc::MADV_DONTNEED);
+        }
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn release_code() {}
 
 struct Runner<A: App> {
     app: A,
@@ -451,11 +509,11 @@ impl<A: App> Runner<A> {
         let want = st.edge.map(edge_cursor).unwrap_or_else(|| cursor_icon(st.cx.cursor));
         if st.applied_cursor != Some(want) {
             st.applied_cursor = Some(want);
-            st.cx.window.set_cursor(want);
+            st.cx.win().set_cursor(want);
         }
         if st.cx.redraw || st.wheel.active {
             st.cx.redraw = false;
-            st.cx.window.request_redraw();
+            st.cx.win().request_redraw();
         }
         if st.cx.exit {
             el.exit();
@@ -470,7 +528,7 @@ impl<A: App> Runner<A> {
 
     fn redraw(&mut self) {
         let Some(st) = self.st.as_mut() else { return };
-        let size = st.cx.window.inner_size();
+        let size = st.cx.win().inner_size();
         let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
 
         // advance smooth scrolling (events are delivered right before the frame)
@@ -529,9 +587,12 @@ impl<A: App> Runner<A> {
                 let _ = std::io::stdout().flush();
             }
         }
+        if idle {
+            release_code();
+        }
         if st.cx.redraw || st.wheel.active {
             st.cx.redraw = false;
-            st.cx.window.request_redraw();
+            st.cx.win().request_redraw();
         }
     }
 }
@@ -572,7 +633,7 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
         let scale = window.scale_factor() as f32;
         let ps = window.inner_size();
         let mut cx = Cx {
-            window: window.clone(),
+            window: Some(window.clone()),
             proxy: self.proxy.clone(),
             text: Text::new(scale),
             scale,
@@ -677,7 +738,7 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
                 let (x, y) = (position.x as f32 / scale, position.y as f32 / scale);
                 st.cx.mouse = (x, y);
                 let (w, h) = st.cx.size;
-                let b = if self.opts.decorations || st.cx.window.is_maximized() { 0.0 } else { self.opts.resize_border };
+                let b = if self.opts.decorations || st.cx.win().is_maximized() { 0.0 } else { self.opts.resize_border };
                 let edge = if b > 0.0 { edge_at(x, y, w, h, b) } else { None };
                 let was_edge = st.edge.is_some();
                 st.edge = edge;
@@ -701,7 +762,7 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
                 let b = map_button(button);
                 if state == ElementState::Pressed {
                     if let (Some(dir), MouseButton::Left) = (st.edge, b) {
-                        let _ = st.cx.window.drag_resize_window(dir);
+                        let _ = st.cx.win().drag_resize_window(dir);
                         return;
                     }
                     let now = Instant::now();
@@ -759,17 +820,89 @@ fn tune_malloc() {
 #[cfg(not(target_os = "linux"))]
 fn tune_malloc() {}
 
+/// Headless render for screenshots: `TANA_SCREENSHOT=<out.png>` (size `TANA_SCREENSHOT_SIZE=WxH`
+/// logical, `TANA_SCREENSHOT_SCALE`, hover `TANA_SCREENSHOT_HOVER=x,y`). No window, no event
+/// loop: init, paint until the app is idle (image decodes finished, 2 s cap), write the PNG.
+fn run_headless<A: App>(mut app: A, opts: WindowOpts, out: String) {
+    let env = |k: &str| std::env::var(k).ok();
+    let pair = |s: &str, sep: char| -> Option<(f32, f32)> {
+        let (a, b) = s.split_once(sep)?;
+        Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+    };
+    let size = env("TANA_SCREENSHOT_SIZE").and_then(|s| pair(&s, 'x')).unwrap_or((opts.size.0 as f32, opts.size.1 as f32));
+    let scale: f32 = env("TANA_SCREENSHOT_SCALE").and_then(|s| s.parse().ok()).unwrap_or(1.0);
+    let hover = env("TANA_SCREENSHOT_HOVER").and_then(|s| pair(&s, ','));
+    let queue = Arc::new(Mutex::new(Vec::new()));
+    let mut cx = Cx {
+        window: None,
+        proxy: Proxy { inner: ProxyInner::Queue(queue.clone()) },
+        text: Text::new(scale),
+        scale,
+        size,
+        redraw: true,
+        cursor: Cursor::Default,
+        mods: Mods::default(),
+        mouse: (-1.0, -1.0),
+        exit: false,
+        timer: None,
+    };
+    app.init(&mut cx);
+    let (pw, ph) = ((size.0 * scale).round() as usize, (size.1 * scale).round() as usize);
+    let mut buf = vec![0u32; pw * ph];
+    let mut pending_hover = hover;
+    let (start, mut last_event) = (Instant::now(), Instant::now());
+    loop {
+        // drain what other threads queued (image results, messages)
+        let events: Vec<UserEvent<A::Msg>> = std::mem::take(&mut *queue.lock().unwrap());
+        if !events.is_empty() {
+            last_event = Instant::now();
+        }
+        for e in events {
+            app.event(
+                &mut cx,
+                match e {
+                    UserEvent::Msg(m) => Event::User(m),
+                    UserEvent::Timer(t) => Event::Timer(t),
+                    UserEvent::Wake => Event::Wake,
+                },
+            );
+        }
+        if cx.redraw {
+            cx.redraw = false;
+            let mut p = Painter::new(&mut buf, pw, ph, scale);
+            app.paint(&mut cx, &mut p);
+            last_event = Instant::now();
+            continue;
+        }
+        if let Some((x, y)) = pending_hover.take() {
+            app.event(&mut cx, Event::MouseMove { x, y });
+            cx.redraw = true;
+            continue;
+        }
+        if cx.exit || last_event.elapsed() > Duration::from_millis(300) || start.elapsed() > Duration::from_secs(2) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if let Err(e) = std::fs::write(&out, crate::png::encode(pw as u32, ph as u32, &buf)) {
+        eprintln!("tana-kit: cannot write {out}: {e}");
+    }
+}
+
 /// Opens the window and runs the event loop until the app exits.
 pub fn run<A: App>(app: A, opts: WindowOpts) {
     mark_start();
     tune_malloc();
+    if let Some(out) = std::env::var("TANA_SCREENSHOT").ok().filter(|s| !s.is_empty()) {
+        return run_headless(app, opts, out);
+    }
     let Ok(el) = EventLoop::<UserEvent<A::Msg>>::with_user_event().build() else {
         eprintln!("tana-kit: could not create the event loop");
         return;
     };
     trace("event loop created");
     el.set_control_flow(ControlFlow::Wait);
-    let proxy = Proxy { inner: Arc::new(Mutex::new(el.create_proxy())) };
+    let proxy = Proxy { inner: ProxyInner::Loop(Arc::new(Mutex::new(el.create_proxy()))) };
     let mut r = Runner { app, opts, proxy, st: None };
     let _ = el.run_app(&mut r);
 }

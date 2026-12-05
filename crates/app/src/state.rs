@@ -1,0 +1,314 @@
+//! Everything the UI remembers: route, shelf, settings, toasts, image cache, per-screen state.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tana_core::boot::Boot;
+use tana_core::engine::{Command, Event, ImageKind, SyncStatus};
+use tana_core::images::poster_width_for_card;
+use tana_core::library::{Shelf, Show, ShowKey};
+use tana_core::model::{Media, Settings};
+use tana_core::players::DetectedPlayer;
+use tana_kit::{Color, ImageCache, Rect, TextField};
+
+use crate::engine_link::Link;
+use crate::libraries::{self, HomeRow, Library};
+use crate::screens::{card, home, library, onboarding, settings_app, settings_show, show};
+use crate::theme;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Route {
+    Home,
+    /// By library name.
+    Library(String),
+    Show(ShowKey),
+    Onboarding,
+}
+
+/// Panels over the current page.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Sheet {
+    AppSettings,
+    ShowSettings(ShowKey),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    Info,
+    Warn,
+    Error,
+}
+
+pub struct Toast {
+    pub text: String,
+    pub kind: ToastKind,
+    pub until: Instant,
+}
+
+/// The open gear menu of a card.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CardMenu {
+    pub key: ShowKey,
+    pub anchor: Rect,
+}
+
+pub struct AppState {
+    pub route: Route,
+    /// Where Back goes (top-level tab switches clear it).
+    pub back: Vec<Route>,
+    pub sheet: Option<Sheet>,
+
+    pub shelf: Arc<Shelf>,
+    pub settings: Settings,
+    pub settings_loaded: bool,
+    pub status: SyncStatus,
+    pub players: Vec<DetectedPlayer>,
+    pub banners: HashMap<i32, PathBuf>,
+    pub search_results: Option<(String, Vec<Media>)>,
+
+    // derived from the shelf
+    pub libs: Vec<Library>,
+    pub assign: Vec<Option<usize>>,
+    pub rows: Vec<HomeRow>,
+    pub tints: Vec<Color>,
+
+    pub toasts: Vec<Toast>,
+    timer_req: Option<Duration>,
+
+    pub images: Option<ImageCache>,
+    pub scale: f32,
+    pub size: (f32, f32),
+    /// The area under the title bar.
+    pub content: Rect,
+    pub maximized: bool,
+
+    pub filter: TextField,
+    pub nav_more: bool,
+    pub card_menu: Option<CardMenu>,
+    pub pending_play: Option<(ShowKey, u32)>,
+    pub exit_on_player_closed: bool,
+    pub link: Link,
+    /// `TANA_HOVER=<shelf index>` draws that show's cards as hovered (screenshots).
+    pub force_hover: Option<usize>,
+
+    pub home: home::State,
+    pub library: library::State,
+    pub show: show::State,
+    pub settings_show: settings_show::State,
+    pub settings_app: settings_app::State,
+    pub onboarding: onboarding::State,
+}
+
+impl AppState {
+    pub fn new(boot: Option<Boot>) -> AppState {
+        let (shelf, settings, loaded) = match boot {
+            Some(b) => (b.shelf, b.settings, true),
+            None => (Arc::new(Shelf { provisional: true, ..Default::default() }), Settings::default(), false),
+        };
+        let mut st = AppState {
+            route: Route::Home,
+            back: Vec::new(),
+            sheet: None,
+            shelf,
+            settings,
+            settings_loaded: loaded,
+            status: SyncStatus::default(),
+            players: Vec::new(),
+            banners: HashMap::new(),
+            search_results: None,
+            libs: Vec::new(),
+            assign: Vec::new(),
+            rows: Vec::new(),
+            tints: Vec::new(),
+            toasts: Vec::new(),
+            timer_req: None,
+            images: None,
+            scale: 1.0,
+            size: (1280.0, 800.0),
+            content: Rect::default(),
+            maximized: false,
+            filter: TextField::new("Filter"),
+            nav_more: false,
+            card_menu: None,
+            pending_play: None,
+            exit_on_player_closed: false,
+            link: Link::default(),
+            force_hover: std::env::var("TANA_HOVER").ok().and_then(|v| v.parse().ok()),
+            home: Default::default(),
+            library: Default::default(),
+            show: Default::default(),
+            settings_show: Default::default(),
+            settings_app: Default::default(),
+            onboarding: Default::default(),
+        };
+        st.rebuild();
+        st.check_onboarding();
+        st
+    }
+
+    /// `TANA_BOOT=<route>`: home, library[:name], show, settings, show-settings, onboarding.
+    pub fn apply_boot_env(&mut self) {
+        let Ok(spec) = std::env::var("TANA_BOOT") else { return };
+        let (kind, arg) = spec.split_once(':').unwrap_or((spec.as_str(), ""));
+        let first = self.shelf.shows.iter().find(|s| s.folder.is_some()).map(|s| s.key.clone());
+        match kind {
+            "library" => {
+                let name = if arg.is_empty() { self.libs.first().map(|l| l.name.clone()) } else { Some(arg.to_string()) };
+                if let Some(n) = name {
+                    self.route = Route::Library(n);
+                }
+            }
+            "show" => {
+                if let Some(k) = first {
+                    self.route = Route::Show(k);
+                }
+            }
+            "settings" => self.sheet = Some(Sheet::AppSettings),
+            "show-settings" => {
+                if let Some(k) = first {
+                    self.sheet = Some(Sheet::ShowSettings(k));
+                }
+            }
+            "onboarding" => self.route = Route::Onboarding,
+            _ => {}
+        }
+    }
+
+    /// Recomputes what depends on the shelf: libraries, home rows, title tints.
+    pub fn rebuild(&mut self) {
+        (self.libs, self.assign) = libraries::libraries(&self.shelf, &self.settings);
+        self.rows = libraries::home_rows(&self.shelf, &self.libs, &self.assign);
+        self.tints = self.shelf.shows.iter().map(card::title_tint).collect();
+        if let Route::Library(n) = &self.route
+            && !self.libs.iter().any(|l| &l.name == n)
+            && !self.shelf.provisional
+        {
+            self.route = Route::Home;
+        }
+    }
+
+    fn check_onboarding(&mut self) {
+        if self.settings_loaded && self.settings.library_dirs.is_empty() {
+            self.route = Route::Onboarding;
+        } else if self.route == Route::Onboarding && !self.settings.library_dirs.is_empty() {
+            self.route = Route::Home;
+        }
+    }
+
+    pub fn show(&self, key: &ShowKey) -> Option<&Show> {
+        self.shelf.shows.iter().find(|s| &s.key == key)
+    }
+
+    /// Poster decode size in device pixels: exactly the card, so nothing is scaled at paint.
+    pub fn poster_px(&self) -> (u32, u32) {
+        let w = poster_width_for_card(theme::CARD_W, self.scale);
+        (w, (w as f32 * 1.5).round() as u32)
+    }
+
+    pub fn set_scale(&mut self, scale: f32) {
+        if (scale - self.scale).abs() < 0.001 {
+            return;
+        }
+        let before = self.poster_px();
+        self.scale = scale;
+        if self.poster_px() != before {
+            self.link.send(Command::SetPosterWidth(self.poster_px().0));
+            if let Some(c) = &mut self.images {
+                c.clear();
+            }
+        }
+    }
+
+    /// The top-level tab a page belongs to (a show keeps the tab it came from).
+    pub fn current_tab(&self) -> Route {
+        match &self.route {
+            Route::Home | Route::Library(_) => self.route.clone(),
+            _ => self.back.iter().rev().find(|r| matches!(r, Route::Home | Route::Library(_))).cloned().unwrap_or(Route::Home),
+        }
+    }
+
+    // ---- toasts ------------------------------------------------------------------------------
+
+    pub fn toast(&mut self, text: impl Into<String>, kind: ToastKind) {
+        let life = Duration::from_secs(if kind == ToastKind::Error { 6 } else { 3 });
+        self.toasts.push(Toast { text: text.into(), kind, until: Instant::now() + life });
+        if self.toasts.len() > 3 {
+            self.toasts.remove(0);
+        }
+        self.timer_req = Some(life + Duration::from_millis(20));
+    }
+
+    /// Drops expired toasts; true when any went. Asks for a timer for the rest.
+    pub fn prune_toasts(&mut self) -> bool {
+        let now = Instant::now();
+        let n = self.toasts.len();
+        self.toasts.retain(|t| t.until > now);
+        if let Some(next) = self.toasts.iter().map(|t| t.until).min() {
+            self.timer_req = Some(next.saturating_duration_since(now) + Duration::from_millis(20));
+        }
+        self.toasts.len() != n
+    }
+
+    /// A timer the app should arm (`Cx::after`) for toast expiry.
+    pub fn take_timer(&mut self) -> Option<Duration> {
+        self.timer_req.take()
+    }
+
+    // ---- engine ------------------------------------------------------------------------------
+
+    /// Applies an engine event (the ones that need the window are handled by the caller first).
+    pub fn on_engine(&mut self, ev: Event) {
+        match ev {
+            Event::Shelf(shelf) => {
+                self.shelf = shelf;
+                self.rebuild();
+                if let Route::Show(k) = &self.route
+                    && self.show(k).is_none()
+                    && !self.shelf.provisional
+                {
+                    self.route = Route::Home;
+                }
+                if !self.shelf.provisional
+                    && let Some((key, episode)) = self.pending_play.take()
+                {
+                    self.link.send(Command::Play { key, episode });
+                }
+            }
+            Event::Status(s) => self.status = s,
+            Event::Toast(t) => self.toast(t, ToastKind::Info),
+            Event::SearchResults { query, results } => self.search_results = Some((query, results)),
+            Event::Players(p) => self.players = p,
+            Event::ImageReady { media_id, kind, path } => match kind {
+                ImageKind::Poster => {
+                    if let Some(c) = &mut self.images {
+                        c.remove(media_id as u64);
+                    }
+                }
+                ImageKind::Banner => {
+                    self.banners.insert(media_id, path);
+                }
+            },
+            Event::Settings(s) => {
+                self.settings = s;
+                self.settings_loaded = true;
+                self.rebuild();
+                self.check_onboarding();
+            }
+            Event::Playing { .. } | Event::PlayerClosed => {}
+        }
+    }
+
+    /// Whether `show` matches the filter text (case-insensitive substring of either title or
+    /// the folder name).
+    pub fn matches_filter(show: &Show, q: &str) -> bool {
+        let q = q.trim().to_lowercase();
+        let has = |s: &str| s.to_lowercase().contains(&q);
+        has(&show.title)
+            || show.folder.as_ref().is_some_and(|f| has(&f.name))
+            || show.media.as_ref().is_some_and(|m| {
+                has(&m.title_romaji) || m.title_english.as_deref().is_some_and(has) || m.title_native.as_deref().is_some_and(has)
+            })
+    }
+}

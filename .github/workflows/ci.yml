@@ -11,10 +11,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: >
-          sudo apt-get update && sudo apt-get install -y libvulkan1 libxkbcommon-dev
-          libxkbcommon-x11-dev libwayland-dev libxcb1-dev libfontconfig-dev libfreetype-dev
-          pkg-config
+      # winit and softbuffer load the Wayland/X11 libraries at run time, so the build needs none.
       - run: cargo test --workspace
 
   windows:

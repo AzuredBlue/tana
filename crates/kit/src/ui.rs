@@ -1,0 +1,1086 @@
+//! An egui-style immediate-mode layer over the painter, text engine and hit list.
+//!
+//! Events only update the input snapshot (`UiState::event`) and request a redraw. `UiState::run`
+//! then executes the screen code once: widgets draw themselves and return a [`Response`] computed
+//! from this frame's input and the hovered id resolved from the PREVIOUS frame's hit list
+//! (topmost wins: widgets registered later are on top). One-shot input (clicks, wheel, keys)
+//! is cleared when the frame ends. When something that was only knowable during the frame changed
+//! (hover under the new layout, a clamped scroll offset) one more redraw is requested; at rest
+//! nothing runs. A click consumed in `run` usually changes app state, so apps request a redraw
+//! after applying the resulting actions.
+
+use std::time::Duration;
+
+use crate::app::{Cursor, Cx, Event, ImeEvent, Key, KeyEvent, MouseButton};
+use crate::icons::{Icon, icon};
+use crate::paint::{Color, Painter, Rect};
+use crate::text::{Text, TextStyle, Weight};
+use crate::widgets::{FieldAction, FieldStyle, Id, Scroll, TextField};
+
+/// A stable id from a name and an index, so screens never number widgets by hand.
+pub fn id(name: &str, i: u32) -> Id {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in name.bytes().chain(i.to_le_bytes()) {
+        h = (h ^ b as u32).wrapping_mul(0x0100_0193);
+    }
+    h.max(1)
+}
+
+// ---- layout --------------------------------------------------------------------------------
+
+impl Rect {
+    /// `(left of width w, the rest)`.
+    pub fn split_left(self, w: f32) -> (Rect, Rect) {
+        let w = w.clamp(0.0, self.w);
+        (Rect::new(self.x, self.y, w, self.h), Rect::new(self.x + w, self.y, self.w - w, self.h))
+    }
+    /// `(the rest, right of width w)`, in left-to-right order.
+    pub fn split_right(self, w: f32) -> (Rect, Rect) {
+        let w = w.clamp(0.0, self.w);
+        (Rect::new(self.x, self.y, self.w - w, self.h), Rect::new(self.right() - w, self.y, w, self.h))
+    }
+    /// `(top of height h, the rest)`.
+    pub fn split_top(self, h: f32) -> (Rect, Rect) {
+        let h = h.clamp(0.0, self.h);
+        (Rect::new(self.x, self.y, self.w, h), Rect::new(self.x, self.y + h, self.w, self.h - h))
+    }
+    /// `(the rest, bottom of height h)`, in top-to-bottom order.
+    pub fn split_bottom(self, h: f32) -> (Rect, Rect) {
+        let h = h.clamp(0.0, self.h);
+        (Rect::new(self.x, self.y, self.w, self.h - h), Rect::new(self.x, self.bottom() - h, self.w, h))
+    }
+    pub fn inset_xy(self, dx: f32, dy: f32) -> Rect {
+        Rect::new(self.x + dx, self.y + dy, (self.w - 2.0 * dx).max(0.0), (self.h - 2.0 * dy).max(0.0))
+    }
+    /// A `w` x `h` rectangle centred in `self`.
+    pub fn centered(self, w: f32, h: f32) -> Rect {
+        Rect::new(self.x + (self.w - w) / 2.0, self.y + (self.h - h) / 2.0, w, h)
+    }
+}
+
+/// A cursor that hands out consecutive rectangles in a row or a column.
+pub struct Flow {
+    pub x: f32,
+    pub y: f32,
+    pub gap: f32,
+    horizontal: bool,
+}
+
+impl Flow {
+    pub fn row(x: f32, y: f32, gap: f32) -> Flow {
+        Flow { x, y, gap, horizontal: true }
+    }
+    pub fn column(x: f32, y: f32, gap: f32) -> Flow {
+        Flow { x, y, gap, horizontal: false }
+    }
+    /// The next `w` x `h` slot; the cursor moves past it and the gap.
+    pub fn next(&mut self, w: f32, h: f32) -> Rect {
+        let r = Rect::new(self.x, self.y, w, h);
+        if self.horizontal {
+            self.x += w + self.gap;
+        } else {
+            self.y += h + self.gap;
+        }
+        r
+    }
+    pub fn skip(&mut self, d: f32) {
+        if self.horizontal {
+            self.x += d;
+        } else {
+            self.y += d;
+        }
+    }
+}
+
+/// Fixed-size cells in columns whose gaps stretch to fill the width (the spec's justified grid).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Grid {
+    pub cols: usize,
+    pub gap: f32,
+    pub x0: f32,
+    pub item_w: f32,
+    pub item_h: f32,
+    pub row_gap: f32,
+}
+
+impl Grid {
+    /// `n = max(1, floor((avail + min_gap) / (item_w + min_gap)))`, `gap = (avail - n w) / (n - 1)`
+    /// rounded down (the remainder stays on the right).
+    pub fn justified(x0: f32, avail: f32, item_w: f32, item_h: f32, min_gap: f32, row_gap: f32) -> Grid {
+        let cols = (((avail + min_gap) / (item_w + min_gap)).floor() as usize).max(1);
+        let gap = if cols > 1 { ((avail - item_w * cols as f32) / (cols - 1) as f32).floor().max(0.0) } else { 0.0 };
+        Grid { cols, gap, x0, item_w, item_h, row_gap }
+    }
+    /// Cell `i` with the grid's first row starting at `y0`.
+    pub fn cell(&self, i: usize, y0: f32) -> Rect {
+        let (c, r) = ((i % self.cols) as f32, (i / self.cols) as f32);
+        Rect::new(self.x0 + c * (self.item_w + self.gap), y0 + r * (self.item_h + self.row_gap), self.item_w, self.item_h)
+    }
+    pub fn rows(&self, n: usize) -> usize {
+        n.div_ceil(self.cols)
+    }
+    /// Height of `n` cells (no trailing row gap).
+    pub fn height(&self, n: usize) -> f32 {
+        match self.rows(n) {
+            0 => 0.0,
+            r => r as f32 * self.item_h + (r - 1) as f32 * self.row_gap,
+        }
+    }
+}
+
+// ---- state ---------------------------------------------------------------------------------
+
+/// Colours the built-in widgets need; the app fills it from its theme.
+#[derive(Clone, Copy)]
+pub struct Palette {
+    pub text: Color,
+    pub text_3: Color,
+    pub ac: Color,
+    pub ac_strong: Color,
+    pub ac_ink: Color,
+    pub raised: Color,
+    pub raised2: Color,
+    pub surface: Color,
+    pub line: Color,
+    pub line_field: Color,
+    /// Corner radius of buttons and tabs (M3 Expressive square shape: never a pill).
+    pub radius: f32,
+}
+
+/// An M3 spring: `stiffness` (1/s^2) and `damping` as a ratio (1.0 = no overshoot).
+#[derive(Clone, Copy, Debug)]
+pub struct Motion {
+    pub stiffness: f32,
+    pub damping: f32,
+}
+
+impl Motion {
+    /// Spatial springs (position, size) overshoot slightly.
+    pub const SPATIAL_FAST: Motion = Motion { stiffness: 1400.0, damping: 0.9 };
+    pub const SPATIAL_DEFAULT: Motion = Motion { stiffness: 700.0, damping: 0.9 };
+    pub const SPATIAL_SLOW: Motion = Motion { stiffness: 300.0, damping: 0.9 };
+    /// Effects springs (colour, opacity) never overshoot.
+    pub const EFFECTS_FAST: Motion = Motion { stiffness: 3800.0, damping: 1.0 };
+    pub const EFFECTS_DEFAULT: Motion = Motion { stiffness: 1600.0, damping: 1.0 };
+    pub const EFFECTS_SLOW: Motion = Motion { stiffness: 800.0, damping: 1.0 };
+}
+
+struct Anim {
+    value: f32,
+    vel: f32,
+    touched: bool,
+}
+
+/// Advances a spring by `dt` seconds (semi-implicit Euler in 1 ms steps).
+fn spring_step(a: &mut Anim, target: f32, m: Motion, dt: f32) {
+    let c = 2.0 * m.damping * m.stiffness.sqrt();
+    let mut left = dt;
+    while left > 0.0 {
+        let h = left.min(0.001);
+        a.vel += (m.stiffness * (target - a.value) - c * a.vel) * h;
+        a.value += a.vel * h;
+        left -= h;
+    }
+}
+
+#[derive(Default)]
+struct Input {
+    mouse: (f32, f32),
+    down: bool,
+    pressed: bool,
+    released: bool,
+    press_count: u32,
+    click: Option<u32>,
+    wheel: (f32, f32),
+    shift: bool,
+    keys: Vec<KeyEvent>,
+    ime: Vec<ImeEvent>,
+}
+
+const TIP_TOKEN: u64 = 0x7100_0000_0000;
+
+/// What survives between frames.
+pub struct UiState {
+    input: Input,
+    hits: Vec<(Rect, Id)>,
+    next: Vec<(Rect, Id)>,
+    hovered: Option<Id>,
+    press_id: Option<Id>,
+    click_id: Option<Id>,
+    focus: Option<Id>,
+    pub pal: Palette,
+    cursor: Cursor,
+    ime_on: bool,
+    ime_want: Option<Rect>,
+    tip_epoch: u64,
+    tip_target: Option<Id>,
+    tip_shown: Option<Id>,
+    tip_req: Option<(Id, Rect, String)>,
+    again: bool,
+    anims: std::collections::HashMap<Id, Anim>,
+    moving: bool,
+    moving_prev: bool,
+    last_frame: Option<std::time::Instant>,
+    /// Seconds this frame advances the springs by.
+    dt: f32,
+    fixed_dt: bool,
+}
+
+impl UiState {
+    pub fn new(pal: Palette) -> UiState {
+        UiState {
+            input: Input { mouse: (-1.0, -1.0), ..Default::default() },
+            hits: Vec::new(),
+            next: Vec::new(),
+            hovered: None,
+            press_id: None,
+            click_id: None,
+            focus: None,
+            pal,
+            cursor: Cursor::Default,
+            ime_on: false,
+            ime_want: None,
+            tip_epoch: 0,
+            tip_target: None,
+            tip_shown: None,
+            tip_req: None,
+            again: false,
+            anims: Default::default(),
+            moving: false,
+            moving_prev: false,
+            last_frame: None,
+            dt: 1.0 / 60.0,
+            fixed_dt: false,
+        }
+    }
+
+    /// Fixes the time step of the next frames (tests).
+    pub fn set_dt(&mut self, dt: f32) {
+        self.dt = dt;
+        self.fixed_dt = true;
+    }
+
+    fn at(&self, p: (f32, f32)) -> Option<Id> {
+        self.hits.iter().rev().find(|(r, _)| r.contains(p.0, p.1)).map(|(_, i)| *i)
+    }
+
+    /// Feeds one kit event into the input snapshot; requests a redraw when it matters.
+    pub fn event<M: Send + 'static>(&mut self, cx: &mut Cx<M>, ev: &Event<M>) {
+        if self.feed(ev, cx.mods().shift) {
+            cx.request_redraw();
+        }
+    }
+
+    /// `event` without a window: returns true when a redraw is needed.
+    pub fn feed<M>(&mut self, ev: &Event<M>, shift: bool) -> bool {
+        self.input.shift = shift;
+        let mut redraw = true;
+        match ev {
+            Event::MouseMove { x, y } => {
+                self.input.mouse = (*x, *y);
+                let h = self.at((*x, *y));
+                redraw = h != self.hovered || self.input.down;
+                self.hovered = h;
+            }
+            Event::MouseLeave => {
+                self.input.mouse = (-1.0, -1.0);
+                redraw = self.hovered.take().is_some();
+            }
+            Event::MouseDown { button: MouseButton::Left, x, y, count } => {
+                self.input.mouse = (*x, *y);
+                self.input.down = true;
+                self.input.pressed = true;
+                self.input.press_count = *count;
+                self.press_id = self.at((*x, *y));
+                self.hovered = self.press_id;
+                self.tip_shown = None;
+            }
+            Event::MouseUp { button: MouseButton::Left, .. } => {
+                self.input.down = false;
+                self.input.released = true;
+            }
+            Event::Click { button: MouseButton::Left, x, y, count } => {
+                self.input.click = Some(*count);
+                self.click_id = self.at((*x, *y));
+            }
+            Event::Scroll { dx, dy } => {
+                if self.input.shift {
+                    self.input.wheel.0 += dx + dy;
+                } else {
+                    self.input.wheel.0 += dx;
+                    self.input.wheel.1 += dy;
+                }
+            }
+            Event::KeyDown(k) => self.input.keys.push(k.clone()),
+            Event::Ime(i) => self.input.ime.push(i.clone()),
+            Event::Timer(t) if *t == TIP_TOKEN | (self.tip_epoch & 0xFFFF_FFFF) => self.tip_shown = self.tip_target,
+            Event::MouseDown { .. } | Event::MouseUp { .. } | Event::Click { .. } | Event::Timer(_) | Event::Focus(_) => redraw = false,
+            _ => redraw = false,
+        }
+        redraw
+    }
+
+    /// Runs `f` as one frame: widgets paint into `p` and return their responses.
+    pub fn run<M: Send + 'static>(&mut self, cx: &mut Cx<M>, p: &mut Painter, f: impl FnOnce(&mut Ui)) {
+        let (size, scale) = (cx.size(), cx.scale());
+        let fx = self.frame(size, scale, p, &mut cx.text, f);
+        cx.set_cursor(fx.cursor);
+        if let Some(on) = fx.ime_allowed {
+            cx.set_ime_allowed(on);
+        }
+        if let Some(r) = fx.ime_area {
+            cx.set_ime_area(r);
+        }
+        if let Some(token) = fx.tooltip_timer {
+            cx.after(Duration::from_millis(600), token);
+        }
+        if fx.redraw {
+            cx.request_redraw();
+        }
+    }
+
+    /// `run` without a window: returns what the window should do afterwards.
+    pub fn frame(&mut self, size: (f32, f32), scale: f32, p: &mut Painter, tx: &mut Text, f: impl FnOnce(&mut Ui)) -> Effects {
+        self.next.clear();
+        let now = std::time::Instant::now();
+        if !self.fixed_dt {
+            // After an idle gap the first step is one nominal frame, not the whole gap.
+            self.dt = match (self.moving_prev, self.last_frame) {
+                (true, Some(l)) => (now - l).as_secs_f32().clamp(0.001, 0.05),
+                _ => 1.0 / 60.0,
+            };
+        }
+        self.last_frame = Some(now);
+        self.moving = false;
+        {
+            let pal = self.pal;
+            let mut ui = Ui { st: self, p, tx, pal, size, scale };
+            f(&mut ui);
+            ui.draw_tooltip();
+        }
+        self.end()
+    }
+
+    fn end(&mut self) -> Effects {
+        std::mem::swap(&mut self.hits, &mut self.next);
+        let h = self.at(self.input.mouse);
+        if h != self.hovered {
+            self.hovered = h;
+            self.again = true;
+        }
+        if self.input.released {
+            self.press_id = None;
+        }
+        self.click_id = None;
+        let inp = &mut self.input;
+        (inp.pressed, inp.released, inp.click, inp.wheel) = (false, false, None, (0.0, 0.0));
+        inp.keys.clear();
+        inp.ime.clear();
+        let mut fx = Effects { cursor: std::mem::replace(&mut self.cursor, Cursor::Default), ..Default::default() };
+        let want = self.ime_want.take();
+        if want.is_some() != self.ime_on {
+            self.ime_on = want.is_some();
+            fx.ime_allowed = Some(self.ime_on);
+        }
+        fx.ime_area = want;
+        let target = self.tip_req.take().map(|t| t.0);
+        if target != self.tip_target {
+            self.tip_target = target;
+            self.tip_shown = None;
+            self.tip_epoch += 1;
+            if target.is_some() {
+                fx.tooltip_timer = Some(TIP_TOKEN | (self.tip_epoch & 0xFFFF_FFFF));
+            }
+        }
+        self.anims.retain(|_, a| std::mem::take(&mut a.touched));
+        self.moving_prev = self.moving;
+        fx.redraw = std::mem::take(&mut self.again) || self.moving;
+        fx
+    }
+}
+
+/// What a frame asks of the window (applied by `UiState::run`).
+#[derive(Default)]
+pub struct Effects {
+    pub cursor: Cursor,
+    pub ime_allowed: Option<bool>,
+    pub ime_area: Option<Rect>,
+    /// Arm a 600 ms timer that delivers this token.
+    pub tooltip_timer: Option<u64>,
+    pub redraw: bool,
+}
+
+// ---- widgets -------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Response {
+    pub id: Id,
+    pub rect: Rect,
+    pub hovered: bool,
+    /// The press started on this frame, on this widget.
+    pub pressed: bool,
+    /// The button is held and the press started here.
+    pub held: bool,
+    pub clicked: bool,
+    pub double_clicked: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ButtonStyle {
+    Primary,
+    Secondary,
+    Ghost,
+}
+
+pub struct MenuItem<'a> {
+    pub label: &'a str,
+    pub icon: Option<Icon>,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MenuResult {
+    Open,
+    Chosen(usize),
+    Dismissed,
+}
+
+/// Horizontal scroll state of a row.
+#[derive(Default)]
+pub struct HScroll {
+    /// Where the content is drawn now (follows `target` with a spatial spring).
+    pub offset: f32,
+    /// Where the scroll is going (arrows and wheel move this).
+    pub target: f32,
+    pub content: f32,
+    pub view: f32,
+}
+
+impl HScroll {
+    pub fn max(&self) -> f32 {
+        (self.content - self.view).max(0.0)
+    }
+    /// Sets the target offset; returns true when it changed.
+    pub fn to(&mut self, off: f32) -> bool {
+        let o = off.clamp(0.0, self.max());
+        let ch = (o - self.target).abs() > 0.01;
+        self.target = o;
+        ch
+    }
+    pub fn by(&mut self, dx: f32) -> bool {
+        self.to(self.target + dx)
+    }
+}
+
+/// Button builder: `Button::new(id, "Play").icon(Icon::Play).style(ButtonStyle::Primary).show(ui, rect)`.
+pub struct Button<'a> {
+    id: Id,
+    label: &'a str,
+    icon: Option<Icon>,
+    style: ButtonStyle,
+    enabled: bool,
+    h: f32,
+    pad: f32,
+}
+
+impl<'a> Button<'a> {
+    pub fn new(id: Id, label: &'a str) -> Button<'a> {
+        Button { id, label, icon: None, style: ButtonStyle::Secondary, enabled: true, h: 32.0, pad: 12.0 }
+    }
+    pub fn icon(mut self, i: Icon) -> Self {
+        self.icon = Some(i);
+        self
+    }
+    pub fn style(mut self, s: ButtonStyle) -> Self {
+        self.style = s;
+        self
+    }
+    pub fn enabled(mut self, e: bool) -> Self {
+        self.enabled = e;
+        self
+    }
+    pub fn height(mut self, h: f32) -> Self {
+        self.h = h;
+        self
+    }
+    pub fn pad(mut self, p: f32) -> Self {
+        self.pad = p;
+        self
+    }
+    fn tstyle(&self) -> TextStyle {
+        TextStyle::new(if self.style == ButtonStyle::Primary { Weight::Bold } else { Weight::Medium }, 14.0)
+    }
+    /// Width the button wants (label, icon and padding).
+    pub fn width(&self, ui: &mut Ui) -> f32 {
+        let ts = self.tstyle();
+        let t = if self.label.is_empty() { 0.0 } else { ui.tx.measure(self.label, &ts) };
+        let i = if self.icon.is_some() { 16.0 + if t > 0.0 { 6.0 } else { 0.0 } } else { 0.0 };
+        2.0 * self.pad + t + i
+    }
+    /// At `(x, y)`, as wide as its content.
+    pub fn show_at(self, ui: &mut Ui, x: f32, y: f32) -> Response {
+        let w = self.width(ui);
+        let r = Rect::new(x, y, w, self.h);
+        self.show(ui, r)
+    }
+    pub fn show(self, ui: &mut Ui, r: Rect) -> Response {
+        let pal = ui.pal;
+        let resp = if self.enabled { ui.interact(self.id, r) } else { Response { id: self.id, rect: r, ..Default::default() } };
+        if resp.hovered && self.enabled {
+            ui.set_cursor(Cursor::Pointer);
+        }
+        // M3: a container colour, with the state layer of the content colour on top.
+        let (bg, content) = match self.style {
+            ButtonStyle::Primary => (pal.ac_strong, pal.ac_ink),
+            ButtonStyle::Secondary => (pal.raised, pal.text),
+            ButtonStyle::Ghost => (Color::TRANSPARENT, pal.text),
+        };
+        let a = if self.enabled { 1.0 } else { 0.4 };
+        ui.p.fill_rounded_rect(r, pal.radius, bg.fade(a));
+        let t = if self.enabled { ui.state_layer(&resp, r, pal.radius, content) } else { 0.0 };
+        let fg = if self.style == ButtonStyle::Ghost { pal.text_3.lerp(pal.text, t.min(1.0)) } else { content };
+        let ts = self.tstyle();
+        let tw = if self.label.is_empty() { 0.0 } else { ui.tx.measure(self.label, &ts) };
+        let iw = if self.icon.is_some() { 16.0 + if tw > 0.0 { 6.0 } else { 0.0 } } else { 0.0 };
+        let mut x = r.x + (r.w - tw - iw) / 2.0;
+        if let Some(i) = self.icon {
+            ui.icon(Rect::new(x, r.y, 16.0, r.h), i, fg.fade(a), false);
+            x += iw;
+        }
+        if tw > 0.0 {
+            let b = ui.tx.baseline_in(r.y, r.h, &ts);
+            ui.tx.draw(ui.p, self.label, x, b, &ts, fg.fade(a));
+        }
+        resp
+    }
+}
+
+/// One frame's drawing and input surface.
+pub struct Ui<'a, 'b> {
+    st: &'a mut UiState,
+    pub p: &'a mut Painter<'b>,
+    pub tx: &'a mut Text,
+    pub pal: Palette,
+    /// Logical window size.
+    pub size: (f32, f32),
+    pub scale: f32,
+}
+
+impl Ui<'_, '_> {
+    // -- input --
+
+    pub fn mouse(&self) -> (f32, f32) {
+        self.st.input.mouse
+    }
+    pub fn hovered(&self, id: Id) -> bool {
+        self.st.hovered == Some(id)
+    }
+    pub fn hover_any(&self, ids: &[Id]) -> bool {
+        self.st.hovered.is_some_and(|h| ids.contains(&h))
+    }
+    pub fn press_count(&self) -> u32 {
+        self.st.input.press_count
+    }
+    pub fn shift(&self) -> bool {
+        self.st.input.shift
+    }
+    pub fn set_cursor(&mut self, c: Cursor) {
+        self.st.cursor = c;
+    }
+    /// Asks for another frame (state changed during this one).
+    pub fn request_redraw(&mut self) {
+        self.st.again = true;
+    }
+    /// A spring-animated value following `target` (see [`Motion`]). The first call with an id
+    /// starts at `target`; once settled it snaps and stops asking for frames, so idle stays free.
+    pub fn animate(&mut self, key: Id, target: f32, m: Motion) -> f32 {
+        self.animate_from(key, target, target, m)
+    }
+
+    /// Like `animate`, but a new animation starts at `from` (e.g. a sheet sliding in).
+    pub fn animate_from(&mut self, key: Id, from: f32, target: f32, m: Motion) -> f32 {
+        let dt = self.st.dt;
+        let a = self.st.anims.entry(key).or_insert(Anim { value: from, vel: 0.0, touched: false });
+        a.touched = true;
+        spring_step(a, target, m, dt);
+        if (a.value - target).abs() < 0.001 && a.vel.abs() < 0.01 {
+            (a.value, a.vel) = (target, 0.0);
+        } else {
+            self.st.moving = true;
+        }
+        a.value
+    }
+
+    /// Jumps an animation to `value` with no motion (e.g. after a wheel scroll).
+    pub fn snap(&mut self, key: Id, value: f32) {
+        self.st.anims.insert(key, Anim { value, vel: 0.0, touched: true });
+    }
+
+    /// Draws the M3 state layer of a widget: `content` over `r` at 8% (hover) or 10% (focus,
+    /// pressed), faded with an effects spring. Returns the animated hover amount 0..1.25.
+    pub fn state_layer(&mut self, resp: &Response, r: Rect, radius: f32, content: Color) -> f32 {
+        let on = if resp.held || (self.is_focused(resp.id) && !resp.hovered) { 1.25 } else if resp.hovered { 1.0 } else { 0.0 };
+        let t = self.animate(resp.id ^ 0x5157_4C59, on, Motion::EFFECTS_FAST);
+        if t > 0.01 {
+            self.p.fill_rounded_rect(r, radius, content.fade(0.08 * t));
+        }
+        t
+    }
+
+    pub fn focus(&self) -> Option<Id> {
+        self.st.focus
+    }
+    pub fn is_focused(&self, id: Id) -> bool {
+        self.st.focus == Some(id)
+    }
+    pub fn set_focus(&mut self, id: Option<Id>) {
+        self.st.focus = id;
+    }
+    /// Consumes a key press (ctrl and alt must match exactly, shift is ignored).
+    pub fn key(&mut self, key: Key, ctrl: bool, alt: bool) -> bool {
+        let keys = &mut self.st.input.keys;
+        match keys.iter().position(|k| k.key == key && k.mods.ctrl == ctrl && k.mods.alt == alt) {
+            Some(i) => {
+                keys.remove(i);
+                true
+            }
+            None => false,
+        }
+    }
+    /// The part of `r` the current clip leaves visible.
+    pub fn visible_rect(&self, r: Rect) -> Rect {
+        r.intersect(&self.p.clip_rect())
+    }
+    pub fn visible(&self, r: Rect) -> bool {
+        !self.visible_rect(r).is_empty()
+    }
+
+    /// Registers `r` (limited to the clip) as a hit target and reports what happened to it.
+    pub fn interact(&mut self, id: Id, r: Rect) -> Response {
+        let vis = self.visible_rect(r);
+        let mut resp = Response { id, rect: r, ..Default::default() };
+        if vis.is_empty() {
+            return resp;
+        }
+        self.st.next.push((vis, id));
+        let s = &*self.st;
+        resp.hovered = s.hovered == Some(id);
+        resp.pressed = s.input.pressed && s.press_id == Some(id);
+        resp.held = s.input.down && s.press_id == Some(id);
+        if let Some(count) = s.input.click {
+            resp.clicked = s.press_id == Some(id) && s.click_id == Some(id);
+            resp.double_clicked = resp.clicked && count >= 2;
+        }
+        resp
+    }
+
+    // -- text and icons --
+
+    pub fn measure(&mut self, s: &str, st: &TextStyle) -> f32 {
+        self.tx.measure(s, st)
+    }
+    /// One line centred vertically in `r`, end ellipsis at `r.w`. Returns the drawn width.
+    pub fn text(&mut self, r: Rect, s: &str, st: &TextStyle, c: Color, a: Align) -> f32 {
+        if !self.visible(r) {
+            return 0.0;
+        }
+        let b = self.tx.baseline_in(r.y, r.h, st);
+        if a == Align::Left {
+            return self.tx.draw_ellipsis(self.p, s, r.x, b, r.w, st, c);
+        }
+        let t = self.tx.fit_end(s, r.w, st);
+        let w = self.tx.measure(&t, st);
+        let x = if a == Align::Right { r.right() - w } else { r.x + (r.w - w) / 2.0 };
+        self.tx.draw(self.p, &t, x, b, st, c)
+    }
+    /// Word-wrapped text from the top-left of `r`, wrapped at `r.w`; returns the number of lines.
+    pub fn text_wrapped(&mut self, r: Rect, max_lines: usize, lh: f32, s: &str, st: &TextStyle, c: Color) -> usize {
+        self.tx.draw_wrapped(self.p, s, r.x, r.y, r.w, max_lines, lh, st, c)
+    }
+    /// An icon centred in `r` at the nearest built size to 16 (`mirror` flips it horizontally,
+    /// which is how chevron-right is made).
+    pub fn icon(&mut self, r: Rect, i: Icon, c: Color, mirror: bool) {
+        let m = icon(i, 16, self.scale);
+        if mirror {
+            self.p.draw_mask_flipped(&m, r, c);
+        } else {
+            self.p.draw_mask(&m, r, c);
+        }
+    }
+
+    // -- widgets --
+
+    /// A 32x32-style ghost button holding only an icon.
+    pub fn icon_button(&mut self, id: Id, r: Rect, i: Icon, mirror: bool, enabled: bool) -> Response {
+        let pal = self.pal;
+        let resp = if enabled { self.interact(id, r) } else { Response { id, rect: r, ..Default::default() } };
+        if resp.hovered && enabled {
+            self.set_cursor(Cursor::Pointer);
+        }
+        let t = if enabled { self.state_layer(&resp, r, pal.radius, pal.text) } else { 0.0 };
+        self.icon(r, i, pal.text_3.lerp(pal.text, t.min(1.0)).fade(if enabled { 1.0 } else { 0.3 }), mirror);
+        resp
+    }
+
+    pub fn checkbox(&mut self, id: Id, r: Rect, checked: bool) -> Response {
+        let pal = self.pal;
+        let resp = self.interact(id, r);
+        if resp.hovered {
+            self.set_cursor(Cursor::Pointer);
+        }
+        self.p.fill_rounded_rect(r, 4.0, if checked { pal.ac_strong } else { Color::TRANSPARENT });
+        if !checked {
+            self.p.stroke_rounded_rect(r, 4.0, if resp.hovered { pal.text_3 } else { pal.line_field });
+        }
+        if checked {
+            self.icon(r, Icon::Check, pal.ac_ink, false);
+        }
+        resp
+    }
+
+    /// `[-] value [+]` at `(x, y)`; returns true when `value` changed.
+    pub fn stepper(&mut self, id: Id, x: f32, y: f32, value: &mut i32, min: i32, max: i32) -> bool {
+        let st = TextStyle::new(Weight::Medium, 14.0);
+        let (m, v, pl) = (Rect::new(x, y, 32.0, 32.0), Rect::new(x + 32.0, y, 56.0, 32.0), Rect::new(x + 88.0, y, 32.0, 32.0));
+        let before = *value;
+        if self.icon_button(id, m, Icon::Minus, false, *value > min).clicked {
+            *value -= 1;
+        }
+        if self.icon_button(id.wrapping_add(1), pl, Icon::Plus, false, *value < max).clicked {
+            *value += 1;
+        }
+        let c = self.pal.text;
+        self.text(v, &value.to_string(), &st, c, Align::Center);
+        *value != before
+    }
+
+    /// A single-line field with focus handling: click focuses, a click elsewhere blurs, keys and
+    /// IME go to it while focused. Returns what the keyboard asked for (`Submit`, `Escape`, ...).
+    pub fn text_field(&mut self, id: Id, r: Rect, f: &mut TextField, style: &FieldStyle) -> FieldAction {
+        let resp = self.interact(id, r);
+        if resp.hovered {
+            self.set_cursor(Cursor::Text);
+        }
+        let (mx, shift) = (self.st.input.mouse.0, self.st.input.shift);
+        if self.st.input.pressed {
+            if resp.pressed {
+                self.st.focus = Some(id);
+                f.mouse_down(self.tx, r, style, mx, shift, self.st.input.press_count);
+            } else if self.is_focused(id) {
+                self.st.focus = None;
+            }
+        }
+        let mut act = FieldAction::None;
+        let focused = self.is_focused(id);
+        if focused {
+            if self.st.input.down {
+                if f.mouse_drag(self.tx, r, style, mx) {
+                    act = FieldAction::Changed;
+                }
+            } else if f.is_dragging() {
+                f.mouse_up();
+            }
+            let keys = std::mem::take(&mut self.st.input.keys);
+            for k in keys {
+                match f.key(&k) {
+                    FieldAction::None => self.st.input.keys.push(k),
+                    a => act = a,
+                }
+            }
+            for e in std::mem::take(&mut self.st.input.ime) {
+                if f.ime(&e) {
+                    act = FieldAction::Changed;
+                }
+            }
+            if act == FieldAction::Escape {
+                self.st.focus = None;
+            }
+        }
+        let focused = self.is_focused(id);
+        f.draw(self.p, self.tx, r, style, focused);
+        if focused {
+            self.st.ime_want = Some(f.caret_rect());
+        }
+        act
+    }
+
+    /// Wheel-scrolled horizontal strip. `f` gets the content origin (view.x - offset, view.y).
+    pub fn hscroll(&mut self, key: Id, view: Rect, s: &mut HScroll, content_w: f32, f: impl FnOnce(&mut Ui, Rect)) {
+        s.content = content_w;
+        s.view = view.w;
+        let akey = key ^ 0x4853_4352;
+        if view.contains(self.st.input.mouse.0, self.st.input.mouse.1) {
+            let dx = std::mem::take(&mut self.st.input.wheel.0);
+            if dx != 0.0 {
+                // the wheel is already smoothed by the kit: follow it exactly
+                s.by(dx);
+                s.offset = s.target;
+                self.snap(akey, s.target);
+            }
+        }
+        s.to(s.target);
+        let max = s.max();
+        s.offset = self.animate(akey, s.target, Motion::SPATIAL_DEFAULT).clamp(0.0, max);
+        self.p.push_clip(view);
+        f(self, Rect::new(view.x - s.offset, view.y, content_w, view.h));
+        self.p.pop_clip();
+    }
+
+    /// The two 28x28 arrow buttons of a row, right edge at `right`; scrolls `s` by `page`.
+    pub fn arrows(&mut self, key: u32, right: f32, y: f32, s: &mut HScroll, page: f32) {
+        let l = Rect::new(right - 60.0, y, 28.0, 28.0);
+        let r = Rect::new(right - 28.0, y, 28.0, 28.0);
+        let at_start = s.target <= 0.5;
+        let at_end = s.target >= s.max() - 0.5;
+        if self.icon_button(id("arrow-l", key), l, Icon::ChevronLeft, false, !at_start).clicked {
+            s.by(-page);
+        }
+        if self.icon_button(id("arrow-r", key), r, Icon::ChevronLeft, true, !at_end).clicked {
+            s.by(page);
+        }
+    }
+
+    /// Vertical scroll area: wheel, thumb drag, clip and scrollbar. `f(ui, origin_y)` draws the
+    /// content from `origin_y` and returns its height.
+    pub fn vscroll(&mut self, key: Id, view: Rect, s: &mut Scroll, f: impl FnOnce(&mut Ui, f32) -> f32) {
+        let (mx, my) = self.st.input.mouse;
+        if view.contains(mx, my) {
+            let dy = std::mem::take(&mut self.st.input.wheel.1);
+            s.by(dy);
+        }
+        let used = s.offset;
+        self.p.push_clip(view);
+        let h = f(self, view.y - used);
+        self.p.pop_clip();
+        s.set_metrics(h, view.h);
+        if (s.offset - used).abs() > 0.01 {
+            self.st.again = true;
+        }
+        if s.max() > 0.0 {
+            let track = Scroll::track(view);
+            let resp = self.interact(key, track);
+            if resp.pressed {
+                s.mouse_down(mx, my, track);
+                self.st.again = true;
+            }
+            if s.is_dragging() {
+                if self.st.input.down {
+                    s.mouse_move(my, track);
+                } else {
+                    s.mouse_up();
+                }
+                self.st.again = true;
+            }
+            let c = self.pal.text_3.fade(if resp.hovered || s.is_dragging() { 0.6 } else { 0.35 });
+            s.draw_scrollbar(self.p, track, c);
+        }
+    }
+
+    /// Shows `label` under the widget after the pointer rested on it for 600 ms.
+    pub fn tooltip(&mut self, r: &Response, label: &str) {
+        if r.hovered {
+            self.st.tip_req = Some((r.id, r.rect, label.to_string()));
+        }
+    }
+
+    fn draw_tooltip(&mut self) {
+        let Some((tid, anchor, label)) = self.st.tip_req.clone() else { return };
+        if self.st.tip_shown != Some(tid) {
+            return;
+        }
+        let ts = TextStyle::new(Weight::Regular, 13.0);
+        let w = self.tx.measure(&label, &ts) + 16.0;
+        let h = 28.0;
+        let (ww, wh) = self.size;
+        let mut y = anchor.bottom() + 6.0;
+        if y + h > wh {
+            y = anchor.y - h - 6.0;
+        }
+        let x = (anchor.x + (anchor.w - w) / 2.0).clamp(4.0, (ww - w - 4.0).max(4.0));
+        let r = Rect::new(x, y, w, h);
+        let pal = self.pal;
+        self.p.fill_rounded_rect(r, 4.0, pal.raised);
+        self.p.stroke_rounded_rect(r, 4.0, pal.line);
+        self.text(r, &label, &ts, pal.text, Align::Center);
+    }
+
+    /// A popup under `anchor` (right edges aligned, flipped above when it does not fit) over a
+    /// click-away scrim. Esc or a click outside dismisses.
+    pub fn menu(&mut self, key: &str, anchor: Rect, width: f32, items: &[MenuItem]) -> MenuResult {
+        let pal = self.pal;
+        let (ww, wh) = self.size;
+        let scrim = self.interact(id(key, 0xFFFF), Rect::new(0.0, 0.0, ww, wh));
+        let h = items.len() as f32 * 32.0 + 8.0;
+        let mut y = anchor.bottom() + 4.0;
+        if y + h > wh {
+            y = (anchor.y - h - 4.0).max(4.0);
+        }
+        let x = (anchor.right() - width).clamp(8.0, (ww - width - 8.0).max(8.0));
+        let panel = Rect::new(x, y, width, h);
+        self.interact(id(key, 0xFFFE), panel);
+        self.p.fill_rounded_rect(panel, 4.0, pal.raised);
+        self.p.stroke_rounded_rect(panel, 4.0, pal.line);
+        let ts = TextStyle::new(Weight::Regular, 14.0);
+        let mut out = MenuResult::Open;
+        for (i, it) in items.iter().enumerate() {
+            let row = Rect::new(x + 4.0, y + 4.0 + i as f32 * 32.0, width - 8.0, 32.0);
+            let resp = if it.enabled { self.interact(id(key, i as u32), row) } else { Response::default() };
+            if resp.hovered {
+                self.set_cursor(Cursor::Pointer);
+            }
+            if it.enabled {
+                self.state_layer(&resp, row, 4.0, pal.text);
+            }
+            let c = if it.enabled { pal.text } else { pal.text_3.fade(0.5) };
+            if let Some(ic) = it.icon {
+                self.icon(Rect::new(row.x + 8.0, row.y, 16.0, 32.0), ic, c, false);
+            }
+            self.text(Rect::new(row.x + 32.0, row.y, row.w - 40.0, 32.0), it.label, &ts, c, Align::Left);
+            if resp.clicked {
+                out = MenuResult::Chosen(i);
+            }
+        }
+        if out == MenuResult::Open && (scrim.clicked || self.key(Key::Escape, false, false)) {
+            out = MenuResult::Dismissed;
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn justified_grid_matches_the_spec() {
+        let g = Grid::justified(32.0, 1280.0 - 64.0, 180.0, 340.0, 20.0, 28.0);
+        assert_eq!((g.cols, g.gap), (6, 27.0));
+        let g = Grid::justified(32.0, 900.0 - 64.0, 180.0, 340.0, 20.0, 28.0);
+        assert_eq!((g.cols, g.gap), (4, 38.0));
+        let g = Grid::justified(32.0, 100.0, 180.0, 340.0, 20.0, 28.0);
+        assert_eq!((g.cols, g.gap), (1, 0.0));
+        assert_eq!(g.cell(2, 10.0), Rect::new(32.0, 10.0 + 2.0 * 368.0, 180.0, 340.0));
+        let g = Grid::justified(32.0, 1216.0, 180.0, 340.0, 20.0, 28.0);
+        assert_eq!(g.cell(7, 0.0), Rect::new(32.0 + 207.0, 368.0, 180.0, 340.0));
+        assert_eq!((g.rows(7), g.height(7), g.height(0)), (2, 708.0, 0.0));
+    }
+
+    fn pal() -> Palette {
+        let c = Color::rgb(0x808080);
+        Palette { text: c, text_3: c, ac: c, ac_strong: c, ac_ink: c, raised: c, raised2: c, surface: c, line: c, line_field: c, radius: 10.0 }
+    }
+
+    /// Runs one frame with a single button at (10, 10, 80, 32) and returns its response.
+    fn frame(ui: &mut UiState, tx: &mut Text, buf: &mut [u32], extra: impl FnOnce(&mut Ui)) -> (Response, Effects) {
+        let mut out = Response::default();
+        let mut p = Painter::new(buf, 200, 100, 1.0);
+        let fx = ui.frame((200.0, 100.0), 1.0, &mut p, tx, |ui| {
+            out = Button::new(id("b", 0), "Go").show(ui, Rect::new(10.0, 10.0, 80.0, 32.0));
+            extra(ui);
+        });
+        (out, fx)
+    }
+
+    fn ev(e: Event<()>, ui: &mut UiState) -> bool {
+        ui.feed(&e, false)
+    }
+
+    #[test]
+    fn a_click_is_seen_by_the_widget_pressed_and_released_on_it() {
+        let (mut ui, mut tx, mut buf) = (UiState::new(pal()), Text::new(1.0), vec![0u32; 200 * 100]);
+        frame(&mut ui, &mut tx, &mut buf, |_| {});
+        // hover resolves from the previous frame's hit list, and asks for a redraw
+        assert!(ev(Event::MouseMove { x: 20.0, y: 20.0 }, &mut ui));
+        let (r, _) = frame(&mut ui, &mut tx, &mut buf, |_| {});
+        assert!(r.hovered && !r.clicked);
+        // nothing changes while the pointer moves inside the same widget
+        assert!(!ev(Event::MouseMove { x: 22.0, y: 21.0 }, &mut ui));
+        ev(Event::MouseDown { button: MouseButton::Left, x: 22.0, y: 21.0, count: 1 }, &mut ui);
+        ev(Event::MouseUp { button: MouseButton::Left, x: 22.0, y: 21.0 }, &mut ui);
+        ev(Event::Click { button: MouseButton::Left, x: 22.0, y: 21.0, count: 1 }, &mut ui);
+        let (r, _) = frame(&mut ui, &mut tx, &mut buf, |_| {});
+        assert!(r.clicked && r.pressed && !r.double_clicked);
+        // consumed: the next frame sees no click
+        let (r, _) = frame(&mut ui, &mut tx, &mut buf, |_| {});
+        assert!(!r.clicked && r.hovered);
+        // pressed on the button, released elsewhere: no click
+        ev(Event::MouseDown { button: MouseButton::Left, x: 22.0, y: 21.0, count: 1 }, &mut ui);
+        ev(Event::MouseMove { x: 150.0, y: 80.0 }, &mut ui);
+        ev(Event::MouseUp { button: MouseButton::Left, x: 150.0, y: 80.0 }, &mut ui);
+        let (r, _) = frame(&mut ui, &mut tx, &mut buf, |_| {});
+        assert!(!r.clicked && !r.hovered);
+    }
+
+    #[test]
+    fn later_widgets_are_on_top_and_clipped_ones_do_not_hit() {
+        let (mut ui, mut tx, mut buf) = (UiState::new(pal()), Text::new(1.0), vec![0u32; 200 * 100]);
+        let both = |ui: &mut Ui| {
+            let over = ui.interact(id("over", 0), Rect::new(0.0, 0.0, 50.0, 50.0));
+            ui.p.push_clip(Rect::new(0.0, 0.0, 200.0, 100.0));
+            let hidden = ui.interact(id("hidden", 0), Rect::new(0.0, 200.0, 50.0, 50.0));
+            ui.p.pop_clip();
+            assert!(!hidden.hovered);
+            let _ = over;
+        };
+        frame(&mut ui, &mut tx, &mut buf, both);
+        ev(Event::MouseMove { x: 20.0, y: 20.0 }, &mut ui);
+        frame(&mut ui, &mut tx, &mut buf, |ui| {
+            // the button was registered first inside `frame`; `over` comes after and wins
+            let over = ui.interact(id("over", 0), Rect::new(0.0, 0.0, 50.0, 50.0));
+            assert!(over.hovered);
+        });
+    }
+
+    #[test]
+    fn animation_settles_and_stops_asking_for_frames() {
+        let (mut ui, mut tx, mut buf) = (UiState::new(pal()), Text::new(1.0), vec![0u32; 200 * 100]);
+        ui.set_dt(1.0 / 60.0);
+        let mut run = |ui: &mut UiState, target: f32| {
+            let mut v = 0.0;
+            let mut p = Painter::new(&mut buf, 200, 100, 1.0);
+            let fx = ui.frame((200.0, 100.0), 1.0, &mut p, &mut tx, |u| v = u.animate(7, target, Motion::EFFECTS_DEFAULT));
+            (v, fx.redraw)
+        };
+        assert_eq!(run(&mut ui, 0.0), (0.0, false)); // first sight: starts at the target
+        let (v, again) = run(&mut ui, 1.0);
+        assert!(v > 0.0 && v < 1.0 && again);
+        let mut last = (v, again);
+        for _ in 0..120 {
+            let next = run(&mut ui, 1.0);
+            assert!(next.0 >= last.0 - 1e-6 && next.0 <= 1.0 + 1e-6, "effects springs do not overshoot");
+            last = next;
+        }
+        assert_eq!(last, (1.0, false), "snapped and idle");
+    }
+
+    #[test]
+    fn splits_flows_and_ids() {
+        let r = Rect::new(10.0, 20.0, 100.0, 50.0);
+        let (a, b) = r.split_left(30.0);
+        assert_eq!((a, b), (Rect::new(10.0, 20.0, 30.0, 50.0), Rect::new(40.0, 20.0, 70.0, 50.0)));
+        let (a, b) = r.split_right(30.0);
+        assert_eq!((a.w, b.x, b.w), (70.0, 80.0, 30.0));
+        let (a, b) = r.split_top(10.0);
+        assert_eq!((a.h, b.y, b.h), (10.0, 30.0, 40.0));
+        let (a, b) = r.split_bottom(60.0);
+        assert_eq!((a.h, b.y, b.h), (0.0, 20.0, 50.0));
+        assert_eq!(r.inset_xy(5.0, 10.0), Rect::new(15.0, 30.0, 90.0, 30.0));
+        assert_eq!(r.centered(20.0, 10.0), Rect::new(50.0, 40.0, 20.0, 10.0));
+        let mut f = Flow::row(0.0, 5.0, 4.0);
+        let (x, y) = (f.next(10.0, 8.0), f.next(6.0, 8.0));
+        assert_eq!((x.x, y.x, y.y), (0.0, 14.0, 5.0));
+        let mut c = Flow::column(1.0, 0.0, 2.0);
+        c.skip(3.0);
+        assert_eq!(c.next(5.0, 5.0).y, 3.0);
+        assert_eq!(c.next(5.0, 5.0).y, 10.0);
+        assert_ne!(id("card", 1), id("card", 2));
+        assert_eq!(id("card", 1), id("card", 1));
+    }
+}
