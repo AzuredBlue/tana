@@ -158,6 +158,14 @@ pub struct Settings {
     pub title_language: TitleLanguage,
     /// Minutes between list syncs while the window is in use.
     pub sync_minutes: u32,
+    /// Every animation jumps to its target (UI only).
+    pub reduce_motion: bool,
+    /// Libraries (by name) kept off the tab bar and the home rows.
+    pub hidden_libraries: Vec<String>,
+    /// Library names in the user's order; libraries not listed follow in the default order.
+    pub library_order: Vec<String>,
+    /// Chosen sort of each library by name (the UI's own key, e.g. `recently-added`).
+    pub library_sort: BTreeMap<String, String>,
 }
 
 impl Default for Settings {
@@ -170,6 +178,10 @@ impl Default for Settings {
             after_play: AfterPlay::Stay,
             title_language: TitleLanguage::English,
             sync_minutes: 5,
+            reduce_motion: false,
+            hidden_libraries: Vec::new(),
+            library_order: Vec::new(),
+            library_sort: BTreeMap::new(),
         }
     }
 }
