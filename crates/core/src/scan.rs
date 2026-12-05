@@ -199,7 +199,11 @@ fn scan_dir(dir: &Path, name: String, depth: usize, out: &mut Vec<FolderScan>) {
         // A pack or a category: its subfolders are the shows.
         if depth < MAX_NEST {
             for sub in subdirs(dir) {
-                let display = format!("{name} / {}", name_of(&sub));
+                // A show is named by its own folder ("Kaiju No. 8"), never by the category or
+                // section folders above it (those are `FolderScan::category`). Only a bare
+                // "Season 2" folder needs its parent to say which show it is.
+                let own = name_of(&sub);
+                let display = if crate::matcher::is_season_only(&own) { format!("{} / {own}", name_of(dir)) } else { own };
                 scan_dir(&sub, display, depth + 1, out);
             }
         }
@@ -352,6 +356,27 @@ mod tests {
         let extras: Vec<_> = scans[0].files.iter().filter(|f| f.in_subfolder).collect();
         assert_eq!(extras.len(), 1);
         assert_eq!(extras[0].file_name, "Show - NCED.mkv");
+    }
+
+    #[test]
+    fn nested_shows_are_named_by_their_own_folder() {
+        let dir = TempDir::new();
+        touch(&dir.0.join("Seasonal").join("Dandadan").join("[SubsPlease] Dandadan - 01 (1080p).mkv"), 1);
+        touch(&dir.0.join("Seasonal").join("Fall 2025").join("Kaiju No. 8").join("Kaiju No. 8 - 01.mkv"), 1);
+        touch(&dir.0.join("Non seasonal").join("Cowboy Bebop").join("Cowboy Bebop - 01.mkv"), 1);
+        touch(&dir.0.join("Seasonal").join("Frieren").join("Season 2").join("Frieren - 01.mkv"), 1);
+        let scans = scan_library(&[dir.0.clone()]);
+        let mut named: Vec<_> = scans.iter().map(|s| (s.name.as_str(), s.category.as_str())).collect();
+        named.sort();
+        assert_eq!(
+            named,
+            [
+                ("Cowboy Bebop", "Non seasonal"),
+                ("Dandadan", "Seasonal"),
+                ("Frieren / Season 2", "Seasonal"),
+                ("Kaiju No. 8", "Seasonal"),
+            ]
+        );
     }
 
     #[test]

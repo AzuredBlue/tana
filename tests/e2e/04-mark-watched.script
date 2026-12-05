@@ -3,7 +3,7 @@ engine on
 wait_for provisional false
 click 307 24
 click 122 262
-expect_route show:Seasonal / Dandadan
+expect_route show:Dandadan
 wait 800
 # the check box of episode 1
 click 60 543

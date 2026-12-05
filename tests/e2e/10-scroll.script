@@ -36,5 +36,5 @@ expect_same showtop 0 60 1280 300
 # back to a tall window: the page reflows, nothing is stuck
 size 1280x800
 wait 500
-expect_route show:Seasonal / Dandadan
+expect_route show:Dandadan
 wait_idle

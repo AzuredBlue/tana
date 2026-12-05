@@ -4,7 +4,7 @@ wait_for provisional false
 expect_no_file $TANA_FAKE_OUT
 click 307 24
 click 122 262
-expect_route show:Seasonal / Dandadan
+expect_route show:Dandadan
 wait 800
 # "Play episode 1"
 click 315 384

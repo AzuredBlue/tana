@@ -33,7 +33,7 @@ wait 800
 expect sheet none
 # Backspace and Alt+Left leave a show, Escape too
 click 122 262
-expect_route show:Seasonal / Dandadan
+expect_route show:Dandadan
 wait 500
 key Backspace
 expect_route library:Seasonal

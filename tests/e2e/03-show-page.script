@@ -3,7 +3,7 @@ engine on
 wait_for provisional false
 click 307 24
 click 122 262
-expect_route show:Seasonal / Dandadan
+expect_route show:Dandadan
 expect show Dandadan
 expect_eq progress:Dandadan 0
 expect_eq next:Dandadan 1
@@ -14,7 +14,7 @@ click 52 84
 expect_route library:Seasonal
 # open it again, leave with the keyboard
 click 122 262
-expect_route show:Seasonal / Dandadan
+expect_route show:Dandadan
 wait 500
 key Escape
 expect_route library:Seasonal
