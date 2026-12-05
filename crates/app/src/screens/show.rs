@@ -13,8 +13,8 @@ use tana_core::model::now;
 use tana_core::scan::VideoFile;
 use tana_kit::ui::id;
 use tana_kit::{
-    Align, Button, ButtonSize, ButtonVariant, Color, Cursor, Icon, Image, ImageCache, ListItem, MenuItem, MenuResult, Motion, Rect, Response, Scroll,
-    Source, Ui,
+    Accents, Align, Button, ButtonSize, ButtonVariant, Color, Cursor, GroupButton, Icon, IconButton, Image, ImageCache, ListItem, MenuItem, MenuResult, Motion,
+    Palette, Rect, Response, Scroll, Source, Ui, shape,
 };
 
 use super::card;
@@ -27,6 +27,10 @@ const BANNER_KEY: u64 = 1 << 40;
 const BANNER_H: f32 = 240.0;
 const ROW_H: f32 = 56.0;
 const TEXT_X: f32 = 240.0;
+/// M3 shape `large increased`: the cover on the show page (posters in grids stay at 12).
+const COVER_RADIUS: f32 = 20.0;
+/// Gap between connected list rows.
+const ROW_GAP: f32 = 3.0;
 
 #[derive(Default)]
 pub struct State {
@@ -277,7 +281,8 @@ fn tidy_path(p: &std::path::Path) -> String {
 struct Page<'a> {
     show: &'a Show,
     key: &'a ShowKey,
-    tint: Color,
+    /// The app scheme: controls that are not the show's own (back, settings, open folder).
+    base: Palette,
     banner: Option<Arc<Image>>,
     poster: Option<Arc<Image>>,
     provisional: bool,
@@ -338,10 +343,18 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
 
     let enter = ui.animate_from(id("show-enter", 0), 1.0, 0.0, Motion::EFFECTS_DEFAULT);
     let lift = ui.animate_from(id("show-lift", 0), 16.0, 0.0, Motion::SPATIAL_DEFAULT);
+    // per-show accent roles (Tonal Spot from the stored cover colour, nothing decoded); the
+    // surfaces stay on the app scheme, and the page fades its accents in from the app's
+    let base = ui.pal;
+    let seed = show.media.as_ref().and_then(|m| m.cover_color.as_deref()).and_then(|c| u32::from_str_radix(c.trim_start_matches('#'), 16).ok());
+    if let Some(accents) = seed.and_then(|c| Accents::tonal_spot(Color::rgb(c))) {
+        let t = ui.animate_from(id("show-accent", 0), 0.0, 1.0, Motion::EFFECTS_DEFAULT).clamp(0.0, 1.0);
+        ui.pal = accents.blend_into(&base, t);
+    }
     let page = Page {
         show,
         key: &key,
-        tint: st.tints.get(idx).copied().unwrap_or(AC_SOFT),
+        base,
         banner,
         poster,
         provisional: shelf.provisional,
@@ -355,6 +368,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     if enter > 0.004 {
         ui.p.fill_rect(view, SURFACE.fade(enter));
     }
+    ui.pal = base;
 
     if st.show.menu
         && let Some(anchor) = menu_anchor
@@ -390,7 +404,11 @@ fn draw(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, view: 
         ui.p.fill_rect(Rect::new(0.0, y0, w, BANNER_H), SURFACE.fade(0.35));
         ui.p.fill_gradient_v(Rect::new(0.0, y0 + 40.0, w, BANNER_H - 40.0), SURFACE.fade(0.0), SURFACE);
     }
-    if ui.tonal_icon_button(id("show-back", 0), Rect::new(GUTTER, y0 + 16.0, 40.0, 40.0), Icon::ChevronLeft, true).clicked {
+    let accent = ui.pal;
+    ui.pal = pg.base;
+    let back = Rect::new(GUTTER, y0 + 16.0, 40.0, 40.0);
+    ui.p.fill_rounded_rect(back, 20.0, hud());
+    if IconButton::new(id("show-back", 0), Icon::ChevronLeft).fit(40.0).show(ui, back).clicked {
         out.push(Action::Back);
     }
     let settings = Button::new(id("show-settings", 0), "Show settings").icon(Icon::Sliders).variant(ButtonVariant::Tonal).size(ButtonSize::S);
@@ -398,20 +416,21 @@ fn draw(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, view: 
     if settings.show(ui, Rect::new(w - GUTTER - sw, y0 + 16.0, sw, 40.0)).clicked {
         out.push(Action::OpenSheet(Sheet::ShowSettings(key.clone())));
     }
+    ui.pal = accent;
 
     // poster
     let poster = Rect::new(GUTTER, y0 + 120.0, CARD_W, CARD_H);
     let greyed = show.folder.is_none();
     match &pg.poster {
-        Some(img) => ui.p.draw_image(img, poster, POSTER_RADIUS, if greyed { 0.45 } else { 1.0 }, greyed),
+        Some(img) => ui.p.draw_image(img, poster, COVER_RADIUS, if greyed { 0.45 } else { 1.0 }, greyed),
         None => {
-            ui.p.fill_rounded_rect(poster, POSTER_RADIUS, SURFACE_CONTAINER);
+            ui.p.fill_rounded_rect(poster, COVER_RADIUS, SURFACE_CONTAINER);
             if media.is_none() {
                 ui.text_wrapped(Rect::new(poster.x + 14.0, poster.y + 14.0, CARD_W - 28.0, 0.0), 6, POSTER_NAME.lh, &show.title, &POSTER_NAME.s, TEXT);
             }
         }
     }
-    ui.p.stroke_rounded_rect(poster, POSTER_RADIUS, edge());
+    ui.p.stroke_rounded_rect(poster, COVER_RADIUS, edge());
 
     // title, facts and actions rise a little as the page comes in
     let ty = y0 + pg.lift;
@@ -420,45 +439,71 @@ fn draw(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, view: 
     if let Some(alt) = alt_title(show) {
         ui.text(Rect::new(TEXT_X, ty + 212.0, text_w, SHOW_ALT_TITLE.lh), &alt, &SHOW_ALT_TITLE.s, TEXT_3, Align::Left);
     }
-    let mut x = TEXT_X;
-    for (label, value) in facts(show) {
-        let cw = ui.measure(&value, &LABEL_LARGE.s).max(ui.measure(label, &LABEL_MEDIUM.s));
-        ui.text(Rect::new(x, ty + 252.0, cw, 16.0), label, &LABEL_MEDIUM.s, TEXT_3, Align::Left);
-        ui.text(Rect::new(x, ty + 268.0, cw, 20.0), &value, &LABEL_LARGE.s, TEXT, Align::Left);
-        x += cw + 32.0;
+    // the facts sit in one `surface-container-high` card, no separators
+    let facts = facts(show);
+    if !facts.is_empty() {
+        let cols: Vec<f32> = facts.iter().map(|(label, value)| ui.measure(value, &LABEL_LARGE.s).max(ui.measure(label, &LABEL_MEDIUM.s))).collect();
+        let cw = cols.iter().sum::<f32>() + 32.0 * (cols.len() - 1) as f32 + 40.0;
+        ui.p.fill_rounded_rect(Rect::new(TEXT_X, ty + 242.0, cw, 56.0), 20.0, SURFACE_CONTAINER_HIGH);
+        let mut x = TEXT_X + 20.0;
+        for ((label, value), cw) in facts.iter().zip(&cols) {
+            ui.text(Rect::new(x, ty + 252.0, *cw, 16.0), label, &LABEL_MEDIUM.s, TEXT_3, Align::Left);
+            ui.text(Rect::new(x, ty + 268.0, *cw, 20.0), value, &LABEL_LARGE.s, TEXT, Align::Left);
+            x += cw + 32.0;
+        }
     }
+    // actions: a connected group, the main one filled with the show's primary
     let mut ax = TEXT_X;
+    let ay = ty + 316.0;
     if !pg.provisional {
         match primary(show, now()) {
             Primary::Play(ep, movie) => {
                 let label = if movie { "Play movie".to_string() } else { format!("Play episode {ep}") };
-                let b = Button::new(id("show-play", 0), &label).icon(Icon::Play).variant(ButtonVariant::Filled).size(ButtonSize::S);
-                let bw = b.width(ui);
-                if b.show(ui, Rect::new(ax, ty + 312.0, bw, 40.0)).clicked {
-                    out.push(Action::Play { key: key.clone(), episode: ep });
+                let items = [
+                    GroupButton::new(&label, ButtonVariant::Filled).icon(Icon::Play),
+                    GroupButton::new("Mark watched", ButtonVariant::Tonal).icon(Icon::Check),
+                    GroupButton::new("", ButtonVariant::Tonal).icon(Icon::More),
+                ];
+                let (hit, r) = ui.connected_group(0x5348_4752, ax, ay, &items);
+                match hit {
+                    Some(0) => out.push(Action::Play { key: key.clone(), episode: ep }),
+                    Some(1) => {
+                        out.push(Action::Engine(Command::SetProgress { key: key.clone(), episode: ep }));
+                        out.push(Action::Toast(toggle_toast(show.progress, ep), ToastKind::Info));
+                    }
+                    Some(_) => st.show.menu = !st.show.menu,
+                    None => {}
                 }
-                ax += bw + 16.0;
+                *menu_anchor = Some(Rect::new(r.right() - 48.0, r.y, 48.0, 48.0));
+                ax = r.right() + 16.0;
             }
             Primary::UpToDate(text) => {
-                ax += ui.text(Rect::new(ax, ty + 312.0, text_w, 40.0), &text, &UI.s, TEXT_2, Align::Left) + 16.0;
+                let items = [GroupButton::new("", ButtonVariant::Tonal).icon(Icon::More)];
+                let (hit, r) = ui.connected_group(0x5348_4752, ax, ay, &items);
+                if hit.is_some() {
+                    st.show.menu = !st.show.menu;
+                }
+                *menu_anchor = Some(r);
+                ax = r.right() + 16.0;
+                ax += ui.text(Rect::new(ax, ay, text_w, 48.0), &text, &UI.s, TEXT_2, Align::Left) + 16.0;
             }
             Primary::LinkFolder => {
-                let b = Button::new(id("show-link", 0), "Link folder").icon(Icon::Link).variant(ButtonVariant::Filled).size(ButtonSize::S);
-                let bw = b.width(ui);
-                if b.show(ui, Rect::new(ax, ty + 312.0, bw, 40.0)).clicked {
+                let items = [GroupButton::new("Link folder", ButtonVariant::Filled).icon(Icon::Link)];
+                let (hit, r) = ui.connected_group(0x5348_4752, ax, ay, &items);
+                if hit.is_some() {
                     out.push(Action::OpenSheet(Sheet::ShowSettings(key.clone())));
                 }
-                ax += bw + 16.0;
+                ax = r.right() + 16.0;
             }
             Primary::None => {}
         }
     }
     if let Some(t) = watched_text(show) {
-        ui.text(Rect::new(ax, ty + 312.0, (w - ax - GUTTER).max(0.0), 40.0), &t, &UI.s, TEXT_3, Align::Left);
+        ui.text(Rect::new(ax, ay, (w - ax - GUTTER).max(0.0), 48.0), &t, &UI.s, TEXT_3, Align::Left);
     }
 
     // synopsis
-    let sy = y0 + 372.0;
+    let sy = y0 + 380.0;
     let mut end = sy;
     if let Some(desc) = media.and_then(|m| m.description.as_deref()) {
         let text = plain_text(desc);
@@ -484,12 +529,12 @@ fn draw(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, view: 
     }
 
     let mut y = end.max(y0 + 390.0) + 32.0;
-    y = episodes(ui, st, out, pg, view, y, menu_anchor);
+    y = episodes(ui, st, out, pg, view, y);
     y + 32.0 - y0
 }
 
 /// The "Episodes" section (or its replacement); returns the y below it.
-fn episodes(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, view: Rect, mut y: f32, menu_anchor: &mut Option<Rect>) -> f32 {
+fn episodes(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, view: Rect, mut y: f32) -> f32 {
     let (show, key) = (pg.show, pg.key);
     let w = view.w;
     let Some(folder) = &show.folder else {
@@ -507,28 +552,23 @@ fn episodes(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, vi
     // header: heading and count, then the folder path, Open folder and the progress menu
     let rows: Vec<&Episode> = listed(show).collect();
     let b = ui.tx.baseline_in(y, 40.0, &ROW_HEADING.s);
-    let tw = ui.tx.draw(ui.p, "Episodes", GUTTER, b, &ROW_HEADING.s, TEXT);
+    let tw = ui.tx.draw(ui.p, "Episodes", GUTTER, b, &ROW_HEADING.s, ui.pal.primary);
     if !pg.provisional {
-        ui.tx.draw(ui.p, &rows.len().to_string(), GUTTER + tw + 8.0, b, &ROW_COUNT.s, TEXT_3);
+        ui.tx.draw(ui.p, &rows.len().to_string(), GUTTER + tw + 10.0, b, &ROW_COUNT.s, TEXT_3);
     }
-    let more = Rect::new(w - GUTTER - 40.0, y, 40.0, 40.0);
-    if ui.icon_button(id("episodes-more", 0), more, Icon::More, false, !pg.provisional).clicked {
-        st.show.menu = !st.show.menu;
-    }
-    *menu_anchor = Some(more);
     let open = Button::new(id("open-folder", 0), "Open folder").icon(Icon::Folder).variant(ButtonVariant::Tonal).size(ButtonSize::S);
     let ow = open.width(ui);
-    let or = Rect::new(more.x - 8.0 - ow, y, ow, 40.0);
+    let or = Rect::new(w - GUTTER - ow, y, ow, 40.0);
+    let accent = std::mem::replace(&mut ui.pal, pg.base);
     if open.show(ui, or).clicked {
         out.push(Action::OpenFolder(folder.path.clone()));
     }
+    ui.pal = accent;
     let path = tidy_path(&folder.path);
     let pw = ui.measure(&path, &HINT.s).min(360.0).min((or.x - GUTTER - tw - 80.0).max(0.0));
     let pb = ui.tx.baseline_in(y, 40.0, &HINT.s);
     ui.tx.draw_middle_ellipsis(ui.p, &path, or.x - 16.0 - pw, pb, pw, &HINT.s, TEXT_3);
-    y += 44.0;
-    ui.p.hline(GUTTER, w - GUTTER, y, OUTLINE_VARIANT);
-    y += 1.0;
+    y += 48.0;
 
     if pg.provisional {
         ui.text(Rect::new(GUTTER, y + 16.0, w - 2.0 * GUTTER, 24.0), "Reading your folders\u{2026}", &BODY.s, TEXT_3, Align::Left);
@@ -540,20 +580,22 @@ fn episodes(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, vi
     }
 
     let mut toggled = Vec::new();
-    for ep in rows {
+    let count = rows.len();
+    for (ri, ep) in rows.into_iter().enumerate() {
         let rect = Rect::new(GUTTER, y, w - 2.0 * GUTTER, ROW_H);
         if ui.visible(rect) {
-            episode_row(ui, out, pg, ep, rect, st.show.expanded.contains(&ep.number), &mut toggled);
+            episode_row(ui, out, pg, ep, rect, shape::connected(ri, count, 16.0, 4.0), st.show.expanded.contains(&ep.number), &mut toggled);
         }
-        y += ROW_H;
+        y += ROW_H + ROW_GAP;
         if st.show.expanded.contains(&ep.number) {
             for (i, f) in ep.files.iter().enumerate().skip(1) {
                 let r = Rect::new(GUTTER, y, w - 2.0 * GUTTER, 48.0);
                 if ui.visible(r) {
                     let rid = id("ep-alt", ep.number << 8 | i as u32);
                     let resp = ui.control(rid, r);
-                    ui.state_layer(&resp, r, 8.0, TEXT);
-                    ui.focus_ring_inset(rid, r, 8.0);
+                    ui.p.fill_rounded_rect(r, 4.0, SURFACE_CONTAINER_LOW);
+                    ui.state_layer(&resp, r, 4.0, TEXT);
+                    ui.focus_ring_inset(rid, r, 4.0);
                     file_cells(ui, f, Rect::new(r.x + 108.0, r.y, r.w - 108.0 - 16.0, r.h), TEXT_3);
                     if resp.hovered {
                         ui.set_cursor(Cursor::Pointer);
@@ -563,7 +605,7 @@ fn episodes(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, vi
                         out.push(Action::Toast(format!("Playing episode {}", ep.number), ToastKind::Info));
                     }
                 }
-                y += 48.0;
+                y += 48.0 + ROW_GAP;
             }
         }
     }
@@ -575,18 +617,20 @@ fn episodes(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, vi
 
     if !show.extras.is_empty() {
         y += 32.0;
-        ui.text(Rect::new(GUTTER, y, w - 2.0 * GUTTER, 24.0), "Other files", &SHOW_ALT_TITLE.s, TEXT, Align::Left);
-        y += 32.0;
+        let hb = ui.tx.baseline_in(y, 40.0, &ROW_HEADING.s);
+        ui.tx.draw(ui.p, "Other files", GUTTER, hb, &ROW_HEADING.s, ui.pal.primary);
+        y += 48.0;
+        let n = show.extras.len();
         for (i, f) in show.extras.iter().enumerate() {
-            let r = Rect::new(GUTTER, y, w - 2.0 * GUTTER, 64.0);
+            let r = Rect::new(GUTTER, y, w - 2.0 * GUTTER, 72.0);
             if ui.visible(r) {
                 let size = human_size(f.size);
-                let item = ListItem::new(id("extra", i as u32), &f.file_name).supporting(&size).middle_ellipsis();
+                let item = ListItem::new(id("extra", i as u32), &f.file_name).supporting(&size).middle_ellipsis().connected(i, n);
                 if ui.list_item(r, item).row.clicked {
                     out.push(Action::OpenFile(f.path.clone()));
                 }
             }
-            y += 64.0;
+            y += 72.0 + ROW_GAP;
         }
     }
     y
@@ -599,28 +643,33 @@ fn file_cells(ui: &mut Ui, f: &VideoFile, r: Rect, color: Color) {
     ui.tx.draw_middle_ellipsis(ui.p, &f.file_name, r.x, b, (r.w - 72.0 - 12.0).max(0.0), &UI.s, color);
 }
 
-fn episode_row(ui: &mut Ui, out: &mut Vec<Action>, pg: &Page, ep: &Episode, r: Rect, expanded: bool, toggled: &mut Vec<u32>) {
+#[allow(clippy::too_many_arguments)]
+fn episode_row(ui: &mut Ui, out: &mut Vec<Action>, pg: &Page, ep: &Episode, r: Rect, radii: [f32; 4], expanded: bool, toggled: &mut Vec<u32>) {
     let (show, key) = (pg.show, pg.key);
     let n = ep.number;
     let kind = row_kind(show, ep);
     let playable = kind != RowKind::Missing;
     let resp = if playable { ui.control(id("ep", n), r) } else { Response { id: id("ep", n), rect: r, ..Default::default() } };
+    // connected rows on `surface-container`; the next one to watch is a round `secondary-container`
+    let up = kind == RowKind::UpNext;
+    let radii = if up { [28.0; 4] } else { radii };
+    let pal = ui.pal;
+    ui.p.fill_rounded_rect4(r, radii, if up { pal.secondary_container } else { pal.surface_container });
     if playable {
         if resp.hovered {
             ui.set_cursor(Cursor::Pointer);
         }
-        ui.state_layer(&resp, r, 8.0, TEXT);
-        ui.focus_ring_inset(resp.id, r, 8.0);
+        ui.state_layer4(&resp, r, radii, if up { pal.on_secondary_container } else { TEXT });
+        ui.focus_ring_inset(resp.id, r, radii[0]);
     }
     let a = if matches!(kind, RowKind::Watched | RowKind::Missing) { 0.6 } else { 1.0 };
-    if kind == RowKind::UpNext {
-        ui.p.fill_rect(Rect::new(r.x, r.y + 4.0, 3.0, r.h - 8.0), pg.tint);
-    }
+    let ink = if up { pal.on_secondary_container } else { TEXT };
+    let sub = if up { pal.on_secondary_container } else { TEXT_3 };
 
-    // number, or a play icon under the pointer
+    // number; a play icon under the pointer and on the next episode
     let num = Rect::new(r.x + 52.0, r.y, 40.0, r.h);
-    if playable && resp.hovered {
-        ui.icon(Rect::new(num.right() - 16.0, r.y, 16.0, r.h), Icon::Play, TEXT, false);
+    if playable && (resp.hovered || up) {
+        ui.icon(Rect::new(num.right() - 16.0, r.y, 16.0, r.h), Icon::Play, ink, false);
     } else {
         ui.text(num, &n.to_string(), &CARD_TITLE.s, TEXT.fade(a), Align::Right);
     }
@@ -628,7 +677,7 @@ fn episode_row(ui: &mut Ui, out: &mut Vec<Action>, pg: &Page, ep: &Episode, r: R
     // right side, from the edge inwards: size, files toggle, "Up next"
     let mut right = r.right() - 16.0;
     if let Some(f) = ep.files.first() {
-        ui.text(Rect::new(right - 72.0, r.y, 72.0, r.h), &human_size(f.size), &LABEL_MEDIUM.s, TEXT_3.fade(a), Align::Right);
+        ui.text(Rect::new(right - 72.0, r.y, 72.0, r.h), &human_size(f.size), &LABEL_MEDIUM.s, sub.fade(a), Align::Right);
     }
     right -= 72.0 + 12.0;
     if ep.files.is_empty()
@@ -651,7 +700,7 @@ fn episode_row(ui: &mut Ui, out: &mut Vec<Action>, pg: &Page, ep: &Episode, r: R
         right -= bw + 8.0;
     }
     if kind == RowKind::UpNext {
-        let uw = ui.text(Rect::new(right - 80.0, r.y, 80.0, r.h), "Up next", &LABEL_MEDIUM.s, pg.tint, Align::Right);
+        let uw = ui.text(Rect::new(right - 80.0, r.y, 80.0, r.h), "Up next", &LABEL_MEDIUM.semibold().s, pal.on_secondary_container, Align::Right);
         right -= uw + 12.0;
     }
 
@@ -660,7 +709,7 @@ fn episode_row(ui: &mut Ui, out: &mut Vec<Action>, pg: &Page, ep: &Episode, r: R
     match ep.files.first() {
         Some(f) => {
             let b = ui.tx.baseline_in(name.y, name.h, &UI.s);
-            ui.tx.draw_middle_ellipsis(ui.p, &f.file_name, name.x, b, name.w, &UI.s, TEXT_3.fade(a));
+            ui.tx.draw_middle_ellipsis(ui.p, &f.file_name, name.x, b, name.w, &UI.s, if up { ink } else { sub.fade(a) });
         }
         None => {
             ui.text(name, "Not downloaded", &UI.s, TEXT_3.fade(a), Align::Left);
@@ -707,7 +756,17 @@ pub fn demo_shelf(base: &Shelf) -> Shelf {
     show.next_episode = Some(6);
     show.unwatched_downloaded = 3;
     show.total_episodes = Some(12);
-    if let Some(m) = &mut show.media {
+    show.title = "Blue Box Season 2".into();
+    show.list_status = Some(tana_core::model::ListStatus::Current);
+    {
+        let m = show.media.get_or_insert_with(Default::default);
+        m.title_romaji = "Ao no Hako 2nd Season".into();
+        m.format = Some("TV".into());
+        m.season = Some("FALL".into());
+        m.season_year = Some(2025);
+        m.episodes = Some(12);
+        m.average_score = Some(82);
+        m.cover_color.get_or_insert_with(|| "#e4a15d".into());
         m.next_airing = Some((9, tana_core::model::now() + 2 * 86_400));
         m.description = Some(
             "Taiki Inomata is a first-year student who spends his mornings practising badminton, and Chinatsu Kano is the senior he has quietly admired from the gym next door.<br><br>When circumstances put them under one roof, the distance between a boy chasing a goal and a girl chasing her own begins to shrink, one practice and one quiet walk home at a time. It&#039;s a slow burn."

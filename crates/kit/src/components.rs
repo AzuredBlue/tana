@@ -249,6 +249,75 @@ impl Ui<'_, '_> {
     }
 }
 
+// ---- connected action group ----------------------------------------------------------------
+
+/// One button of `Ui::connected_group`.
+pub struct GroupButton<'a> {
+    pub label: &'a str,
+    pub icon: Option<Icon>,
+    pub variant: ButtonVariant,
+}
+
+impl<'a> GroupButton<'a> {
+    pub fn new(label: &'a str, variant: ButtonVariant) -> GroupButton<'a> {
+        GroupButton { label, icon: None, variant }
+    }
+    pub fn icon(mut self, i: Icon) -> Self {
+        self.icon = Some(i);
+        self
+    }
+}
+
+impl Ui<'_, '_> {
+    /// An M3 Expressive connected button group (medium, 48 high, 2 px apart) at `(x, y)`: the
+    /// outer corners are round, the inner ones 6 px, and a pressed button morphs to 12 px. The
+    /// first button carries a 24 px icon, the others 20; an icon-only button is 48 wide. Labels
+    /// are bold. Returns the clicked index and the group's rectangle.
+    pub fn connected_group(&mut self, key: u32, x: f32, y: f32, items: &[GroupButton]) -> (Option<usize>, Rect) {
+        let ts = ty::LABEL_LARGE.s.weighted(crate::text::Weight::Bold);
+        let n = items.len();
+        let (h, mut cx, mut clicked) = (48.0, x, None);
+        for (i, it) in items.iter().enumerate() {
+            let isz = if i == 0 { 24.0 } else { 20.0 };
+            let tw = if it.label.is_empty() { 0.0 } else { self.tx.measure(it.label, &ts) };
+            let icon_w = if it.icon.is_some() { isz + if tw > 0.0 { 8.0 } else { 0.0 } } else { 0.0 };
+            let w = if tw == 0.0 { 48.0 } else { 20.0 + icon_w + tw + if i == 0 { 24.0 } else { 20.0 } };
+            let r = Rect::new(cx, y, w, h);
+            cx += w + 2.0;
+            let rid = crate::ui::id("cgroup", key ^ (i as u32) << 8);
+            let resp = self.control(rid, r);
+            if resp.hovered {
+                self.set_cursor(Cursor::Pointer);
+            }
+            let (bg, ink, _) = variant_colors(it.variant, None, &self.pal);
+            let (outer, inner) = (h / 2.0, 6.0);
+            let want = |round: bool| if resp.held { 12.0 } else if round { outer } else { inner };
+            let (l, rr) = (want(i == 0), want(i + 1 == n));
+            let radii = [
+                self.animate(rid ^ 0x4C54, l, Motion::SPATIAL_FAST).max(0.0),
+                self.animate(rid ^ 0x5254, rr, Motion::SPATIAL_FAST).max(0.0),
+            ];
+            let radii = [radii[0], radii[1], radii[1], radii[0]];
+            self.p.fill_rounded_rect4(r, radii, bg);
+            self.state_layer4(&resp, r, radii, ink);
+            self.focus_ring(rid, r, radii[0].max(radii[1]));
+            let mut tx = if tw > 0.0 { r.x + 20.0 } else { r.x + (r.w - icon_w) / 2.0 };
+            if let Some(ic) = it.icon {
+                self.icon_sized(Rect::new(tx, r.y, isz, r.h), ic, isz, ink, false);
+                tx += isz + if tw > 0.0 { 8.0 } else { 0.0 };
+            }
+            if tw > 0.0 {
+                let b = self.tx.baseline_in(r.y, r.h, &ts);
+                self.tx.draw(self.p, it.label, tx, b, &ts, ink);
+            }
+            if resp.clicked {
+                clicked = Some(i);
+            }
+        }
+        (clicked, Rect::new(x, y, cx - 2.0 - x, h))
+    }
+}
+
 // ---- tabs ----------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
