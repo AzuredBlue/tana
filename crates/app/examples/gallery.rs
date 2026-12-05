@@ -57,8 +57,10 @@ fn draw(ui: &mut Ui, f: &mut TextField, f2: &mut TextField, f3: &mut TextField, 
     }
     let b = Button::new(id("g-l", 0), "Large").icon(Icon::Play).variant(ButtonVariant::Filled).size(ButtonSize::L);
     let w = b.width(ui);
-    b.show(ui, Rect::new(x, y - 28.0, w, 96.0));
-    y += 80.0;
+    let _ = x;
+    y += 40.0 + 16.0;
+    b.show(ui, Rect::new(24.0, y, w, 96.0));
+    y += 96.0 + 24.0;
 
     // icon buttons
     label(ui, 24.0, y, "Icon buttons: standard, filled, tonal, outlined; toggles");
@@ -90,7 +92,8 @@ fn draw(ui: &mut Ui, f: &mut TextField, f2: &mut TextField, f3: &mut TextField, 
     y += 20.0;
     let tabs = [Tab::new("Home"), Tab::new("Seasonal"), Tab::new("Movies")];
     ui.tabs(1, Rect::new(24.0, y, 420.0, 48.0), TabKind::Primary, &tabs, 1);
-    ui.tabs(2, Rect::new(480.0, y, 420.0, 48.0), TabKind::Secondary, &tabs, 0);
+    y += 56.0;
+    ui.tabs(2, Rect::new(24.0, y, 420.0, 48.0), TabKind::Secondary, &tabs, 0);
     y += 64.0;
 
     // search, chips
@@ -115,7 +118,7 @@ fn draw(ui: &mut Ui, f: &mut TextField, f2: &mut TextField, f3: &mut TextField, 
     y += 48.0;
 
     // second column
-    let cx = 640.0;
+    let cx = 720.0;
     let mut cy = 16.0;
     label(ui, cx, cy, "Switch, checkbox, radio");
     cy += 20.0;
@@ -153,7 +156,7 @@ fn draw(ui: &mut Ui, f: &mut TextField, f2: &mut TextField, f3: &mut TextField, 
     ui.list_item(Rect::new(cx, cy, 300.0, 56.0), ListItem::new(id("g-l", 10), "One line item").leading(Icon::Folder));
     ui.list_item(Rect::new(cx, cy + 56.0, 300.0, 72.0), ListItem::new(id("g-l", 11), "Selected two line").supporting("Supporting text").selected(true).trailing(Trailing::Check));
     ui.list_item(Rect::new(cx, cy + 128.0, 300.0, 56.0), ListItem::new(id("g-l", 12), "With switch").trailing(Trailing::Switch(true)));
-    let _ = ui.menu("g-menu", Rect::new(cx + 320.0, cy - 8.0, 40.0, 40.0), 220.0, &[MenuItem::new("Show settings").icon(Icon::Sliders), MenuItem::new("Open folder").icon(Icon::Folder).selected(true), MenuItem::new("Disabled").enabled(false)]);
+    let _ = ui.menu("g-menu", Rect::new(cx + 500.0, cy - 8.0, 40.0, 40.0), 220.0, &[MenuItem::new("Show settings").icon(Icon::Sliders), MenuItem::new("Open folder").icon(Icon::Folder).selected(true), MenuItem::new("Disabled").enabled(false)]);
     cy += 200.0;
 
     // snackbars, dialog-ish things at the bottom
@@ -164,7 +167,7 @@ fn draw(ui: &mut Ui, f: &mut TextField, f2: &mut TextField, f3: &mut TextField, 
 
 fn main() {
     let out = std::env::args().nth(1).expect("usage: gallery OUT_DIR");
-    let (w, h) = (1280usize, 900usize);
+    let (w, h) = (1340usize, 1000usize);
     let mut r = Rig {
         ui: UiState::new(palette()),
         tx: Text::new(1.0),
