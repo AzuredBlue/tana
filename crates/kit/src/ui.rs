@@ -857,6 +857,16 @@ impl Ui<'_, '_> {
         t
     }
 
+    /// `state_layer` over a shape with four different corner radii `[tl, tr, br, bl]`.
+    pub fn state_layer4(&mut self, resp: &Response, r: Rect, radii: [f32; 4], content: Color) -> f32 {
+        let on = if resp.held || (self.is_focused(resp.id) && !resp.hovered) { state::PRESSED / state::HOVER } else if resp.hovered { 1.0 } else { 0.0 };
+        let t = self.animate(resp.id ^ 0x5157_4C59, on, Motion::EFFECTS_FAST);
+        if t > 0.01 {
+            self.p.fill_rounded_rect4(r, radii, content.fade(state::HOVER * t));
+        }
+        t
+    }
+
     /// The M3 focus indicator (3 px `secondary`, 2 px outside the container) while `id` has focus.
     pub fn focus_ring(&mut self, id: Id, r: Rect, radius: f32) {
         if self.is_focused(id) {
@@ -1156,17 +1166,19 @@ impl Ui<'_, '_> {
         }
     }
 
-    /// The two 32x32 arrow buttons of a row (4 apart, 68 wide), right edge at `right`; scrolls
-    /// `s` by `page`.
+    /// The two 32x32 tonal round arrow buttons of a row (8 apart, 72 wide), right edge at
+    /// `right`; scrolls `s` by `page`. Callers draw them only while the row can scroll.
     pub fn arrows(&mut self, key: u32, right: f32, y: f32, s: &mut HScroll, page: f32) {
-        let l = Rect::new(right - 68.0, y, 32.0, 32.0);
+        use crate::components::{IconButton, IconVariant};
+        let l = Rect::new(right - 72.0, y, 32.0, 32.0);
         let r = Rect::new(right - 32.0, y, 32.0, 32.0);
         let at_start = s.target <= 0.5;
         let at_end = s.target >= s.max() - 0.5;
-        if self.icon_button(id("arrow-l", key), l, Icon::ChevronLeft, false, !at_start).clicked {
+        let tonal = |id: Id, icon: Icon, mirror: bool| IconButton::new(id, icon).variant(IconVariant::Tonal).fit(32.0).mirror(mirror);
+        if tonal(id("arrow-l", key), Icon::ChevronLeft, false).enabled(!at_start).show(self, l).clicked {
             s.by(-page);
         }
-        if self.icon_button(id("arrow-r", key), r, Icon::ChevronLeft, true, !at_end).clicked {
+        if tonal(id("arrow-r", key), Icon::ChevronLeft, true).enabled(!at_end).show(self, r).clicked {
             s.by(page);
         }
     }
@@ -1248,6 +1260,11 @@ impl Ui<'_, '_> {
     /// A popup under `anchor` (right edges aligned, flipped above when it does not fit) over a
     /// click-away scrim. Esc or a click outside dismisses.
     pub fn menu(&mut self, key: &str, anchor: Rect, width: f32, items: &[MenuItem]) -> MenuResult {
+        self.menu_aligned(key, anchor, width, items, false)
+    }
+
+    /// `menu`, with the left edges aligned instead of the right ones when `left` is set.
+    pub fn menu_aligned(&mut self, key: &str, anchor: Rect, width: f32, items: &[MenuItem], left: bool) -> MenuResult {
         let pal = self.pal;
         let (ww, wh) = self.size;
         let scrim = self.interact(id(key, 0xFFFF), Rect::new(0.0, 0.0, ww, wh));
@@ -1264,9 +1281,13 @@ impl Ui<'_, '_> {
             };
             self.focus_by_key(id(key, to as u32));
         }
-        // M3 menu: 48 px rows inset 4 in a `surface-container` panel of 8 px padding; it opens
-        // with a spatial slide and an effects fade.
-        let h = items.len() as f32 * 48.0 + 8.0;
+        // M3 Expressive menu: a `surface-container-high` panel with 28 px corners and 8 px
+        // padding around connected 48 px items 2 px apart (20 px outer corners, 8 px inner, a
+        // chosen item is a 16 px shape of its own); it opens with a spatial slide and an effects
+        // fade. When an item is chosen, every item keeps a 32 px slot for its check.
+        let n = items.len();
+        let choice = items.iter().any(|it| it.selected);
+        let h = n as f32 * 48.0 + n.saturating_sub(1) as f32 * 2.0 + 16.0;
         let mut y = anchor.bottom() + 4.0;
         let flip = y + h > wh;
         if flip {
@@ -1276,40 +1297,42 @@ impl Ui<'_, '_> {
         let slide = self.animate_from(kid, if flip { 8.0 } else { -8.0 }, 0.0, Motion::SPATIAL_FAST);
         let a = self.animate_from(kid ^ 1, 0.0, 1.0, Motion::EFFECTS_FAST).clamp(0.0, 1.0);
         y += slide;
-        let x = (anchor.right() - width).clamp(8.0, (ww - width - 8.0).max(8.0));
+        let x = if left { anchor.x } else { anchor.right() - width }.clamp(8.0, (ww - width - 8.0).max(8.0));
         let panel = Rect::new(x, y, width, h);
         self.interact(id(key, 0xFFFE), panel);
-        self.p.fill_rounded_rect(panel, shape::MEDIUM, pal.surface_container.fade(a));
-        self.p.stroke_rounded_rect(panel, shape::MEDIUM, pal.outline_variant.fade(a));
+        self.p.fill_rounded_rect(panel, shape::EXTRA_LARGE, pal.surface_container_high.fade(a));
         let ts = ty::BODY_LARGE.s;
         let mut out = MenuResult::Open;
         for (i, it) in items.iter().enumerate() {
-            let row = Rect::new(x + 4.0, y + 4.0 + i as f32 * 48.0, width - 8.0, 48.0);
+            let row = Rect::new(x + 8.0, y + 8.0 + i as f32 * 50.0, width - 16.0, 48.0);
             let resp = if it.enabled { self.control(id(key, i as u32), row) } else { Response::default() };
             if resp.hovered {
                 self.set_cursor(Cursor::Pointer);
             }
             let ink = if it.selected { pal.on_secondary_container } else { pal.on_surface };
+            let radii = if it.selected { [shape::LARGE; 4] } else { shape::connected(i, n, shape::LARGE_INCREASED, shape::SMALL) };
             if it.selected {
-                self.p.fill_rounded_rect(row, shape::SMALL, pal.secondary_container.fade(a));
+                self.p.fill_rounded_rect(row, shape::LARGE, pal.secondary_container.fade(a));
             }
             if it.enabled {
-                self.state_layer(&resp, row, shape::SMALL, ink);
-                self.focus_ring_inset(resp.id, row, shape::SMALL);
+                self.state_layer4(&resp, row, radii, ink);
+                self.focus_ring_inset(resp.id, row, radii[0]);
             }
             let c = if it.enabled { ink } else { pal.on_surface.fade(state::DISABLED_CONTENT) };
             let c = c.fade(a);
-            let mut tx = row.x + 12.0;
+            let mut tx = row.x + 16.0;
+            if choice {
+                if it.selected {
+                    self.icon_sized(Rect::new(tx, row.y, 20.0, row.h), Icon::Check, 20.0, c, false);
+                }
+                tx += 32.0;
+            }
             if let Some(ic) = it.icon {
                 let ic_c = if it.enabled && !it.selected { pal.on_surface_variant.fade(a) } else { c };
                 self.icon_sized(Rect::new(tx, row.y, 24.0, row.h), ic, 24.0, ic_c, false);
                 tx += 36.0;
             }
-            let right = if it.selected { 40.0 } else { 12.0 };
-            self.text(Rect::new(tx, row.y, row.right() - tx - right, row.h), it.label, &ts, c, Align::Left);
-            if it.selected {
-                self.icon_sized(Rect::new(row.right() - 36.0, row.y, 24.0, row.h), Icon::Check, 24.0, c, false);
-            }
+            self.text(Rect::new(tx, row.y, row.right() - tx - 16.0, row.h), it.label, &ts, c, Align::Left);
             if resp.clicked {
                 out = MenuResult::Chosen(i);
             }

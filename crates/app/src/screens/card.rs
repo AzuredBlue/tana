@@ -203,7 +203,7 @@ pub fn card(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shelf
         let label = if show.unwatched_downloaded > 9 { "9+".to_string() } else { show.unwatched_downloaded.to_string() };
         let w = (ui.measure(&label, &BADGE.s) + 16.0).max(24.0);
         let b = Rect::new(x, y, w, 24.0);
-        ui.p.fill_rounded_rect4(b, [POSTER_RADIUS, 0.0, 8.0, 0.0], PRIMARY_CONTAINER);
+        ui.p.fill_rounded_rect4(b, [POSTER_RADIUS, 0.0, POSTER_RADIUS, 0.0], PRIMARY_CONTAINER);
         ui.text(b, &label, &BADGE.s, ON_PRIMARY_CONTAINER, Align::Center);
     }
 

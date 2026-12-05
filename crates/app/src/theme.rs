@@ -119,8 +119,9 @@ pub const POSTER_RADIUS: f32 = 12.0;
 
 pub const WORDMARK: Ty = ty::TITLE_LARGE.emphasized();
 pub const NAV_TAB: Ty = ty::TITLE_SMALL;
-pub const PAGE_TITLE: Ty = ty::HEADLINE_MEDIUM.emphasized();
-pub const ROW_HEADING: Ty = ty::TITLE_LARGE.emphasized();
+pub const PAGE_TITLE: Ty = ty::HEADLINE_MEDIUM.semibold();
+/// Section titles: headline small, weight 600, drawn in `primary`.
+pub const ROW_HEADING: Ty = ty::HEADLINE_SMALL.semibold();
 pub const ROW_COUNT: Ty = ty::BODY_MEDIUM;
 pub const CARD_TITLE: Ty = ty::TITLE_SMALL;
 pub const CARD_META: Ty = ty::BODY_SMALL;

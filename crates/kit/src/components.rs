@@ -349,6 +349,79 @@ impl Ui<'_, '_> {
     }
 }
 
+// ---- navigation items ----------------------------------------------------------------------
+
+impl Ui<'_, '_> {
+    /// Width of a navigation item: label (measured in the selected weight, so the row does not
+    /// shift when the selection moves) and 16 px padding each side.
+    pub fn nav_item_width(&mut self, label: &str) -> f32 {
+        self.tx.measure(label, &ty::TITLE_SMALL.semibold().s) + 32.0
+    }
+
+    /// The M3 navigation-item active indicator: a `secondary-container` round shape that glides
+    /// to `cell` with a fast spatial spring. Draw it before the items.
+    pub fn nav_indicator(&mut self, key: u32, cell: Rect) {
+        let pal = self.pal;
+        let x = self.animate(crate::ui::id("nav-ind-x", key), cell.x, Motion::SPATIAL_FAST);
+        let w = self.animate(crate::ui::id("nav-ind-w", key), cell.w, Motion::SPATIAL_FAST).max(0.0);
+        self.p.fill_rounded_rect(Rect::new(x, cell.y, w, cell.h), cell.h / 2.0, pal.secondary_container);
+    }
+
+    /// One navigation item filling `r` (32 high): a round state layer and a title-small label,
+    /// `on-secondary-container` and weight 600 when selected (over the indicator).
+    pub fn nav_item(&mut self, id: Id, r: Rect, label: &str, selected: bool) -> Response {
+        let pal = self.pal;
+        let resp = self.control(id, r);
+        if resp.hovered {
+            self.set_cursor(Cursor::Pointer);
+        }
+        let rad = r.h / 2.0;
+        let ink = if selected { pal.on_secondary_container } else { pal.on_surface_variant };
+        self.state_layer(&resp, r, rad, if selected { pal.on_secondary_container } else { pal.on_surface });
+        self.focus_ring(id, r, rad);
+        let st = if selected { ty::TITLE_SMALL.semibold().s } else { ty::TITLE_SMALL.s };
+        self.text(r, label, &st, ink, Align::Center);
+        resp
+    }
+}
+
+// ---- split button --------------------------------------------------------------------------
+
+impl Ui<'_, '_> {
+    /// An M3 Expressive split button (small, tonal) at `(x, y)`: a leading action with the
+    /// label and a 48 px trailing chevron, 2 px apart; the inner corners are 4 px and the outer
+    /// ones round. The chevron points up while `open`. Returns `(leading, trailing)`
+    /// clicks and the total width.
+    pub fn split_button(&mut self, key: u32, x: f32, y: f32, label: &str, open: bool) -> (bool, bool, f32) {
+        let pal = self.pal;
+        let ts = ty::LABEL_LARGE.s;
+        let lw = self.tx.measure(label, &ts) + 36.0;
+        let (h, tw) = (40.0, 48.0);
+        let lead = Rect::new(x, y, lw, h);
+        let trail = Rect::new(x + lw + 2.0, y, tw, h);
+        let mut out = [false; 2];
+        for (i, r) in [lead, trail].into_iter().enumerate() {
+            let rid = crate::ui::id("split", key ^ i as u32);
+            let resp = self.control(rid, r);
+            if resp.hovered {
+                self.set_cursor(Cursor::Pointer);
+            }
+            let (outer, inner) = (h / 2.0, if resp.held { 2.0 } else { 4.0 });
+            let radii = if i == 0 { [outer, inner, inner, outer] } else { [inner, outer, outer, inner] };
+            self.p.fill_rounded_rect4(r, radii, pal.secondary_container);
+            self.state_layer4(&resp, r, radii, pal.on_secondary_container);
+            self.focus_ring(rid, r, radii[0].max(radii[1]));
+            if i == 0 {
+                self.text(Rect::new(r.x + 4.0, r.y, r.w, r.h), label, &ts, pal.on_secondary_container, Align::Center);
+            } else {
+                self.icon_sized(r, if open { Icon::ChevronUp } else { Icon::ChevronDown }, 24.0, pal.on_secondary_container, false);
+            }
+            out[i] = resp.clicked;
+        }
+        (out[0], out[1], lw + 2.0 + tw)
+    }
+}
+
 // ---- search bar ----------------------------------------------------------------------------
 
 impl Ui<'_, '_> {
@@ -360,14 +433,18 @@ impl Ui<'_, '_> {
         let big = r.h >= 56.0;
         let rad = r.h / 2.0;
         let (lead, glyph) = if big { (16.0, 24.0) } else { (12.0, 20.0) };
-        self.p.fill_rounded_rect(r, rad, pal.surface_container_high);
+        // a bar in a top app bar (under 56 high) is a quiet pill: translucent container, hairline
+        self.p.fill_rounded_rect(r, rad, if big { pal.surface_container_high } else { pal.surface_container_high.fade(0.65) });
+        if !big {
+            self.p.stroke_rounded_rect(r, rad, pal.outline_variant.fade(0.25));
+        }
         let hov = self.hovered(id);
         if hov && !self.is_focused(id) {
             self.p.fill_rounded_rect(r, rad, pal.on_surface.fade(state::HOVER));
         }
         let pad = lead + glyph + if big { 16.0 } else { 8.0 };
         let style = FieldStyle {
-            text: ty::BODY_LARGE.s,
+            text: if big { ty::BODY_LARGE.s } else { ty::BODY_MEDIUM.s },
             color: pal.on_surface,
             placeholder: pal.on_surface_variant,
             selection: pal.primary.fade(0.38),
@@ -380,7 +457,7 @@ impl Ui<'_, '_> {
         };
         let mut act = self.text_field(id, r, f, &style);
         if self.is_focused(id) {
-            self.p.stroke_rounded_rect_w(r, rad, 2.0, pal.primary);
+            self.p.stroke_rounded_rect_w(r, rad, if big { 2.0 } else { 1.0 }, pal.primary);
         }
         self.icon_sized(Rect::new(r.x + lead, r.y, glyph, r.h), Icon::Search, glyph, pal.on_surface, false);
         if !f.text().is_empty() {
@@ -443,14 +520,15 @@ impl<'a> Chip<'a> {
         self
     }
     fn leading(&self) -> Option<Icon> {
-        if self.kind == ChipKind::Filter && self.selected { Some(Icon::Check) } else { self.icon }
+        self.icon
     }
     fn trailing_icon(&self) -> bool {
         self.kind == ChipKind::Input
     }
     /// Width: 8 or 16 leading, 16 icon + 8 gap, label, trailing 16 or (with icon) 8.
     pub fn width(&self, ui: &mut Ui) -> f32 {
-        let tw = ui.tx.measure(self.label, &ty::LABEL_LARGE.s);
+        let ls = if self.kind == ChipKind::Filter { ty::LABEL_LARGE.s.weighted(crate::text::Weight::SemiBold) } else { ty::LABEL_LARGE.s };
+        let tw = ui.tx.measure(self.label, &ls);
         let lead = if self.leading().is_some() { 8.0 + 16.0 + 8.0 } else { 16.0 };
         let trail = if self.trailing_icon() { 8.0 + 16.0 + 8.0 } else { 16.0 };
         lead + tw + trail
@@ -466,21 +544,32 @@ impl<'a> Chip<'a> {
             ui.set_cursor(Cursor::Pointer);
         }
         let selected = self.selected && matches!(self.kind, ChipKind::Filter | ChipKind::Input);
-        let (bg, outline) = if selected {
+        // filter chips are M3 Expressive toggle shapes: round at rest, a square 12 px when
+        // checked, on `surface-container` or `primary-container`
+        let filter = self.kind == ChipKind::Filter;
+        let (bg, outline) = if filter {
+            (if selected { pal.primary_container } else { pal.surface_container }, None)
+        } else if selected {
             (pal.secondary_container, None)
         } else if self.elevated {
             (pal.surface_container_low, None)
         } else {
             (Color::TRANSPARENT, Some(pal.outline_variant))
         };
+        let on_sel = if filter { pal.on_primary_container } else { pal.on_secondary_container };
         let label_c = match (self.kind, selected) {
-            (_, true) => pal.on_secondary_container,
+            (_, true) => on_sel,
             (ChipKind::Assist, _) => pal.on_surface,
             _ => pal.on_surface_variant,
         };
-        let icon_c = if selected { pal.on_secondary_container } else if self.kind == ChipKind::Input { pal.on_surface_variant } else { pal.primary };
+        let icon_c = if selected { on_sel } else if self.kind == ChipKind::Input { pal.on_surface_variant } else { pal.primary };
         let off = |c: Color| if self.enabled { c } else { pal.on_surface.fade(state::DISABLED_CONTENT) };
-        let rad = shape::SMALL;
+        let rad = if filter {
+            let want = if resp.held && self.enabled { shape::SMALL } else if selected { shape::MEDIUM } else { r.h / 2.0 };
+            ui.animate(self.id ^ 0x4348_5250, want, Motion::SPATIAL_FAST).max(0.0)
+        } else {
+            shape::SMALL
+        };
         if bg.alpha() > 0 {
             ui.p.fill_rounded_rect(r, rad, if self.enabled { bg } else { pal.on_surface.fade(0.12) });
         }
@@ -497,6 +586,7 @@ impl<'a> Chip<'a> {
             ui.icon_sized(Rect::new(x, r.y, 16.0, r.h), ic, 16.0, off(icon_c), false);
             x += 24.0;
         }
+        let ts = if selected && filter { ts.weighted(crate::text::Weight::SemiBold) } else { ts };
         let tw = ui.tx.measure(self.label, &ts);
         let b = ui.tx.baseline_in(r.y, r.h, &ts);
         ui.tx.draw(ui.p, self.label, x, b, &ts, off(label_c));
@@ -646,18 +736,18 @@ impl Ui<'_, '_> {
         let slide = self.animate_from(crate::ui::id("snack-y", key), 16.0, 0.0, Motion::SPATIAL_DEFAULT);
         let a = self.animate_from(crate::ui::id("snack-a", key), 0.0, 1.0, Motion::EFFECTS_DEFAULT).clamp(0.0, 1.0);
         let r = Rect::new(x, bottom - 48.0 + slide, w, 48.0);
-        self.p.fill_rounded_rect(r, shape::EXTRA_SMALL, bg.fade(a));
+        self.p.fill_rounded_rect(r, shape::LARGE, bg.fade(a));
         self.text(Rect::new(r.x + 16.0, r.y, (w - 32.0 - aw).max(0.0), 48.0), text, &ts, ink.fade(a), Align::Left);
         let mut clicked = false;
         if let Some(label) = action {
-            let ar = Rect::new(r.right() - aw - 4.0, r.y + 4.0, aw, 40.0);
+            let ar = Rect::new(r.right() - aw - 8.0, r.y + 8.0, aw, 32.0);
             let resp = self.control(crate::ui::id("snack-act", key), ar);
             if resp.hovered {
                 self.set_cursor(Cursor::Pointer);
             }
-            self.state_layer(&resp, ar, shape::EXTRA_SMALL, act_c);
-            self.focus_ring(resp.id, ar, shape::EXTRA_SMALL);
-            self.text(ar, label, &al, act_c.fade(a), Align::Center);
+            self.state_layer(&resp, ar, 16.0, act_c);
+            self.focus_ring(resp.id, ar, 16.0);
+            self.text(ar, label, &ty::LABEL_LARGE.semibold().s, act_c.fade(a), Align::Center);
             clicked = resp.clicked;
         }
         (r.y, clicked)
@@ -703,8 +793,8 @@ impl Ui<'_, '_> {
         if open {
             self.interact(crate::ui::id("sheet-panel", key), panel);
         }
-        self.p.fill_rounded_rect4(panel, [shape::LARGE, 0.0, 0.0, shape::LARGE], pal.surface_container_low);
-        self.text(Rect::new(panel.x + 24.0, panel.y, panel.w - 24.0 - 64.0, 64.0), title, &ty::TITLE_LARGE.s, pal.on_surface, Align::Left);
+        self.p.fill_rounded_rect4(panel, [shape::EXTRA_LARGE, 0.0, 0.0, shape::EXTRA_LARGE], pal.surface_container_low);
+        self.text(Rect::new(panel.x + 24.0, panel.y, panel.w - 24.0 - 64.0, 64.0), title, &ty::HEADLINE_SMALL.semibold().s, pal.on_surface, Align::Left);
         let close = self.icon_button(crate::ui::id("sheet-close", key), Rect::new(panel.right() - 12.0 - 40.0, panel.y + 12.0, 40.0, 40.0), Icon::Close, false, open);
         SheetFrame { body: Rect::new(panel.x, panel.y + 64.0, panel.w, (panel.h - 64.0).max(0.0)), close: backdrop.clicked || close.clicked, panel, closed }
     }

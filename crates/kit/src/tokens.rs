@@ -78,8 +78,8 @@ impl Palette {
     }
 }
 
-/// The M3 shape scale (corner radii in dp). "Full" is deliberately absent: tana never draws a
-/// fully rounded container; round things (radio, loading indicator) compute their own radius.
+/// The M3 shape scale (corner radii in dp). "Full" is `height / 2`, computed where it is used.
+/// Menus use `EXTRA_LARGE` (28), containers and cards `LARGE_INCREASED` (20), posters `MEDIUM`.
 pub mod shape {
     pub const NONE: f32 = 0.0;
     pub const EXTRA_SMALL: f32 = 4.0;
@@ -90,6 +90,13 @@ pub mod shape {
     pub const EXTRA_LARGE: f32 = 28.0;
     pub const EXTRA_LARGE_INCREASED: f32 = 32.0;
     pub const EXTRA_EXTRA_LARGE: f32 = 48.0;
+
+    /// Corner radii `[tl, tr, br, bl]` of item `i` of `n` in a vertical connected list: the first
+    /// has `outer` corners on top, the last at the bottom, every other corner is `inner`.
+    pub fn connected(i: usize, n: usize, outer: f32, inner: f32) -> [f32; 4] {
+        let (top, bottom) = (if i == 0 { outer } else { inner }, if i + 1 >= n { outer } else { inner });
+        [top, top, bottom, bottom]
+    }
 }
 
 /// State-layer and disabled opacities.
@@ -114,6 +121,10 @@ pub struct Ty {
 impl Ty {
     pub const fn new(weight: Weight, size: f32, lh: f32, tracking: f32) -> Ty {
         Ty { s: TextStyle::new(weight, size).tracked(tracking), lh }
+    }
+    /// Same size and line, weight 600.
+    pub const fn semibold(self) -> Ty {
+        Ty { s: self.s.weighted(Weight::SemiBold), lh: self.lh }
     }
     /// The emphasized variant: same size, line and tracking, a heavier weight.
     pub const fn emphasized(self) -> Ty {

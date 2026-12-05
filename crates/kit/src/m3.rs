@@ -37,6 +37,9 @@ pub struct ListItem<'a> {
     pub selected: bool,
     /// A path: the ellipsis goes in the middle.
     pub middle_ellipsis: bool,
+    /// Position `(i, n)` in a connected group: the item is a `surface-container` row with 20 px
+    /// outer and 5 px inner corners (the caller leaves 4 px between rows).
+    pub connected: Option<(usize, usize)>,
 }
 
 impl<'a> ListItem<'a> {
@@ -53,7 +56,12 @@ impl<'a> ListItem<'a> {
             action_tip: None,
             selected: false,
             middle_ellipsis: false,
+            connected: None,
         }
+    }
+    pub fn connected(mut self, i: usize, n: usize) -> Self {
+        self.connected = Some((i, n));
+        self
     }
     pub fn supporting(mut self, s: &'a str) -> Self {
         self.supporting = Some(s);
@@ -88,9 +96,15 @@ impl<'a> ListItem<'a> {
         self.middle_ellipsis = true;
         self
     }
-    /// 56 with one line, 72 with supporting text.
+    /// 56 with one line, 72 with supporting text; 64 for a connected one line row.
     pub fn height(&self) -> f32 {
-        if self.supporting.is_some() { 72.0 } else { 56.0 }
+        if self.supporting.is_some() {
+            72.0
+        } else if self.connected.is_some() {
+            64.0
+        } else {
+            56.0
+        }
     }
 }
 
@@ -217,14 +231,17 @@ impl Ui<'_, '_> {
         if row.hovered && clickable {
             self.set_cursor(Cursor::Pointer);
         }
-        let rad = if it.selected { shape::LARGE } else { shape::MEDIUM };
-        if it.selected {
-            self.p.fill_rounded_rect(r, rad, pal.secondary_container);
+        let radii = match it.connected {
+            Some((i, n)) => shape::connected(i, n, shape::LARGE_INCREASED, 5.0),
+            None => [if it.selected { shape::LARGE } else { shape::MEDIUM }; 4],
+        };
+        if it.selected || it.connected.is_some() {
+            self.p.fill_rounded_rect4(r, radii, if it.selected { pal.secondary_container } else { pal.surface_container });
         }
         let ink = if it.selected { pal.on_secondary_container } else { pal.on_surface };
         let ink2 = if it.selected { pal.on_secondary_container } else { pal.on_surface_variant };
-        self.state_layer(&row, r, rad, ink);
-        self.focus_ring_inset(it.id, r, rad);
+        self.state_layer4(&row, r, radii, ink);
+        self.focus_ring_inset(it.id, r, radii[0]);
 
         let mut left = r.x + 16.0;
         if let Some(i) = it.leading {

@@ -39,9 +39,9 @@ expect_file $TANA_ROOT/config/user.json reduce_motion": true
 click 204 24
 expect_route library:Seasonal
 wait 300
-click 1210 80
+click 100 152
 wait 300
 shot $SHOTS/lib-sort-menu.png
-click 1105 190
+click 105 258
 wait 300
 expect_eq sort:Seasonal recently-added

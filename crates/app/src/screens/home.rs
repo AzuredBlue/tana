@@ -74,22 +74,22 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             s.view = w;
 
             // header: heading and count share a baseline; See all and the arrows sit at the right
-            let b = ui.tx.baseline_in(y + 2.0, ROW_HEADING.lh, &ROW_HEADING.s);
-            let tw = ui.tx.draw_ellipsis(ui.p, &row.title, GUTTER, b, w - 2.0 * GUTTER - 220.0, &ROW_HEADING.s, ON_SURFACE);
-            ui.tx.draw(ui.p, &n.to_string(), GUTTER + tw + 8.0, b, &ROW_COUNT.s, ON_SURFACE_VARIANT);
+            let b = ui.tx.baseline_in(y, 40.0, &ROW_HEADING.s);
+            let tw = ui.tx.draw_ellipsis(ui.p, &row.title, GUTTER, b, w - 2.0 * GUTTER - 260.0, &ROW_HEADING.s, PRIMARY);
+            ui.tx.draw(ui.p, &n.to_string(), GUTTER + tw + 10.0, b, &ROW_COUNT.s, ON_SURFACE_VARIANT);
             let mut right = w - GUTTER;
             if overflow {
-                ui.arrows(row.key, right, y, s, page);
-                right -= 68.0 + 8.0;
+                ui.arrows(row.key, right, y + 4.0, s, page);
+                right -= 72.0 + 8.0;
             }
             if let Some(lib) = &row.see_all {
                 let btn = Button::new(id("see-all", row.key), "See all").variant(ButtonVariant::Text).size(ButtonSize::XS);
                 let bw = btn.width(ui);
-                if btn.show(ui, Rect::new(right - bw, y, bw, 32.0)).clicked {
+                if btn.show(ui, Rect::new(right - bw, y + 4.0, bw, 32.0)).clicked {
                     out.push(Action::Nav(Route::Library(lib.clone())));
                 }
             }
-            y += 32.0 + 12.0;
+            y += 40.0 + 8.0;
 
             let cards_y = y;
             row_ys.push(cards_y);

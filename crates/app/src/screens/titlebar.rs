@@ -3,7 +3,7 @@
 
 use tana_core::model::now;
 use tana_kit::ui::id;
-use tana_kit::{Align, Color, Cursor, FieldAction, Icon, IconButton, Rect, Ui};
+use tana_kit::{Align, Color, Cursor, FieldAction, Icon, IconButton, Motion, Rect, Ui};
 use tana_kit::widgets::Id;
 
 use super::nav;
@@ -100,8 +100,10 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     }
     let fid = filter_id();
     let collapsed = w < 1000.0 && st.filter.text().is_empty() && !ui.is_focused(fid);
-    let fw = if collapsed { 40.0 } else { 240.0 };
-    let fr = Rect::new(left - 16.0 - fw, 4.0, fw, 40.0);
+    // a 36 high pill; it grows by 36 while it has focus or text
+    let grow = ui.animate(id("filter-grow", 0), if ui.is_focused(fid) || !st.filter.text().is_empty() { 36.0 } else { 0.0 }, Motion::SPATIAL_FAST);
+    let fw = if collapsed { 40.0 } else { 300.0 + grow };
+    let fr = if collapsed { Rect::new(left - 16.0 - fw, 4.0, fw, 40.0) } else { Rect::new(left - 16.0 - fw, 6.0, fw, 36.0) };
 
     // drawn left to right, which is the tab order: tabs, filter, refresh, settings
     let more = nav::ui(ui, st, out, 16.0 + ww + 24.0, fr.x - 16.0);
@@ -118,7 +120,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             _ => {}
         }
         if st.filter.text().is_empty() && !ui.is_focused(fid) {
-            ui.text(Rect::new(fr.right() - 36.0, fr.y, 24.0, 40.0), "/", &LABEL_MEDIUM.s, ON_SURFACE_VARIANT, Align::Right);
+            ui.text(Rect::new(fr.right() - 36.0, fr.y, 24.0, fr.h), "/", &LABEL_MEDIUM.s, ON_SURFACE_VARIANT, Align::Right);
         }
     }
 
