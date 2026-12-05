@@ -30,6 +30,20 @@ pub enum Sort {
 impl Sort {
     pub const ALL: [Sort; 4] = [Sort::Title, Sort::RecentlyAdded, Sort::RecentlyWatched, Sort::UnwatchedFirst];
 
+    /// The name the sort is saved under (`Settings::library_sort`).
+    pub fn key(self) -> &'static str {
+        match self {
+            Sort::Title => "title",
+            Sort::RecentlyAdded => "recently-added",
+            Sort::RecentlyWatched => "recently-watched",
+            Sort::UnwatchedFirst => "unwatched-first",
+        }
+    }
+
+    pub fn from_key(k: &str) -> Option<Sort> {
+        Sort::ALL.into_iter().find(|s| s.key() == k)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Sort::Title => "Title",
@@ -60,8 +74,6 @@ struct Cached {
 pub struct State {
     /// Scroll position per library, kept while the app runs (Back from a show returns to it).
     scroll: HashMap<String, Scroll>,
-    /// Sort per library (not saved to disk yet).
-    sort: HashMap<String, Sort>,
     menu: bool,
     cache: Option<Cached>,
     last_filter: String,
@@ -164,6 +176,7 @@ fn show_headings(sections: &[Section]) -> bool {
 
 const SECTION_GAP: f32 = 32.0;
 
+#[inline(never)]
 pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     let Route::Library(name) = st.route.clone() else { return };
     let view = st.content;
@@ -174,7 +187,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         return;
     };
 
-    let sort = st.library.sort.get(&name).copied().unwrap_or_default();
+    let sort = st.settings.library_sort.get(&name).and_then(|k| Sort::from_key(k)).unwrap_or_default();
     let filter = st.filter.text().trim().to_string();
     let key: CacheKey = (Arc::as_ptr(&shelf) as usize, shelf.built_at, name.clone(), filter.clone(), sort, st.libs[li].count);
     let mut scroll = st.library.scroll.remove(&name).unwrap_or_default();
@@ -258,7 +271,9 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             MenuResult::Dismissed => st.library.menu = false,
             MenuResult::Chosen(i) => {
                 st.library.menu = false;
-                st.library.sort.insert(name.clone(), Sort::ALL[i]);
+                let mut s = st.settings.clone();
+                s.library_sort.insert(name.clone(), Sort::ALL[i].key().to_string());
+                out.push(Action::SetSettings(Box::new(s)));
             }
         }
     }

@@ -166,7 +166,7 @@ impl AppState {
         let first = self.shelf.shows.iter().find(|s| s.folder.is_some()).map(|s| s.key.clone());
         match kind {
             "library" => {
-                let name = if arg.is_empty() { self.libs.first().map(|l| l.name.clone()) } else { Some(arg.to_string()) };
+                let name = if arg.is_empty() { self.libs.iter().find(|l| !l.hidden).map(|l| l.name.clone()) } else { Some(arg.to_string()) };
                 if let Some(n) = name {
                     self.route = Route::Library(n);
                 }
@@ -201,7 +201,7 @@ impl AppState {
         self.rows = libraries::home_rows(&self.shelf, &self.libs, &self.assign);
         self.tints = self.shelf.shows.iter().map(card::title_tint).collect();
         if let Route::Library(n) = &self.route
-            && !self.libs.iter().any(|l| &l.name == n)
+            && !self.libs.iter().any(|l| &l.name == n && !l.hidden)
             && !self.shelf.provisional
         {
             self.route = Route::Home;

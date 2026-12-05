@@ -106,6 +106,7 @@ impl App for Tana {
         p.clear(theme::BG);
         let (st, actions) = (&mut self.st, &mut self.actions);
         let focus = &mut self.focus;
+        self.ui.reduce_motion = st.settings.reduce_motion;
         self.ui.run(cx, p, |ui| {
             screens::root(ui, st, actions);
             *focus = ui.focus();
@@ -173,6 +174,9 @@ impl Tana {
             }
             "toast" => st.toasts.iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join(" | "),
             "libs" => st.libs.iter().map(|l| l.name.as_str()).collect::<Vec<_>>().join(","),
+            "tabs" => st.libs.iter().filter(|l| !l.hidden).map(|l| l.name.as_str()).collect::<Vec<_>>().join(","),
+            "reduce_motion" => st.settings.reduce_motion.to_string(),
+            "sort" => st.settings.library_sort.get(&arg.replace('_', " ")).cloned().unwrap_or_default(),
             "shows" => st.shelf.shows.iter().map(|s| s.title.as_str()).collect::<Vec<_>>().join(","),
             // keys have no spaces: `_` stands for one in a library name (`count:Non_seasonal`),
             // and a show is found by a part of its title (`progress:Dandadan`)

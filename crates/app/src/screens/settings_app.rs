@@ -3,7 +3,7 @@
 
 use tana_core::model::{AfterPlay, PlayerChoice, Settings, TitleLanguage, now};
 use tana_kit::ui::id;
-use tana_kit::{Align, ButtonSize, ButtonVariant, FieldAction, GroupItem, Icon, ListItem, Rect, Scroll, TextField, Trailing, Ui};
+use tana_kit::{Align, Button, ButtonSize, ButtonVariant, FieldAction, GroupItem, Icon, ListItem, Rect, Scroll, TextField, Trailing, Ui};
 
 use super::forms::{self, FIELD_H, ROW_H};
 use super::sheet_frame;
@@ -44,6 +44,7 @@ pub fn after_play_with(current: AfterPlay, which: AfterPlay, on: bool) -> AfterP
     }
 }
 
+#[inline(never)]
 pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     let body = sheet_frame(ui, st, out, "Settings");
     let mut field = st.settings_app.user.take().unwrap_or_else(|| {
@@ -82,6 +83,12 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         y += 40.0 + 12.0;
         y = forms::manual_path(ui, st, out, &Target::Library, x, y, w, true);
         y += 20.0;
+
+        // ---- libraries: order and visibility
+        if !st.libs.is_empty() {
+            y = forms::section(ui, x, y, w, "Libraries", Some("Order the tabs, or hide a library from the tab bar and the home page."));
+            y = libraries_section(ui, st, out, &settings, x, y, w) + 20.0;
+        }
 
         // ---- AniList
         y = forms::section(ui, x, y, w, "AniList", Some("Required. tana matches your folders with your list by this name. Nothing is written to your account."));
@@ -189,12 +196,68 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             s.title_language = langs[i].1;
             out.push(Action::SetSettings(Box::new(s)));
         }
-        y += 40.0;
+        y += 40.0 + 28.0;
+
+        // ---- motion
+        y = forms::section(ui, x, y, w, "Motion", None);
+        let on = settings.reduce_motion;
+        let r = ui.list_item(Rect::new(x, y, w, ROW_H), ListItem::new(id("sa-motion", 0), "Reduce motion").trailing(Trailing::Switch(on)));
+        if r.row.clicked {
+            let mut s = settings.clone();
+            s.reduce_motion = !on;
+            out.push(Action::SetSettings(Box::new(s)));
+        }
+        y += ROW_H;
         y + 32.0 - y0
     });
 
     st.settings_app.scroll = scroll;
     st.settings_app.user = Some(field);
+}
+
+/// The library names after moving `from` to `to` (the order the tabs show).
+pub fn moved(names: &[String], from: usize, to: usize) -> Vec<String> {
+    let mut v = names.to_vec();
+    if from < v.len() && to < v.len() {
+        v.swap(from, to);
+    }
+    v
+}
+
+/// One row per library: name and count, move up and down, Hide or Show. Returns the y below.
+fn libraries_section(ui: &mut Ui, st: &AppState, out: &mut Vec<Action>, settings: &Settings, x: f32, mut y: f32, w: f32) -> f32 {
+    let names: Vec<String> = st.libs.iter().map(|l| l.name.clone()).collect();
+    for (i, lib) in st.libs.iter().enumerate() {
+        let r = Rect::new(x, y, w, ROW_H);
+        let n = lib.count;
+        let support = format!("{n} {}{}", if n == 1 { "show" } else { "shows" }, if lib.hidden { ", hidden" } else { "" });
+        ui.list_item(r, ListItem::new(id("sa-lib", i as u32), &lib.name).supporting(&support));
+        // controls at the right, over the row
+        let label = if lib.hidden { "Show" } else { "Hide" };
+        let b = Button::new(id("sa-lib-hide", i as u32), label).variant(ButtonVariant::Text).size(ButtonSize::XS);
+        let bw = b.width(ui);
+        let mut right = r.right() - 8.0;
+        if b.show(ui, Rect::new(right - bw, y + 12.0, bw, 32.0)).clicked {
+            let mut s = settings.clone();
+            s.hidden_libraries.retain(|h| !h.eq_ignore_ascii_case(&lib.name));
+            if !lib.hidden {
+                s.hidden_libraries.push(lib.name.clone());
+            }
+            out.push(Action::SetSettings(Box::new(s)));
+        }
+        right -= bw + 4.0;
+        let down = ui.icon_button(id("sa-lib-down", i as u32), Rect::new(right - 32.0, y + 12.0, 32.0, 32.0), Icon::ChevronDown, false, i + 1 < names.len());
+        let up = ui.icon_button(id("sa-lib-up", i as u32), Rect::new(right - 68.0, y + 12.0, 32.0, 32.0), Icon::ChevronUp, false, i > 0);
+        for (clicked, to) in [(up.clicked, i.wrapping_sub(1)), (down.clicked, i + 1)] {
+            if clicked {
+                let mut s = settings.clone();
+                s.library_order = moved(&names, i, to);
+                out.push(Action::SetSettings(Box::new(s)));
+            }
+        }
+        y += ROW_H + 4.0;
+    }
+    y
 }
 
 fn pending_user_from(field: &TextField, settings: &Settings) -> Option<String> {

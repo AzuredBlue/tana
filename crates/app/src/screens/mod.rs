@@ -26,12 +26,15 @@ pub fn root(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     st.content = Rect::new(0.0, BAR_H, w, h - BAR_H);
     // tab order: the bar (layer 0), then the content, then a sheet
     ui.focus_layer(1);
+    // the wheel belongs to a sheet over the page, not to the page behind it
+    ui.block_wheel(st.sheet_shown().is_some());
     match st.route.clone() {
         Route::Home => home::ui(ui, st, out),
         Route::Library(_) => library::ui(ui, st, out),
         Route::Show(_) => show::ui(ui, st, out),
         Route::Onboarding => onboarding::ui(ui, st, out),
     }
+    ui.block_wheel(false);
     ui.focus_layer(0);
     titlebar::ui(ui, st, out);
     let sliding_out = st.sheet.is_none();
@@ -55,6 +58,7 @@ pub fn root(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
 }
 
 /// Keys no widget took.
+#[inline(never)]
 fn global_keys(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     if ui.key(Key::Escape, false, false) {
         if st.sheet.is_some() {
@@ -79,6 +83,7 @@ fn global_keys(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
 }
 
 /// Bottom-left, newest on top, 3 at most.
+#[inline(never)]
 fn toasts(ui: &mut Ui, st: &AppState) {
     let (_, h) = ui.size;
     let mut bottom = h - 24.0;

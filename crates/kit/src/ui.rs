@@ -235,6 +235,10 @@ pub struct UiState {
     fixed_dt: bool,
     /// Seconds of animation time, advanced while something is looping (indeterminate progress).
     clock: f32,
+    /// Every animation jumps to its target ("Reduce motion").
+    pub reduce_motion: bool,
+    /// Set while a modal is up: scroll areas under it ignore the wheel (the modal draws later).
+    pub wheel_blocked: bool,
 }
 
 impl UiState {
@@ -268,6 +272,8 @@ impl UiState {
             dt: 1.0 / 60.0,
             fixed_dt: false,
             clock: 0.0,
+            reduce_motion: false,
+            wheel_blocked: false,
         }
     }
 
@@ -810,18 +816,28 @@ impl Ui<'_, '_> {
     /// Like `animate`, but a new animation starts at `from` (e.g. a sheet sliding in).
     pub fn animate_from(&mut self, key: Id, from: f32, target: f32, m: Motion) -> f32 {
         let dt = self.st.dt;
-        let a = self.st.anims.entry(key).or_insert_with(|| Anim::new(from));
+        let reduce = self.st.reduce_motion;
+        let a = self.st.anims.entry(key).or_insert_with(|| Anim::new(if reduce { target } else { from }));
         a.touched = true;
         if a.target != target {
             (a.target, a.span) = (target, (target - a.value).abs());
         }
-        spring_step(a, target, m, dt);
+        if reduce {
+            (a.value, a.vel) = (target, 0.0);
+        } else {
+            spring_step(a, target, m, dt);
+        }
         if a.settled(target) {
             (a.value, a.vel) = (target, 0.0);
         } else {
             self.st.moving = true;
         }
         a.value
+    }
+
+    /// While on, scroll areas ignore the wheel: call it around the page under a modal sheet.
+    pub fn block_wheel(&mut self, on: bool) {
+        self.st.wheel_blocked = on;
     }
 
     /// Jumps an animation to `value` with no motion (e.g. after a wheel scroll).
@@ -1112,7 +1128,7 @@ impl Ui<'_, '_> {
         s.content = content_w;
         s.view = view.w;
         let akey = key ^ 0x4853_4352;
-        if view.contains(self.st.input.mouse.0, self.st.input.mouse.1) {
+        if !self.st.wheel_blocked && view.contains(self.st.input.mouse.0, self.st.input.mouse.1) {
             let dx = std::mem::take(&mut self.st.input.wheel.0);
             if dx != 0.0 {
                 // the wheel is already smoothed by the kit: follow it exactly
@@ -1159,7 +1175,7 @@ impl Ui<'_, '_> {
     /// content from `origin_y` and returns its height.
     pub fn vscroll(&mut self, key: Id, view: Rect, s: &mut Scroll, f: impl FnOnce(&mut Ui, f32) -> f32) {
         let (mx, my) = self.st.input.mouse;
-        if view.contains(mx, my) {
+        if !self.st.wheel_blocked && view.contains(mx, my) {
             let dy = std::mem::take(&mut self.st.input.wheel.1);
             s.by(dy);
         }
@@ -1408,6 +1424,21 @@ mod tests {
             last = next;
         }
         assert_eq!(last, (1.0, false), "snapped and idle");
+    }
+
+    #[test]
+    fn reduce_motion_jumps_to_the_target() {
+        let (mut ui, mut tx, mut buf) = (UiState::new(pal()), Text::new(1.0), vec![0u32; 200 * 100]);
+        ui.set_dt(1.0 / 60.0);
+        ui.reduce_motion = true;
+        let mut run = |ui: &mut UiState, from: f32, target: f32| {
+            let mut v = 0.0;
+            let mut p = Painter::new(&mut buf, 200, 100, 1.0);
+            let fx = ui.frame((200.0, 100.0), 1.0, &mut p, &mut tx, |u| v = u.animate_from(9, from, target, Motion::SPATIAL_DEFAULT));
+            (v, fx.redraw)
+        };
+        assert_eq!(run(&mut ui, 0.0, 1.0), (1.0, false), "a new animation starts at its target");
+        assert_eq!(run(&mut ui, 0.0, 5.0), (5.0, false), "and a change lands at once, with no frames asked for");
     }
 
     #[test]

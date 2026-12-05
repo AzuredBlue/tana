@@ -11,7 +11,7 @@ use crate::theme::*;
 /// Draws the tabs between `x0` and `x1` (the filter's left edge).
 pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, x0: f32, x1: f32) -> Option<MoreMenu> {
     let mut tabs: Vec<(String, Route)> = vec![("Home".into(), Route::Home)];
-    tabs.extend(st.libs.iter().map(|l| (l.name.clone(), Route::Library(l.name.clone()))));
+    tabs.extend(st.libs.iter().filter(|l| !l.hidden).map(|l| (l.name.clone(), Route::Library(l.name.clone()))));
     let label_w: Vec<f32> = tabs.iter().map(|(n, _)| ui.measure(n, &NAV_TAB.s)).collect();
     let widths: Vec<f32> = label_w.iter().map(|w| w + 32.0).collect();
     let more_lw = ui.measure("More", &NAV_TAB.s);

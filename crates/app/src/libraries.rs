@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use tana_core::library::{Shelf, Show};
+use tana_core::library::Shelf;
 use tana_core::model::{ListStatus, Settings};
 
 const MAX_PER_ROW: usize = 20;
@@ -13,6 +13,8 @@ pub struct Library {
     pub name: String,
     pub count: usize,
     pub movies: bool,
+    /// Kept off the tab bar and the home rows (app settings).
+    pub hidden: bool,
 }
 
 pub struct HomeRow {
@@ -61,10 +63,13 @@ pub fn libraries(shelf: &Shelf, settings: &Settings) -> (Vec<Library>, Vec<Optio
     }
     let is_movie_name = |n: &str| matches!(n.to_lowercase().as_str(), "movies" | "movie" | "films" | "peliculas" | "filme");
     let mut order: Vec<usize> = (0..libs.len()).collect();
+    // the user's order first (case-insensitive names), the rest in the default order after it
+    let custom = |n: &str| settings.library_order.iter().position(|o| o.eq_ignore_ascii_case(n)).unwrap_or(usize::MAX);
     order.sort_by_key(|&i| {
         let (n, root, count, movies) = &libs[i];
-        (is_movie_name(n) || (*count > 0 && count == movies), *root, n.to_lowercase())
+        (custom(n), is_movie_name(n) || (*count > 0 && count == movies), *root, n.to_lowercase())
     });
+    let hidden = |n: &str| settings.hidden_libraries.iter().any(|h| h.eq_ignore_ascii_case(n));
     let mut new_index = vec![0; libs.len()];
     let out = order
         .iter()
@@ -72,7 +77,7 @@ pub fn libraries(shelf: &Shelf, settings: &Settings) -> (Vec<Library>, Vec<Optio
         .map(|(pos, &i)| {
             new_index[i] = pos;
             let (n, _, count, movies) = &libs[i];
-            Library { name: n.clone(), count: *count, movies: is_movie_name(n) || (*count > 0 && count == movies) }
+            Library { name: n.clone(), count: *count, movies: is_movie_name(n) || (*count > 0 && count == movies), hidden: hidden(n) }
         })
         .collect();
     for a in assign.iter_mut().flatten() {
@@ -92,7 +97,9 @@ fn parent_name(p: &Path) -> String {
 /// Next up, Ready to start, Recently added per library, On your list not downloaded.
 pub fn home_rows(shelf: &Shelf, libs: &[Library], assign: &[Option<usize>]) -> Vec<HomeRow> {
     let shows = &shelf.shows;
-    let with_folder = |s: &Show| s.folder.is_some();
+    // shows of a hidden library are off the home page (greyed ones belong to none)
+    let visible = |i: usize| assign[i].is_none_or(|l| !libs[l].hidden);
+    let with_folder = |i: usize| shows[i].folder.is_some() && visible(i);
     let cap = |mut v: Vec<usize>| {
         v.truncate(MAX_PER_ROW);
         v
@@ -100,14 +107,14 @@ pub fn home_rows(shelf: &Shelf, libs: &[Library], assign: &[Option<usize>]) -> V
     let mut rows = Vec::new();
 
     let mut next: Vec<usize> =
-        (0..shows.len()).filter(|&i| with_folder(&shows[i]) && shows[i].progress > 0 && shows[i].next_episode.is_some()).collect();
+        (0..shows.len()).filter(|&i| with_folder(i) && shows[i].progress > 0 && shows[i].next_episode.is_some()).collect();
     next.sort_by_key(|&i| std::cmp::Reverse(shows[i].last_watched_at));
     rows.push(HomeRow { key: 1, title: "Next up".into(), shows: cap(next), see_all: None });
 
     let mut ready: Vec<usize> = (0..shows.len())
         .filter(|&i| {
             let s = &shows[i];
-            with_folder(s)
+            with_folder(i)
                 && s.progress == 0
                 && (s.next_episode.is_some() || s.unwatched_downloaded > 0)
                 && !matches!(s.list_status, Some(ListStatus::Completed | ListStatus::Dropped | ListStatus::Paused))
@@ -116,10 +123,10 @@ pub fn home_rows(shelf: &Shelf, libs: &[Library], assign: &[Option<usize>]) -> V
     ready.sort_by_key(|&i| std::cmp::Reverse(shows[i].last_file_at));
     rows.push(HomeRow { key: 2, title: "Ready to start".into(), shows: cap(ready), see_all: None });
 
-    for (li, lib) in libs.iter().enumerate() {
+    for (li, lib) in libs.iter().enumerate().filter(|(_, l)| !l.hidden) {
         let mut v: Vec<usize> = (0..shows.len()).filter(|&i| assign[i] == Some(li)).collect();
         v.sort_by_key(|&i| std::cmp::Reverse(shows[i].last_file_at));
-        let title = if libs.len() > 1 { format!("Recently added in {}", lib.name) } else { "Recently added".to_string() };
+        let title = if libs.iter().filter(|l| !l.hidden).count() > 1 { format!("Recently added in {}", lib.name) } else { "Recently added".to_string() };
         rows.push(HomeRow { key: 100 + li as u32, title, shows: cap(v), see_all: Some(lib.name.clone()) });
     }
 
@@ -133,7 +140,7 @@ pub fn home_rows(shelf: &Shelf, libs: &[Library], assign: &[Option<usize>]) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tana_core::library::{ProgressSource, ShowKey};
+    use tana_core::library::{ProgressSource, Show, ShowKey};
     use tana_core::model::Media;
     use tana_core::scan::FolderScan;
 
@@ -190,5 +197,21 @@ mod tests {
         assert_eq!(rows[0].title, "Ready to start");
         assert_eq!(rows.len(), 1 + 4);
         assert_eq!(rows[4].title, "Recently added in movies");
+    }
+
+    #[test]
+    fn user_order_and_hidden_libraries() {
+        let settings = Settings {
+            library_dirs: vec!["/a/Anime".into()],
+            library_order: vec!["movies".into(), "Seasonal".into()],
+            hidden_libraries: vec!["seasonal".into()],
+            ..Default::default()
+        };
+        let shelf = Shelf { shows: vec![show("/a/Anime", "Seasonal", "S1", false), show("/a/Anime", "Movies", "M", true)], ..Default::default() };
+        let (libs, assign) = libraries(&shelf, &settings);
+        assert_eq!(libs.iter().map(|l| (l.name.as_str(), l.hidden)).collect::<Vec<_>>(), [("Movies", false), ("Seasonal", true)]);
+        let rows = home_rows(&shelf, &libs, &assign);
+        assert!(rows.iter().all(|r| !r.title.contains("Seasonal")), "hidden library has no row");
+        assert!(rows.iter().find(|r| r.key == 2).is_some_and(|r| r.shows == [1]), "nor ready-to-start entries");
     }
 }

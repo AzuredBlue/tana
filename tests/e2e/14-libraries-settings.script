@@ -1,0 +1,47 @@
+# Libraries in app settings: hide, show and reorder tabs; reduce motion; sort remembered.
+engine on
+wait_for provisional false
+expect_eq tabs Non seasonal,Seasonal,Movies
+click 1118 24
+wait 1500
+# hide Seasonal: its tab goes, its home row too
+click 1220 504
+wait 500
+expect_eq tabs Non seasonal,Movies
+expect_eq libs Non seasonal,Seasonal,Movies
+shot $SHOTS/lib-hidden.png
+# show it again
+click 1220 504
+wait 500
+expect_eq tabs Non seasonal,Seasonal,Movies
+# move Seasonal up: it is the first tab now
+click 1137 504
+wait 500
+expect_eq tabs Seasonal,Non seasonal,Movies
+# the order is saved
+wait_real 1500
+expect_file $TANA_ROOT/config/user.json library_order
+move 1100 600
+wheelpx 2000
+wait 500
+shot $SHOTS/lib-motion.png
+# Reduce motion: the sheet needs its slide-out animation normally, and nothing with the switch on
+click 1213 740
+wait 100
+expect_eq reduce_motion true
+shot $SHOTS/lib-motion-on.png
+key Escape
+wait 48
+expect sheet none
+wait_real 2500
+expect_file $TANA_ROOT/config/user.json reduce_motion": true
+# the sort of a library is remembered
+click 204 24
+expect_route library:Seasonal
+wait 300
+click 1210 80
+wait 300
+shot $SHOTS/lib-sort-menu.png
+click 1105 190
+wait 300
+expect_eq sort:Seasonal recently-added
