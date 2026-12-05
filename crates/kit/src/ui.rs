@@ -141,10 +141,10 @@ pub struct Motion {
 }
 
 impl Motion {
-    /// M3 Expressive spatial springs (position, size, shape): they overshoot.
-    pub const SPATIAL_FAST: Motion = Motion { stiffness: 800.0, damping: 0.6 };
-    pub const SPATIAL_DEFAULT: Motion = Motion { stiffness: 380.0, damping: 0.8 };
-    pub const SPATIAL_SLOW: Motion = Motion { stiffness: 200.0, damping: 0.8 };
+    /// M3 spatial springs (position, size, shape): damping 0.9, a hint of overshoot.
+    pub const SPATIAL_FAST: Motion = Motion { stiffness: 1400.0, damping: 0.9 };
+    pub const SPATIAL_DEFAULT: Motion = Motion { stiffness: 700.0, damping: 0.9 };
+    pub const SPATIAL_SLOW: Motion = Motion { stiffness: 300.0, damping: 0.9 };
     /// Effects springs (colour, opacity) never overshoot.
     pub const EFFECTS_FAST: Motion = Motion { stiffness: 3800.0, damping: 1.0 };
     pub const EFFECTS_DEFAULT: Motion = Motion { stiffness: 1600.0, damping: 1.0 };
@@ -155,6 +155,22 @@ struct Anim {
     value: f32,
     vel: f32,
     touched: bool,
+    /// The target the spring was last heading for, and how far it had to go then.
+    target: f32,
+    span: f32,
+}
+
+impl Anim {
+    fn new(value: f32) -> Anim {
+        Anim { value, vel: 0.0, touched: false, target: value, span: 0.0 }
+    }
+
+    /// Settled once the remaining distance is under 0.5 px, or under 1% of the distance the
+    /// animation had to cover (0..1 values), and what is left of the motion is imperceptible.
+    fn settled(&self, target: f32) -> bool {
+        let tol = (0.01 * self.span).clamp(0.0005, 0.5);
+        (self.value - target).abs() < tol && self.vel.abs() < tol * 10.0
+    }
 }
 
 /// Advances a spring by `dt` seconds (semi-implicit Euler in 1 ms steps).
@@ -194,6 +210,13 @@ pub struct UiState {
     press_id: Option<Id>,
     click_id: Option<Id>,
     focus: Option<Id>,
+    /// This frame's tab stops in paint order, with the layer that was current when they drew.
+    order: Vec<(u8, Id)>,
+    layer: u8,
+    /// The keyboard moved the focus: the focused widget scrolls itself into view this frame.
+    focus_moved: bool,
+    moved_next: bool,
+    reveal: Option<Rect>,
     pub pal: Palette,
     cursor: Cursor,
     ime_on: bool,
@@ -224,6 +247,11 @@ impl UiState {
             press_id: None,
             click_id: None,
             focus: None,
+            order: Vec::new(),
+            layer: 0,
+            focus_moved: false,
+            moved_next: false,
+            reveal: None,
             pal,
             cursor: Cursor::Default,
             ime_on: false,
@@ -331,6 +359,8 @@ impl UiState {
     /// `run` without a window: returns what the window should do afterwards.
     pub fn frame(&mut self, size: (f32, f32), scale: f32, p: &mut Painter, tx: &mut Text, f: impl FnOnce(&mut Ui)) -> Effects {
         self.next.clear();
+        self.order.clear();
+        self.layer = 0;
         let now = std::time::Instant::now();
         if !self.fixed_dt {
             // After an idle gap the first step is one nominal frame, not the whole gap.
@@ -351,6 +381,29 @@ impl UiState {
         self.end()
     }
 
+    /// Tab and Shift+Tab: focus moves to the next or previous tab stop in paint order (stops
+    /// are grouped by layer, the bar before the content). Past either end it wraps.
+    fn tab_focus(&mut self) {
+        let Some(i) = self.input.keys.iter().position(|k| k.key == Key::Tab && !k.mods.ctrl && !k.mods.alt) else { return };
+        let back = self.input.keys.remove(i).mods.shift;
+        let mut stops = self.order.clone();
+        stops.sort_by_key(|s| s.0);
+        let n = stops.len();
+        if n == 0 {
+            return;
+        }
+        let at = self.focus.and_then(|f| stops.iter().position(|s| s.1 == f));
+        let to = match (at, back) {
+            (Some(a), false) => (a + 1) % n,
+            (Some(a), true) => (a + n - 1) % n,
+            (None, false) => 0,
+            (None, true) => n - 1,
+        };
+        self.focus = Some(stops[to].1);
+        self.focus_moved = true;
+        self.again = true;
+    }
+
     fn end(&mut self) -> Effects {
         std::mem::swap(&mut self.hits, &mut self.next);
         let h = self.at(self.input.mouse);
@@ -362,6 +415,9 @@ impl UiState {
             self.press_id = None;
         }
         self.click_id = None;
+        self.focus_moved = std::mem::take(&mut self.moved_next);
+        self.reveal = None;
+        self.tab_focus();
         let inp = &mut self.input;
         (inp.pressed, inp.released, inp.click, inp.wheel) = (false, false, None, (0.0, 0.0));
         inp.keys.clear();
@@ -656,7 +712,7 @@ impl Button<'_> {
     }
     pub fn show(self, ui: &mut Ui, r: Rect) -> Response {
         let pal = ui.pal;
-        let resp = if self.enabled { ui.interact(self.id, r) } else { Response { id: self.id, rect: r, ..Default::default() } };
+        let resp = if self.enabled { ui.control(self.id, r) } else { Response { id: self.id, rect: r, ..Default::default() } };
         if resp.hovered && self.enabled {
             ui.set_cursor(Cursor::Pointer);
         }
@@ -754,10 +810,13 @@ impl Ui<'_, '_> {
     /// Like `animate`, but a new animation starts at `from` (e.g. a sheet sliding in).
     pub fn animate_from(&mut self, key: Id, from: f32, target: f32, m: Motion) -> f32 {
         let dt = self.st.dt;
-        let a = self.st.anims.entry(key).or_insert(Anim { value: from, vel: 0.0, touched: false });
+        let a = self.st.anims.entry(key).or_insert_with(|| Anim::new(from));
         a.touched = true;
+        if a.target != target {
+            (a.target, a.span) = (target, (target - a.value).abs());
+        }
         spring_step(a, target, m, dt);
-        if (a.value - target).abs() < 0.001 && a.vel.abs() < 0.01 {
+        if a.settled(target) {
             (a.value, a.vel) = (target, 0.0);
         } else {
             self.st.moving = true;
@@ -767,7 +826,7 @@ impl Ui<'_, '_> {
 
     /// Jumps an animation to `value` with no motion (e.g. after a wheel scroll).
     pub fn snap(&mut self, key: Id, value: f32) {
-        self.st.anims.insert(key, Anim { value, vel: 0.0, touched: true });
+        self.st.anims.insert(key, Anim { touched: true, ..Anim::new(value) });
     }
 
     /// Draws the M3 state layer of a widget: `content` over `r` at 8% (hover) or 10% (focus,
@@ -797,6 +856,65 @@ impl Ui<'_, '_> {
     /// Asks for a frame after this one (indeterminate progress and the loading indicator).
     pub fn keep_animating(&mut self) {
         self.st.moving = true;
+    }
+
+    /// A focusable widget: `interact` plus a tab stop (in paint order). While focused, Enter
+    /// and Space click it and a keyboard focus change scrolls it into view.
+    pub fn control(&mut self, id: Id, r: Rect) -> Response {
+        let mut resp = self.interact(id, r);
+        if self.visible(r) {
+            self.st.order.push((self.st.layer, id));
+        }
+        if self.is_focused(id) {
+            if self.st.focus_moved {
+                self.scroll_into_view(r);
+            }
+            if self.key(Key::Enter, false, false) || self.key(Key::Char(' '), false, false) {
+                resp.clicked = true;
+            }
+        }
+        resp
+    }
+
+    /// Tab stops registered from now on sort after those of lower layers (the title bar is
+    /// layer 0, the content layer 1).
+    pub fn focus_layer(&mut self, layer: u8) {
+        self.st.layer = layer;
+    }
+
+    /// Number of tab stops so far this frame, and `drop_stops_after(n)` to forget the ones added
+    /// since (a widget inside another focusable one, e.g. a switch in a list row).
+    pub(crate) fn stops(&self) -> usize {
+        self.st.order.len()
+    }
+    pub(crate) fn drop_stops_after(&mut self, n: usize) {
+        self.st.order.truncate(n);
+    }
+
+    /// The focus ring inside the container (for controls flush with other content or clipped).
+    pub fn focus_ring_inset(&mut self, id: Id, r: Rect, radius: f32) {
+        if self.is_focused(id) {
+            let c = self.pal.secondary;
+            self.p.stroke_rounded_rect_w(r, radius, 3.0, c);
+        }
+    }
+
+    /// A modal (sheet, dialog, menu) drew: widgets behind it are no longer tab stops.
+    pub fn trap_focus(&mut self) {
+        self.st.order.clear();
+    }
+
+    /// Moves the focus by keyboard (arrows): the focus ring shows and the widget scrolls into
+    /// view when it draws.
+    pub fn focus_by_key(&mut self, id: Id) {
+        self.st.focus = Some(id);
+        self.st.moved_next = true;
+        self.st.again = true;
+    }
+
+    /// Asks the enclosing scroll areas to bring `r` into view (this frame only).
+    pub fn scroll_into_view(&mut self, r: Rect) {
+        self.st.reveal = Some(r);
     }
 
     pub fn focus(&self) -> Option<Id> {
@@ -895,7 +1013,7 @@ impl Ui<'_, '_> {
     /// `r` of any size; the box is always 18.
     pub fn checkbox(&mut self, id: Id, r: Rect, checked: bool) -> Response {
         let pal = self.pal;
-        let resp = self.interact(id, r);
+        let resp = self.control(id, r);
         if resp.hovered {
             self.set_cursor(Cursor::Pointer);
         }
@@ -936,6 +1054,9 @@ impl Ui<'_, '_> {
     /// IME go to it while focused. Returns what the keyboard asked for (`Submit`, `Escape`, ...).
     pub fn text_field(&mut self, id: Id, r: Rect, f: &mut TextField, style: &FieldStyle) -> FieldAction {
         let resp = self.interact(id, r);
+        if self.visible(r) {
+            self.st.order.push((self.st.layer, id));
+        }
         if resp.hovered {
             self.set_cursor(Cursor::Text);
         }
@@ -960,6 +1081,10 @@ impl Ui<'_, '_> {
             }
             let keys = std::mem::take(&mut self.st.input.keys);
             for k in keys {
+                if k.key == Key::Tab {
+                    self.st.input.keys.push(k);
+                    continue;
+                }
                 match f.key(&k) {
                     FieldAction::None => self.st.input.keys.push(k),
                     a => act = a,
@@ -1002,6 +1127,17 @@ impl Ui<'_, '_> {
         self.p.push_clip(view);
         f(self, Rect::new(view.x - s.offset, view.y, content_w, view.h));
         self.p.pop_clip();
+        // a focused item outside the strip scrolls it (the vertical area takes its turn next)
+        if let Some(r) = self.st.reveal.filter(|r| r.y < view.bottom() && r.bottom() > view.y) {
+            // compared with where the strip is going, not where it is drawn right now
+            let margin = 32.0_f32.min(view.w / 4.0);
+            let (left, right) = (r.x - view.x + s.offset, r.right() - view.x + s.offset);
+            if left < s.target + margin {
+                s.to(left - margin);
+            } else if right > s.target + view.w - margin {
+                s.to(right - view.w + margin);
+            }
+        }
     }
 
     /// The two 32x32 arrow buttons of a row (4 apart, 68 wide), right edge at `right`; scrolls
@@ -1032,6 +1168,15 @@ impl Ui<'_, '_> {
         let h = f(self, view.y - used);
         self.p.pop_clip();
         s.set_metrics(h, view.h);
+        if let Some(r) = self.st.reveal.filter(|r| r.x < view.right() && r.right() > view.x) {
+            self.st.reveal = None;
+            let margin = 16.0_f32.min(view.h / 4.0);
+            if r.y < view.y + margin {
+                s.by(r.y - view.y - margin);
+            } else if r.bottom() > view.bottom() - margin {
+                s.by(r.bottom() - view.bottom() + margin);
+            }
+        }
         if (s.offset - used).abs() > 0.01 {
             self.st.again = true;
         }
@@ -1090,6 +1235,19 @@ impl Ui<'_, '_> {
         let pal = self.pal;
         let (ww, wh) = self.size;
         let scrim = self.interact(id(key, 0xFFFF), Rect::new(0.0, 0.0, ww, wh));
+        self.trap_focus();
+        // Up and Down walk the items
+        let step = self.key(Key::Down, false, false) as i32 - self.key(Key::Up, false, false) as i32;
+        if step != 0 && !items.is_empty() {
+            let n = items.len() as i32;
+            let at = (0..items.len()).position(|i| self.is_focused(id(key, i as u32)));
+            let to = match at {
+                Some(a) => (a as i32 + step).rem_euclid(n),
+                None if step > 0 => 0,
+                None => n - 1,
+            };
+            self.focus_by_key(id(key, to as u32));
+        }
         // M3 menu: 48 px rows inset 4 in a `surface-container` panel of 8 px padding; it opens
         // with a spatial slide and an effects fade.
         let h = items.len() as f32 * 48.0 + 8.0;
@@ -1111,7 +1269,7 @@ impl Ui<'_, '_> {
         let mut out = MenuResult::Open;
         for (i, it) in items.iter().enumerate() {
             let row = Rect::new(x + 4.0, y + 4.0 + i as f32 * 48.0, width - 8.0, 48.0);
-            let resp = if it.enabled { self.interact(id(key, i as u32), row) } else { Response::default() };
+            let resp = if it.enabled { self.control(id(key, i as u32), row) } else { Response::default() };
             if resp.hovered {
                 self.set_cursor(Cursor::Pointer);
             }
@@ -1121,6 +1279,7 @@ impl Ui<'_, '_> {
             }
             if it.enabled {
                 self.state_layer(&resp, row, shape::SMALL, ink);
+                self.focus_ring_inset(resp.id, row, shape::SMALL);
             }
             let c = if it.enabled { ink } else { pal.on_surface.fade(state::DISABLED_CONTENT) };
             let c = c.fade(a);

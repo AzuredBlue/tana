@@ -150,7 +150,7 @@ impl Ui<'_, '_> {
     /// when on and to 28 while pressed; track and handle are rounded squares. Returns the click.
     pub fn switch(&mut self, id: Id, r: Rect, on: bool) -> Response {
         let pal = self.pal;
-        let resp = self.interact(id, r);
+        let resp = self.control(id, r);
         if resp.hovered {
             self.set_cursor(Cursor::Pointer);
         }
@@ -182,7 +182,7 @@ impl Ui<'_, '_> {
     /// An M3 radio button in the 40 px hit area `r`: a 20 px ring and a 10 px dot.
     pub fn radio(&mut self, id: Id, r: Rect, selected: bool) -> Response {
         let pal = self.pal;
-        let resp = self.interact(id, r);
+        let resp = self.control(id, r);
         if resp.hovered {
             self.set_cursor(Cursor::Pointer);
         }
@@ -212,7 +212,7 @@ impl Ui<'_, '_> {
     /// One M3 list item filling `r`.
     pub fn list_item(&mut self, r: Rect, it: ListItem) -> ListResponse {
         let pal = self.pal;
-        let row = self.interact(it.id, r);
+        let row = self.control(it.id, r);
         let clickable = it.trailing != Trailing::None || !it.selected || it.action.is_none();
         if row.hovered && clickable {
             self.set_cursor(Cursor::Pointer);
@@ -224,6 +224,7 @@ impl Ui<'_, '_> {
         let ink = if it.selected { pal.on_secondary_container } else { pal.on_surface };
         let ink2 = if it.selected { pal.on_secondary_container } else { pal.on_surface_variant };
         self.state_layer(&row, r, rad, ink);
+        self.focus_ring_inset(it.id, r, rad);
 
         let mut left = r.x + 16.0;
         if let Some(i) = it.leading {
@@ -259,7 +260,9 @@ impl Ui<'_, '_> {
             Trailing::Switch(on) => {
                 let t = Rect::new(right - 52.0, r.y + (r.h - 32.0) / 2.0, 52.0, 32.0);
                 // the switch is a separate target on top of the row; both toggle the same value
+                let stops = self.stops();
                 let s = self.switch(it.id ^ 0x5357_4954, t, on);
+                self.drop_stops_after(stops);
                 if s.clicked {
                     return ListResponse { row: Response { clicked: true, ..row }, action };
                 }

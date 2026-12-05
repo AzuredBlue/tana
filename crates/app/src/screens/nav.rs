@@ -9,7 +9,7 @@ use crate::state::{AppState, Route};
 use crate::theme::*;
 
 /// Draws the tabs between `x0` and `x1` (the filter's left edge).
-pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, x0: f32, x1: f32) {
+pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, x0: f32, x1: f32) -> Option<MoreMenu> {
     let mut tabs: Vec<(String, Route)> = vec![("Home".into(), Route::Home)];
     tabs.extend(st.libs.iter().map(|l| (l.name.clone(), Route::Library(l.name.clone()))));
     let label_w: Vec<f32> = tabs.iter().map(|(n, _)| ui.measure(n, &NAV_TAB.s)).collect();
@@ -56,15 +56,27 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, x0: f32, x1: f3
         let ink = if in_more { PRIMARY } else { ON_SURFACE_VARIANT };
         ui.icon_sized(Rect::new(r.right() - 36.0, r.y, 24.0, r.h), Icon::ChevronDown, 20.0, ink, false);
         if st.nav_more {
-            let items: Vec<MenuItem> = tabs[fit..].iter().map(|(n, rt)| MenuItem::new(n).selected(*rt == current)).collect();
-            match ui.menu("nav-more", r, 220.0, &items) {
-                MenuResult::Open => {}
-                MenuResult::Dismissed => st.nav_more = false,
-                MenuResult::Chosen(i) => {
-                    st.nav_more = false;
-                    out.push(Action::Nav(tabs[fit + i].1.clone()));
-                }
-            }
+            return Some(MoreMenu { anchor: r, tabs: tabs[fit..].to_vec(), current });
+        }
+    }
+    None
+}
+
+/// The open "More" menu, drawn after the rest of the bar so it traps the keyboard focus last.
+pub struct MoreMenu {
+    anchor: Rect,
+    tabs: Vec<(String, Route)>,
+    current: Route,
+}
+
+pub fn more_menu(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, m: MoreMenu) {
+    let items: Vec<MenuItem> = m.tabs.iter().map(|(n, rt)| MenuItem::new(n).selected(*rt == m.current)).collect();
+    match ui.menu("nav-more", m.anchor, 220.0, &items) {
+        MenuResult::Open => {}
+        MenuResult::Dismissed => st.nav_more = false,
+        MenuResult::Chosen(i) => {
+            st.nav_more = false;
+            out.push(Action::Nav(m.tabs[i].1.clone()));
         }
     }
 }

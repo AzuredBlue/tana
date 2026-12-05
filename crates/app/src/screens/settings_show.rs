@@ -92,7 +92,7 @@ fn thumb(ui: &mut Ui, st: &mut AppState, r: Rect, show: &Show) {
 
 pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     let body = sheet_frame(ui, st, out, "Show settings");
-    let Some(Sheet::ShowSettings(key)) = st.sheet.clone() else { return };
+    let Some(Sheet::ShowSettings(key)) = st.sheet_shown().cloned() else { return };
     let Some(show) = st.show(&key).cloned() else {
         ui.text(Rect::new(body.x + 24.0, body.y + 24.0, body.w - 48.0, 24.0), "This show is no longer on your shelf.", &BODY.s, TEXT_2, Align::Left);
         return;

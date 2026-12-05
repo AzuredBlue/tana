@@ -79,6 +79,7 @@ fn apply_action(st: &mut AppState, cx: &mut Cx<Msg>, a: Action) {
                 st.link.send(Command::DetectPlayers);
             }
             st.close_sheet();
+            st.finish_sheet_exit();
             st.sheet = Some(s);
             st.card_menu = None;
         }

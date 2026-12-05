@@ -13,7 +13,7 @@ use tana_kit::{Align, Button, ButtonSize, ButtonVariant, Color, FieldAction, Fie
 use super::{settings_app, settings_show};
 use crate::action::Action;
 use crate::picker::Target;
-use crate::state::{AppState, ToastKind};
+use crate::state::{AppState, Sheet, ToastKind};
 use crate::theme::*;
 
 /// Section heading in a sheet or onboarding: M3 title-medium.
@@ -25,19 +25,32 @@ pub const ROW_H: f32 = 56.0;
 // ---- app state glue ------------------------------------------------------------------------
 
 impl AppState {
-    /// Closes the sheet and drops everything it held: typed text, results, decoded thumbnails.
+    /// Closes the sheet: it slides out (`sheet_exit`) and then `finish_sheet_exit` drops
+    /// everything it held.
     pub fn close_sheet(&mut self) {
         if self.sheet.is_none() {
             return;
         }
         settings_app::commit_user(self);
+        self.sheet_exit = self.sheet.take();
+    }
+
+    /// The sheet that is drawn now: the open one, or the one sliding out.
+    pub fn sheet_shown(&self) -> Option<&Sheet> {
+        self.sheet.as_ref().or(self.sheet_exit.as_ref())
+    }
+
+    /// Ends the exit animation (or skips it): typed text, results and thumbnails are dropped.
+    pub fn finish_sheet_exit(&mut self) {
+        if self.sheet_exit.take().is_none() {
+            return;
+        }
         let thumbs = std::mem::take(&mut self.settings_show.thumbs);
         if let Some(c) = &mut self.images {
             for k in thumbs {
                 c.remove(k);
             }
         }
-        self.sheet = None;
         self.settings_show = settings_show::State::default();
         self.settings_app = settings_app::State::default();
         self.search_results = None;

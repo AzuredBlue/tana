@@ -24,17 +24,30 @@ pub fn root(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     let (w, h) = ui.size;
     st.size = (w, h);
     st.content = Rect::new(0.0, BAR_H, w, h - BAR_H);
+    // tab order: the bar (layer 0), then the content, then a sheet
+    ui.focus_layer(1);
     match st.route.clone() {
         Route::Home => home::ui(ui, st, out),
         Route::Library(_) => library::ui(ui, st, out),
         Route::Show(_) => show::ui(ui, st, out),
         Route::Onboarding => onboarding::ui(ui, st, out),
     }
+    ui.focus_layer(0);
     titlebar::ui(ui, st, out);
-    match st.sheet.clone() {
+    let sliding_out = st.sheet.is_none();
+    let before = out.len();
+    ui.focus_layer(2);
+    match st.sheet_shown().cloned() {
         Some(Sheet::AppSettings) => settings_app::ui(ui, st, out),
         Some(Sheet::ShowSettings(_)) => settings_show::ui(ui, st, out),
         None => {}
+    }
+    if sliding_out {
+        // a sheet on its way out takes no input
+        out.truncate(before);
+        if st.sheet_gone {
+            st.finish_sheet_exit();
+        }
     }
     card::menu_overlay(ui, st, out);
     toasts(ui, st);
@@ -84,11 +97,13 @@ fn toasts(ui: &mut Ui, st: &AppState) {
 /// A modal side sheet over the content area (400 wide, M3 side sheet), with its title and close
 /// button. Returns the body rectangle under the header. Clicking the scrim or the close button
 /// closes it.
-pub fn sheet_frame(ui: &mut Ui, st: &AppState, out: &mut Vec<Action>, title: &str) -> Rect {
-    let f = ui.side_sheet(0, st.content, 400.0, title);
+pub fn sheet_frame(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, title: &str) -> Rect {
+    let open = st.sheet.is_some();
+    let f = ui.side_sheet_state(0, st.content, 400.0, title, open);
     if f.close {
         out.push(Action::CloseSheet);
     }
+    st.sheet_gone = f.closed;
     f.body
 }
 

@@ -110,7 +110,7 @@ impl IconButton {
     }
     pub fn show(self, ui: &mut Ui, r: Rect) -> Response {
         let pal = ui.pal;
-        let resp = if self.enabled { ui.interact(self.id, r) } else { Response { id: self.id, rect: r, ..Default::default() } };
+        let resp = if self.enabled { ui.control(self.id, r) } else { Response { id: self.id, rect: r, ..Default::default() } };
         if resp.hovered && self.enabled {
             ui.set_cursor(Cursor::Pointer);
         }
@@ -210,7 +210,7 @@ impl Ui<'_, '_> {
             let r = Rect::new(cx, y, widths[i], sp.height);
             cx += widths[i] + gap;
             let rid = crate::ui::id("bg", key ^ i as u32);
-            let resp = self.interact(rid, r);
+            let resp = self.control(rid, r);
             if resp.hovered {
                 self.set_cursor(Cursor::Pointer);
             }
@@ -228,6 +228,7 @@ impl Ui<'_, '_> {
             };
             self.p.fill_rounded_rect4(r, radii, bg);
             self.state_layer(&resp, r, radii[0], ink);
+            self.focus_ring(rid, r, radii[0]);
             let tw = if it.label.is_empty() { 0.0 } else { self.tx.measure(it.label, &ts) };
             let ic = if it.icon.is_some() { sp.icon + if tw > 0.0 { sp.gap } else { 0.0 } } else { 0.0 };
             let mut x0 = r.x + (r.w - tw - ic) / 2.0;
@@ -276,12 +277,13 @@ impl Ui<'_, '_> {
     /// (primary tabs) or `on-surface` (secondary). The sliding indicator is `tab_indicator`.
     pub fn tab_cell(&mut self, id: Id, r: Rect, tab: &Tab, selected: bool, kind: TabKind) -> Response {
         let pal = self.pal;
-        let resp = self.interact(id, r);
+        let resp = self.control(id, r);
         if resp.hovered {
             self.set_cursor(Cursor::Pointer);
         }
         let active = if kind == TabKind::Primary { pal.primary } else { pal.on_surface };
         let t = self.state_layer(&resp, r, shape::NONE, if selected { active } else { pal.on_surface });
+        self.focus_ring_inset(id, r, 0.0);
         let ink = if selected { active } else { pal.on_surface_variant.lerp(pal.on_surface, t.min(1.0)) };
         let ts = ty::TITLE_SMALL.s;
         let tw = self.tx.measure(tab.label, &ts);
@@ -459,7 +461,7 @@ impl<'a> Chip<'a> {
     }
     pub fn show(self, ui: &mut Ui, r: Rect) -> ChipResponse {
         let pal = ui.pal;
-        let resp = if self.enabled { ui.interact(self.id, r) } else { Response { id: self.id, rect: r, ..Default::default() } };
+        let resp = if self.enabled { ui.control(self.id, r) } else { Response { id: self.id, rect: r, ..Default::default() } };
         if resp.hovered && self.enabled {
             ui.set_cursor(Cursor::Pointer);
         }
@@ -649,11 +651,12 @@ impl Ui<'_, '_> {
         let mut clicked = false;
         if let Some(label) = action {
             let ar = Rect::new(r.right() - aw - 4.0, r.y + 4.0, aw, 40.0);
-            let resp = self.interact(crate::ui::id("snack-act", key), ar);
+            let resp = self.control(crate::ui::id("snack-act", key), ar);
             if resp.hovered {
                 self.set_cursor(Cursor::Pointer);
             }
             self.state_layer(&resp, ar, shape::EXTRA_SMALL, act_c);
+            self.focus_ring(resp.id, ar, shape::EXTRA_SMALL);
             self.text(ar, label, &al, act_c.fade(a), Align::Center);
             clicked = resp.clicked;
         }
@@ -669,6 +672,8 @@ pub struct SheetFrame {
     /// The scrim or the close button was clicked.
     pub close: bool,
     pub panel: Rect,
+    /// The exit animation finished: stop calling `side_sheet_state`.
+    pub closed: bool,
 }
 
 impl Ui<'_, '_> {
@@ -676,18 +681,32 @@ impl Ui<'_, '_> {
     /// panel `width` wide with rounded leading corners that slides in with the default spatial
     /// spring, a 64 px header with `title` and a close button.
     pub fn side_sheet(&mut self, key: u32, area: Rect, width: f32, title: &str) -> SheetFrame {
+        self.side_sheet_state(key, area, width, title, true)
+    }
+
+    /// `side_sheet`, with `open = false` for the exit: the sheet slides and fades out, then
+    /// `closed` turns true. It takes no input meanwhile.
+    pub fn side_sheet_state(&mut self, key: u32, area: Rect, width: f32, title: &str, open: bool) -> SheetFrame {
         let pal = self.pal;
-        let backdrop = self.interact(crate::ui::id("sheet-scrim", key), area);
-        let t = self.animate_from(crate::ui::id("sheet-slide", key), 0.0, 1.0, Motion::SPATIAL_DEFAULT);
-        let a = self.animate_from(crate::ui::id("sheet-fade", key), 0.0, 1.0, Motion::EFFECTS_DEFAULT).clamp(0.0, 1.0);
+        let goal = if open { 1.0 } else { 0.0 };
+        let backdrop = if open { self.interact(crate::ui::id("sheet-scrim", key), area) } else { Response::default() };
+        let t = self.animate_from(crate::ui::id("sheet-slide", key), 0.0, goal, Motion::SPATIAL_DEFAULT);
+        let a = self.animate_from(crate::ui::id("sheet-fade", key), 0.0, goal, Motion::EFFECTS_DEFAULT);
+        let closed = !open && t <= 0.001 && a <= 0.001;
+        let (t, a) = (t.clamp(0.0, 1.0), a.clamp(0.0, 1.0));
+        if open {
+            self.trap_focus();
+        }
         self.p.fill_rect(area, pal.scrim.fade(state::SCRIM * a));
         let w = width.min(area.w);
-        let panel = Rect::new(area.right() - w * t.clamp(0.0, 1.0001), area.y, w, area.h);
-        self.interact(crate::ui::id("sheet-panel", key), panel);
+        let panel = Rect::new(area.right() - w * t, area.y, w, area.h);
+        if open {
+            self.interact(crate::ui::id("sheet-panel", key), panel);
+        }
         self.p.fill_rounded_rect4(panel, [shape::LARGE, 0.0, 0.0, shape::LARGE], pal.surface_container_low);
         self.text(Rect::new(panel.x + 24.0, panel.y, panel.w - 24.0 - 64.0, 64.0), title, &ty::TITLE_LARGE.s, pal.on_surface, Align::Left);
-        let close = self.icon_button(crate::ui::id("sheet-close", key), Rect::new(panel.right() - 12.0 - 40.0, panel.y + 12.0, 40.0, 40.0), Icon::Close, false, true);
-        SheetFrame { body: Rect::new(panel.x, panel.y + 64.0, panel.w, (panel.h - 64.0).max(0.0)), close: backdrop.clicked || close.clicked, panel }
+        let close = self.icon_button(crate::ui::id("sheet-close", key), Rect::new(panel.right() - 12.0 - 40.0, panel.y + 12.0, 40.0, 40.0), Icon::Close, false, open);
+        SheetFrame { body: Rect::new(panel.x, panel.y + 64.0, panel.w, (panel.h - 64.0).max(0.0)), close: backdrop.clicked || close.clicked, panel, closed }
     }
 }
 
@@ -698,6 +717,8 @@ pub enum DialogResult {
     Open,
     Action(usize),
     Dismissed,
+    /// The exit animation finished.
+    Closed,
 }
 
 pub struct DialogSpec<'a> {
@@ -711,12 +732,26 @@ impl Ui<'_, '_> {
     /// A basic M3 dialog centred in the window over a scrim: `surface-container-high`, 28 px
     /// corners, 24 px padding, optional icon, headline, body and right-aligned text actions.
     pub fn dialog(&mut self, key: u32, spec: &DialogSpec) -> DialogResult {
+        self.dialog_state(key, spec, true)
+    }
+
+    /// `dialog`, with `open = false` for the exit: it fades and shrinks away, then returns
+    /// `Closed`. It takes no input meanwhile.
+    pub fn dialog_state(&mut self, key: u32, spec: &DialogSpec, open: bool) -> DialogResult {
         let pal = self.pal;
         let (ww, wh) = self.size;
         let area = Rect::new(0.0, 0.0, ww, wh);
-        let backdrop = self.interact(crate::ui::id("dialog-scrim", key), area);
-        let a = self.animate_from(crate::ui::id("dialog-a", key), 0.0, 1.0, Motion::EFFECTS_DEFAULT).clamp(0.0, 1.0);
-        let grow = self.animate_from(crate::ui::id("dialog-s", key), 0.92, 1.0, Motion::SPATIAL_DEFAULT);
+        let backdrop = if open { self.interact(crate::ui::id("dialog-scrim", key), area) } else { Response::default() };
+        let (ga, gs) = if open { (1.0, 1.0) } else { (0.0, 0.92) };
+        let a = self.animate_from(crate::ui::id("dialog-a", key), 0.0, ga, Motion::EFFECTS_DEFAULT);
+        let grow = self.animate_from(crate::ui::id("dialog-s", key), 0.92, gs, Motion::SPATIAL_DEFAULT);
+        if !open && a <= 0.001 {
+            return DialogResult::Closed;
+        }
+        let a = a.clamp(0.0, 1.0);
+        if open {
+            self.trap_focus();
+        }
         self.p.fill_rect(area, pal.scrim.fade(state::SCRIM * a));
         let w = (ww - 48.0).clamp(280.0, 312.0);
         let (th, bs) = (ty::HEADLINE_SMALL, ty::BODY_MEDIUM);
@@ -733,7 +768,9 @@ impl Ui<'_, '_> {
         h += 24.0 + 40.0;
         let (cw, ch) = (w * grow, h * grow);
         let r = Rect::new((ww - cw) / 2.0, (wh - ch) / 2.0, cw, ch);
-        self.interact(crate::ui::id("dialog-panel", key), r);
+        if open {
+            self.interact(crate::ui::id("dialog-panel", key), r);
+        }
         self.p.fill_rounded_rect(r, shape::EXTRA_LARGE, pal.surface_container_high.fade(a));
         let mut y = r.y + 24.0;
         let fade = |c: Color| c.fade(a);
@@ -757,12 +794,12 @@ impl Ui<'_, '_> {
             let b = crate::ui::Button::new(crate::ui::id("dialog-act", key ^ i as u32), label).variant(ButtonVariant::Text).size(ButtonSize::S);
             let bw = b.width(self);
             x -= bw;
-            if b.show(self, Rect::new(x, r.bottom() - 24.0 - 40.0, bw, 40.0)).clicked {
+            if b.enabled(open).show(self, Rect::new(x, r.bottom() - 24.0 - 40.0, bw, 40.0)).clicked {
                 out = DialogResult::Action(i);
             }
             x -= 8.0;
         }
-        if out == DialogResult::Open && (backdrop.clicked || self.key(Key::Escape, false, false)) {
+        if open && out == DialogResult::Open && (backdrop.clicked || self.key(Key::Escape, false, false)) {
             out = DialogResult::Dismissed;
         }
         out

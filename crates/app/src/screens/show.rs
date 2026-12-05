@@ -532,8 +532,9 @@ fn episodes(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, vi
                 let r = Rect::new(GUTTER, y, w - 2.0 * GUTTER, 48.0);
                 if ui.visible(r) {
                     let rid = id("ep-alt", ep.number << 8 | i as u32);
-                    let resp = ui.interact(rid, r);
+                    let resp = ui.control(rid, r);
                     ui.state_layer(&resp, r, 8.0, TEXT);
+                    ui.focus_ring_inset(rid, r, 8.0);
                     file_cells(ui, f, Rect::new(r.x + 108.0, r.y, r.w - 108.0 - 16.0, r.h), TEXT_3);
                     if resp.hovered {
                         ui.set_cursor(Cursor::Pointer);
@@ -584,12 +585,13 @@ fn episode_row(ui: &mut Ui, out: &mut Vec<Action>, pg: &Page, ep: &Episode, r: R
     let n = ep.number;
     let kind = row_kind(show, ep);
     let playable = kind != RowKind::Missing;
-    let resp = if playable { ui.interact(id("ep", n), r) } else { Response { id: id("ep", n), rect: r, ..Default::default() } };
+    let resp = if playable { ui.control(id("ep", n), r) } else { Response { id: id("ep", n), rect: r, ..Default::default() } };
     if playable {
         if resp.hovered {
             ui.set_cursor(Cursor::Pointer);
         }
         ui.state_layer(&resp, r, 8.0, TEXT);
+        ui.focus_ring_inset(resp.id, r, 8.0);
     }
     let a = if matches!(kind, RowKind::Watched | RowKind::Missing) { 0.6 } else { 1.0 };
     if kind == RowKind::UpNext {

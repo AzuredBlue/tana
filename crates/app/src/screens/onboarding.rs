@@ -17,6 +17,8 @@ pub struct State {
     /// 0: folders, 1: username.
     pub step: u8,
     pub started: bool,
+    /// The username field was focused on arriving at step 2 (reset when going back).
+    pub user_focused: bool,
     pub user: Option<TextField>,
     /// Finish was pressed: the status when it was, to tell when the check answered.
     pub waiting: Option<SyncStatus>,
@@ -120,6 +122,11 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         let shown_for_this_name = !saved.is_empty() && saved == typed;
         let error = (shown_for_this_name && tone == forms::Tone::Error).then_some(status.as_str());
         let mut finish = false;
+        // arriving at this step puts the caret in the field
+        if !st.onboarding.user_focused {
+            st.onboarding.user_focused = true;
+            ui.set_focus(Some(id("ob-user", 0)));
+        }
         let opts = FieldOpts::new(FieldKind::Outlined, "AniList username").error(error).ground(SURFACE);
         if ui.text_field_m3(id("ob-user", 0), Rect::new(x, y, w, FIELD_H), &mut field, &opts) == FieldAction::Submit {
             finish = true;
@@ -145,6 +152,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         let (back, _) = forms::button(ui, id("ob-back", 0), "Back", None, ButtonVariant::Text, !checking, x, y);
         if back.clicked {
             st.onboarding.step = 0;
+            st.onboarding.user_focused = false;
         }
         let can = !typed.is_empty() && !checking;
         let fx = forms::right_aligned(ui, "Finish", x + w);

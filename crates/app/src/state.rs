@@ -59,6 +59,10 @@ pub struct AppState {
     /// Where Back goes (top-level tab switches clear it).
     pub back: Vec<Route>,
     pub sheet: Option<Sheet>,
+    /// The sheet that was just closed, drawn sliding out until its exit animation ends.
+    pub sheet_exit: Option<Sheet>,
+    /// Set by the sheet frame when its exit animation has finished.
+    pub sheet_gone: bool,
 
     pub shelf: Arc<Shelf>,
     pub settings: Settings,
@@ -114,6 +118,8 @@ impl AppState {
             route: Route::Home,
             back: Vec::new(),
             sheet: None,
+            sheet_exit: None,
+            sheet_gone: false,
             shelf,
             settings,
             settings_loaded: loaded,
@@ -207,7 +213,8 @@ impl AppState {
         // leaves by itself once the name checked out.
         if self.settings_loaded && !crate::screens::onboarding::complete(&self.settings) && self.route != Route::Onboarding {
             self.route = Route::Onboarding;
-            self.sheet = None;
+            self.close_sheet();
+            self.finish_sheet_exit();
         }
     }
 

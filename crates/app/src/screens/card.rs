@@ -126,6 +126,29 @@ pub fn set_budget(st: &mut AppState, cards: usize) {
     }
 }
 
+/// The widget id of the card of `shelf.shows[idx]` in the row or grid `scope`.
+pub fn card_id(scope: u32, idx: usize) -> tana_kit::widgets::Id {
+    id("card", scope << 16 | idx as u32)
+}
+
+/// Where an arrow key sends the focus: `focused` is `(row, column)` in rows of `lens` cards.
+/// Left and right stay in the row, up and down keep the column (or the row's last card).
+pub fn arrow_move(ui: &mut Ui, focused: (usize, usize), lens: &[usize]) -> Option<(usize, usize)> {
+    use tana_kit::Key;
+    let (row, col) = focused;
+    let mut to = None;
+    if ui.key(Key::Right, false, false) && col + 1 < lens[row] {
+        to = Some((row, col + 1));
+    } else if ui.key(Key::Left, false, false) && col > 0 {
+        to = Some((row, col - 1));
+    } else if ui.key(Key::Down, false, false) {
+        to = (row + 1..lens.len()).find(|&r| lens[r] > 0).map(|r| (r, col.min(lens[r] - 1)));
+    } else if ui.key(Key::Up, false, false) {
+        to = (0..row).rev().find(|&r| lens[r] > 0).map(|r| (r, col.min(lens[r] - 1)));
+    }
+    to
+}
+
 /// One card at `(x, y)`; `idx` indexes `shelf.shows`, `scope` tells rows apart for ids.
 pub fn card(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shelf, idx: usize, scope: u32, (x, y): (f32, f32)) {
     let show = &shelf.shows[idx];
@@ -145,11 +168,11 @@ pub fn card(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shelf
     let greyed = show.folder.is_none();
     let n = scope << 16 | idx as u32;
     let (cid, gid, pid, lid) = (id("card", n), id("card-gear", n), id("card-play", n), id("card-link", n));
-    let resp = ui.interact(cid, rect);
+    let resp = ui.control(cid, rect);
     if resp.hovered {
         ui.set_cursor(Cursor::Pointer);
     }
-    let hover = st.force_hover == Some(idx) || ui.hover_any(&[cid, gid, pid, lid]);
+    let hover = st.force_hover == Some(idx) || ui.hover_any(&[cid, gid, pid, lid]) || ui.is_focused(cid);
     if resp.clicked {
         out.push(Action::Open(Route::Show(show.key.clone())));
     }
@@ -168,6 +191,7 @@ pub fn card(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shelf
         }
     }
     ui.p.stroke_rounded_rect(poster, POSTER_RADIUS, edge());
+    ui.focus_ring(cid, poster, POSTER_RADIUS);
 
     // unwatched count
     if show.unwatched_downloaded > 0 && !greyed {
@@ -228,7 +252,17 @@ pub fn grid(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shelf
             card(ui, st, out, shelf, idx, scope, (r.x, r.y));
         }
     }
-    g.height(indices.len())
+    // arrows move the focus between the cards of the grid
+    let n = indices.len();
+    if let Some(i) = indices.iter().position(|&idx| ui.is_focused(card_id(scope, idx))) {
+        let lens: Vec<usize> = (0..g.rows(n)).map(|r| g.cols.min(n - r * g.cols)).collect();
+        if let Some((r, c)) = arrow_move(ui, (i / g.cols, i % g.cols), &lens) {
+            let j = r * g.cols + c;
+            ui.focus_by_key(card_id(scope, indices[j]));
+            ui.scroll_into_view(g.cell(j, y0).inset(-8.0));
+        }
+    }
+    g.height(n)
 }
 
 /// The open card menu, drawn over everything else.

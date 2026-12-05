@@ -63,6 +63,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             ui.text(Rect::new(GUTTER, y, w - 64.0, 24.0), "You're all caught up.", &BODY.s, TEXT_2, Align::Left);
             y += 24.0 + 32.0;
         }
+        let mut row_ys: Vec<f32> = Vec::new();
         for (ri, row) in rows.iter().enumerate() {
             let n = row.shows.len();
             let content_w = 2.0 * GUTTER + n as f32 * STEP - CARD_GAP;
@@ -90,7 +91,9 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             y += 32.0 + 12.0;
 
             let cards_y = y;
-            ui.hscroll(id("row-scroll", row.key), Rect::new(0.0, cards_y, w, CARD_TOTAL_H), s, content_w, |ui, origin| {
+            row_ys.push(cards_y);
+            // a little taller than the cards, so the focus ring is not cut off
+            ui.hscroll(id("row-scroll", row.key), Rect::new(0.0, cards_y - 8.0, w, CARD_TOTAL_H + 16.0), s, content_w, |ui, origin| {
                 for (i, &idx) in row.shows.iter().enumerate() {
                     let x = origin.x + GUTTER + i as f32 * STEP;
                     if card::near(ui, Rect::new(x, cards_y, CARD_W, CARD_TOTAL_H), STEP, 0.0) {
@@ -99,6 +102,23 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
                 }
             });
             y += CARD_TOTAL_H + 32.0;
+        }
+        // arrows move the focus between the cards of the rows
+        let focused = rows.iter().enumerate().find_map(|(ri, row)| row.shows.iter().position(|&idx| ui.is_focused(card::card_id(ri as u32, idx))).map(|pos| (ri, pos)));
+        if let Some(at) = focused {
+            let lens: Vec<usize> = rows.iter().map(|r| r.shows.len()).collect();
+            if let Some((tr, tpos)) = card::arrow_move(ui, at, &lens) {
+                ui.focus_by_key(card::card_id(tr as u32, rows[tr].shows[tpos]));
+                // the target row scrolls so the card is inside the gutters
+                let s = hs.entry(rows[tr].key).or_default();
+                let left = GUTTER + tpos as f32 * STEP;
+                if left < s.target + GUTTER {
+                    s.to(left - GUTTER);
+                } else if left + CARD_W > s.target + w - GUTTER {
+                    s.to(left + CARD_W + GUTTER - w);
+                }
+                ui.scroll_into_view(Rect::new(0.0, row_ys[tr] - 16.0, w, CARD_TOTAL_H + 32.0));
+            }
         }
         y - y0
     });

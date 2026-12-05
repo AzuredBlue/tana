@@ -1,7 +1,5 @@
-# Known gap: step 2 of the onboarding leaves the username field unfocused, so the user has to
-# click it before typing. Expected to fail until onboarding focuses `ob-user` on arriving at step 2.
+# Step 2 of the onboarding focuses the username field, so the user can type at once.
 # fresh
-# xfail
 engine on
 wait_for route onboarding:0
 click 468 514
