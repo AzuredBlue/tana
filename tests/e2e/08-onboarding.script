@@ -27,7 +27,7 @@ key Enter
 # "unreachable" branch of the check), with the shelf from the folder.
 wait_for route home
 wait_for user some-user
-expect_eq count 7
+wait_for count 7
 wait 800
 shot $SHOTS/onboarding-done.png
 # (the engine saves one second after the change)
