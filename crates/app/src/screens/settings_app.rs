@@ -5,7 +5,7 @@ use tana_core::model::{AfterPlay, PlayerChoice, Settings, TitleLanguage, now};
 use tana_kit::ui::id;
 use tana_kit::{Align, Button, ButtonSize, ButtonVariant, FieldAction, GroupItem, Icon, ListItem, Rect, Scroll, TextField, Trailing, Ui};
 
-use super::forms::{self, FIELD_H, ROW_H};
+use super::forms::{self, FIELD_H, ROW_GAP, ROW_H};
 use super::sheet_frame;
 use crate::action::Action;
 use crate::picker::Target;
@@ -68,10 +68,10 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         for (i, dir) in settings.library_dirs.iter().enumerate() {
             let missing = st.shelf.missing_dirs.contains(dir);
             let h = forms::folder_row_h(missing);
-            if forms::folder_row(ui, i as u32, Rect::new(x, y, w, h), dir, missing) {
+            if forms::folder_row(ui, i as u32, settings.library_dirs.len(), Rect::new(x, y, w, h), dir, missing) {
                 remove = Some(i);
             }
-            y += h + 4.0;
+            y += h + ROW_GAP;
         }
         if let Some(i) = remove {
             let mut s = settings.clone();
@@ -142,23 +142,24 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             None => "System default".to_string(),
         };
         let mut next = None;
-        if forms::choice(ui, id("sa-player-system", 0), Rect::new(x, y, w, ROW_H), &system, settings.player == PlayerChoice::SystemDefault) {
+        let listed: Vec<_> = st.players.iter().enumerate().filter(|(_, p)| !p.is_default).collect();
+        let custom = !listed.iter().any(|(_, p)| matches!(&settings.player, PlayerChoice::Command { program, .. } if *program == p.program)) && matches!(settings.player, PlayerChoice::Command { .. });
+        let count = 1 + listed.len() + usize::from(custom);
+        if forms::choice(ui, id("sa-player-system", 0), Rect::new(x, y, w, ROW_H), &system, settings.player == PlayerChoice::SystemDefault, (0, count)) {
             next = Some(PlayerChoice::SystemDefault);
         }
-        y += ROW_H + 4.0;
-        let mut known = false;
-        for (i, p) in st.players.iter().enumerate().filter(|(_, p)| !p.is_default) {
+        y += ROW_H + ROW_GAP;
+        for (n, (i, p)) in listed.into_iter().enumerate() {
             let selected = matches!(&settings.player, PlayerChoice::Command { program, .. } if *program == p.program);
-            known |= selected;
-            if forms::choice(ui, id("sa-player", i as u32), Rect::new(x, y, w, ROW_H), &p.name, selected) {
+            if forms::choice(ui, id("sa-player", i as u32), Rect::new(x, y, w, ROW_H), &p.name, selected, (n + 1, count)) {
                 next = Some(PlayerChoice::Command { name: p.name.clone(), program: p.program.clone(), args: p.args.clone() });
             }
-            y += ROW_H + 4.0;
+            y += ROW_H + ROW_GAP;
         }
         // A program chosen by hand (or one no longer detected) stays visible and selected.
-        if !known && let PlayerChoice::Command { name, .. } = &settings.player {
-            forms::choice(ui, id("sa-player-custom", 0), Rect::new(x, y, w, ROW_H), name, true);
-            y += ROW_H + 4.0;
+        if custom && let PlayerChoice::Command { name, .. } = &settings.player {
+            forms::choice(ui, id("sa-player-custom", 0), Rect::new(x, y, w, ROW_H), name, true, (count - 1, count));
+            y += ROW_H + ROW_GAP;
         }
         if let Some(p) = next {
             let mut s = settings.clone();
@@ -175,15 +176,15 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         y = forms::section(ui, x, y, w, "After playing", None);
         for (n, (label, which)) in [("Minimise tana", AfterPlay::Minimize), ("Close tana", AfterPlay::Close)].into_iter().enumerate() {
             let on = settings.after_play == which;
-            let r = ui.list_item(Rect::new(x, y, w, ROW_H), ListItem::new(id("sa-after", n as u32), label).trailing(Trailing::Switch(on)));
+            let r = ui.list_item(Rect::new(x, y, w, ROW_H), ListItem::new(id("sa-after", n as u32), label).trailing(Trailing::Switch(on)).connected(n, 2));
             if r.row.clicked {
                 let mut s = settings.clone();
                 s.after_play = after_play_with(settings.after_play, which, !on);
                 out.push(Action::SetSettings(Box::new(s)));
             }
-            y += ROW_H + 4.0;
+            y += ROW_H + ROW_GAP;
         }
-        y += 20.0;
+        y += 28.0;
 
         // ---- titles
         y = forms::section(ui, x, y, w, "Titles", None);
@@ -201,7 +202,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         // ---- motion
         y = forms::section(ui, x, y, w, "Motion", None);
         let on = settings.reduce_motion;
-        let r = ui.list_item(Rect::new(x, y, w, ROW_H), ListItem::new(id("sa-motion", 0), "Reduce motion").trailing(Trailing::Switch(on)));
+        let r = ui.list_item(Rect::new(x, y, w, ROW_H), ListItem::new(id("sa-motion", 0), "Reduce motion").trailing(Trailing::Switch(on)).connected(0, 1));
         if r.row.clicked {
             let mut s = settings.clone();
             s.reduce_motion = !on;
@@ -228,16 +229,16 @@ pub fn moved(names: &[String], from: usize, to: usize) -> Vec<String> {
 fn libraries_section(ui: &mut Ui, st: &AppState, out: &mut Vec<Action>, settings: &Settings, x: f32, mut y: f32, w: f32) -> f32 {
     let names: Vec<String> = st.libs.iter().map(|l| l.name.clone()).collect();
     for (i, lib) in st.libs.iter().enumerate() {
-        let r = Rect::new(x, y, w, ROW_H);
+        let r = Rect::new(x, y, w, LIB_ROW_H);
         let n = lib.count;
         let support = format!("{n} {}{}", if n == 1 { "show" } else { "shows" }, if lib.hidden { ", hidden" } else { "" });
-        ui.list_item(r, ListItem::new(id("sa-lib", i as u32), &lib.name).supporting(&support));
+        ui.list_item(r, ListItem::new(id("sa-lib", i as u32), &lib.name).supporting(&support).connected(i, names.len()));
         // controls at the right, over the row
         let label = if lib.hidden { "Show" } else { "Hide" };
         let b = Button::new(id("sa-lib-hide", i as u32), label).variant(ButtonVariant::Text).size(ButtonSize::XS);
         let bw = b.width(ui);
         let mut right = r.right() - 8.0;
-        if b.show(ui, Rect::new(right - bw, y + 12.0, bw, 32.0)).clicked {
+        if b.show(ui, Rect::new(right - bw, y + 20.0, bw, 32.0)).clicked {
             let mut s = settings.clone();
             s.hidden_libraries.retain(|h| !h.eq_ignore_ascii_case(&lib.name));
             if !lib.hidden {
@@ -246,8 +247,8 @@ fn libraries_section(ui: &mut Ui, st: &AppState, out: &mut Vec<Action>, settings
             out.push(Action::SetSettings(Box::new(s)));
         }
         right -= bw + 4.0;
-        let down = ui.icon_button(id("sa-lib-down", i as u32), Rect::new(right - 32.0, y + 12.0, 32.0, 32.0), Icon::ChevronDown, false, i + 1 < names.len());
-        let up = ui.icon_button(id("sa-lib-up", i as u32), Rect::new(right - 68.0, y + 12.0, 32.0, 32.0), Icon::ChevronUp, false, i > 0);
+        let down = ui.icon_button(id("sa-lib-down", i as u32), Rect::new(right - 32.0, y + 20.0, 32.0, 32.0), Icon::ChevronDown, false, i + 1 < names.len());
+        let up = ui.icon_button(id("sa-lib-up", i as u32), Rect::new(right - 68.0, y + 20.0, 32.0, 32.0), Icon::ChevronUp, false, i > 0);
         for (clicked, to) in [(up.clicked, i.wrapping_sub(1)), (down.clicked, i + 1)] {
             if clicked {
                 let mut s = settings.clone();
@@ -255,10 +256,13 @@ fn libraries_section(ui: &mut Ui, st: &AppState, out: &mut Vec<Action>, settings
                 out.push(Action::SetSettings(Box::new(s)));
             }
         }
-        y += ROW_H + 4.0;
+        y += LIB_ROW_H + ROW_GAP;
     }
     y
 }
+
+/// A library row has supporting text: 72 high.
+const LIB_ROW_H: f32 = 72.0;
 
 fn pending_user_from(field: &TextField, settings: &Settings) -> Option<String> {
     let typed = field.text().trim();

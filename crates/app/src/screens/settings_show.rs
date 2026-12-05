@@ -173,14 +173,15 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
                             y = forms::note(ui, x, y, w, "No results.", TEXT_3);
                         }
                         let mut picked = None;
-                        for m in results.iter().take(8) {
+                        let shown = results.len().min(8);
+                        for (i, m) in results.iter().take(8).enumerate() {
                             let d = details(m);
                             let title = m.title(lang);
-                            let r = ui.list_item(Rect::new(x, y, w, 72.0), ListItem::new(id("ss-result", m.id as u32), title).supporting(&d));
+                            let r = ui.list_item(Rect::new(x, y, w, 72.0), ListItem::new(id("ss-result", m.id as u32), title).supporting(&d).connected(i, shown));
                             if r.row.clicked {
                                 picked = Some((m.id, title.to_string()));
                             }
-                            y += 72.0 + 4.0;
+                            y += 72.0 + forms::ROW_GAP;
                         }
                         if let Some((media_id, title)) = picked {
                             out.push(Action::Engine(Command::LinkMedia { folder: f.clone(), media_id }));
@@ -227,11 +228,11 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
                 y = forms::note(ui, x, y + 4.0, w, "Folders without an AniList entry", TEXT_2);
                 for (i, p) in unlinked.iter().enumerate() {
                     let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string_lossy().into_owned());
-                    if ui.list_item(Rect::new(x, y, w, ROW_H), ListItem::new(id("ss-unlinked", i as u32), &name).leading(Icon::Folder)).row.clicked {
+                    if ui.list_item(Rect::new(x, y, w, ROW_H), ListItem::new(id("ss-unlinked", i as u32), &name).leading(Icon::Folder).connected(i, unlinked.len())).row.clicked {
                         out.push(Action::Engine(Command::LinkFolder { key: key.clone(), folder: p.clone() }));
                         out.push(Action::Toast("Folder linked".into(), ToastKind::Info));
                     }
-                    y += ROW_H + 2.0;
+                    y += ROW_H + forms::ROW_GAP;
                 }
             }
         }

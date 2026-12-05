@@ -5,17 +5,17 @@ expect_eq tabs Non seasonal,Seasonal,Movies
 click 1118 24
 wait 1500
 # hide Seasonal: its tab goes, its home row too
-click 1220 504
+click 1220 528
 wait 500
 expect_eq tabs Non seasonal,Movies
 expect_eq libs Non seasonal,Seasonal,Movies
 shot $SHOTS/lib-hidden.png
 # show it again
-click 1220 504
+click 1220 528
 wait 500
 expect_eq tabs Non seasonal,Seasonal,Movies
 # move Seasonal up: it is the first tab now
-click 1137 504
+click 1137 528
 wait 500
 expect_eq tabs Seasonal,Non seasonal,Movies
 # the order is saved

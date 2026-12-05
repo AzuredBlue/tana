@@ -67,7 +67,11 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     let mut y = c.y + (c.h * 0.25).min(c.h - 420.0).max(24.0);
     let step = st.onboarding.step;
 
-    ui.text(Rect::new(x, y, w, 18.0), if step == 0 { "Step 1 of 2" } else { "Step 2 of 2" }, &HINT.s, TEXT_3, Align::Left);
+    // the step sequence: two dots, `primary` once reached (they move to the next, no text)
+    for i in 0..2u8 {
+        let dot = Rect::new(x + 4.0 + f32::from(i) * 16.0, y + 5.0, 8.0, 8.0);
+        ui.p.fill_rounded_rect(dot, 4.0, if i <= step { PRIMARY } else { OUTLINE_VARIANT });
+    }
     y += 26.0;
     let title = if step == 0 { "Where is your anime?" } else { "Your AniList username" };
     ui.text(Rect::new(x, y, w, PAGE_TITLE.lh), title, &PAGE_TITLE.s, TEXT, Align::Left);
@@ -84,7 +88,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         let dirs = st.settings.library_dirs.clone();
         if dirs.is_empty() {
             let r = Rect::new(x, y, w, 96.0);
-            ui.p.stroke_rounded_rect(r, 12.0, OUTLINE_VARIANT);
+            ui.p.fill_rounded_rect(r, 20.0, SURFACE_CONTAINER);
             ui.text(r, "No folders yet", &BODY.s, TEXT_3, Align::Center);
             y += 96.0 + 16.0;
         }
@@ -92,10 +96,10 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         for (i, d) in dirs.iter().enumerate() {
             let missing = st.shelf.missing_dirs.contains(d);
             let h = forms::folder_row_h(missing);
-            if forms::folder_row(ui, i as u32, Rect::new(x, y, w, h), d, missing) {
+            if forms::folder_row(ui, i as u32, dirs.len(), Rect::new(x, y, w, h), d, missing) {
                 remove = Some(i);
             }
-            y += h + 4.0;
+            y += h + forms::ROW_GAP;
         }
         if let Some(i) = remove {
             let mut s = st.settings.clone();

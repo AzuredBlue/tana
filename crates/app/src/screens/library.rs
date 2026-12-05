@@ -184,8 +184,11 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     let view = st.content;
     let shelf = st.shelf.clone();
     let Some(li) = st.libs.iter().position(|l| l.name == name) else {
-        let msg = if shelf.provisional { "Looking through your folders\u{2026}".to_string() } else { format!("Nothing in {name} yet.") };
-        ui.text(view, &msg, &BODY.s, TEXT_2, Align::Center);
+        if shelf.provisional {
+            card::skeleton_rows(ui, view, 1);
+        } else {
+            ui.text(view, &format!("Nothing in {name} yet."), &BODY.s, TEXT_2, Align::Center);
+        }
         return;
     };
 

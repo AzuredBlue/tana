@@ -126,6 +126,27 @@ pub fn set_budget(st: &mut AppState, cards: usize) {
     }
 }
 
+/// The loading state of a page: a heading block and a row of poster-sized blocks on
+/// `surface-container`. Static (nothing animates), so the page costs no frames while it waits.
+pub fn skeleton_rows(ui: &mut Ui, view: Rect, rows: usize) {
+    let mut y = view.y + 24.0;
+    for _ in 0..rows {
+        ui.p.fill_rounded_rect(Rect::new(GUTTER, y + 8.0, 200.0, 24.0), 12.0, SURFACE_CONTAINER);
+        y += 48.0;
+        let n = (((view.w - GUTTER) / (CARD_W + CARD_GAP)).floor() as usize).max(1);
+        for i in 0..n {
+            let x = GUTTER + i as f32 * (CARD_W + CARD_GAP);
+            ui.p.fill_rounded_rect(Rect::new(x, y, CARD_W, CARD_H), POSTER_RADIUS, SURFACE_CONTAINER);
+            ui.p.fill_rounded_rect(Rect::new(x, y + CARD_H + 12.0, CARD_W * 0.55, 12.0), 6.0, SURFACE_CONTAINER);
+            ui.p.fill_rounded_rect(Rect::new(x, y + CARD_H + 32.0, CARD_W * 0.85, 14.0), 7.0, SURFACE_CONTAINER);
+        }
+        y += CARD_TOTAL_H + 32.0;
+        if y > view.bottom() {
+            break;
+        }
+    }
+}
+
 /// The widget id of the card of `shelf.shows[idx]` in the row or grid `scope`.
 pub fn card_id(scope: u32, idx: usize) -> tana_kit::widgets::Id {
     id("card", scope << 16 | idx as u32)

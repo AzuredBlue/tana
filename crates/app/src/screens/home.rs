@@ -25,8 +25,11 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     let shelf = st.shelf.clone();
     let filter = st.filter.text().trim().to_string();
     if shelf.shows.is_empty() {
-        let msg = if shelf.provisional || st.status.syncing { "Looking through your folders\u{2026}" } else { "Nothing here yet." };
-        ui.text(view, msg, &BODY.s, TEXT_2, Align::Center);
+        if shelf.provisional || st.status.syncing {
+            card::skeleton_rows(ui, view, 2);
+        } else {
+            ui.text(view, "Nothing here yet.", &BODY.s, TEXT_2, Align::Center);
+        }
         return;
     }
     let rows = std::mem::take(&mut st.rows);

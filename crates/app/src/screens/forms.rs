@@ -16,11 +16,13 @@ use crate::picker::Target;
 use crate::state::{AppState, Sheet, ToastKind};
 use crate::theme::*;
 
-/// Section heading in a sheet or onboarding: M3 title-medium.
-pub const SECTION: Ty = ty::TITLE_MEDIUM;
+/// Group heading in a sheet or onboarding: M3 title-small, drawn in `primary`.
+pub const SECTION: Ty = ty::TITLE_SMALL;
 pub const FIELD_H: f32 = 56.0;
-/// One-line M3 list item.
-pub const ROW_H: f32 = 56.0;
+/// One-line connected list row.
+pub const ROW_H: f32 = 64.0;
+/// Between the rows of a connected group.
+pub const ROW_GAP: f32 = 4.0;
 
 // ---- app state glue ------------------------------------------------------------------------
 
@@ -188,11 +190,11 @@ pub fn status_line(st: &AppState) -> (String, Tone) {
 
 /// A section heading with an optional hint under it; returns the y below both.
 pub fn section(ui: &mut Ui, x: f32, y: f32, w: f32, title: &str, hint: Option<&str>) -> f32 {
-    ui.text(Rect::new(x, y, w, SECTION.lh), title, &SECTION.s, TEXT, Align::Left);
+    ui.text(Rect::new(x + 4.0, y, w, SECTION.lh), title, &SECTION.s, PRIMARY, Align::Left);
     let mut y = y + SECTION.lh;
     if let Some(h) = hint {
-        let lines = ui.tx.wrap(h, w, 3, &HINT.s).len().max(1);
-        ui.text_wrapped(Rect::new(x, y + 2.0, w, 0.0), 3, HINT.lh, h, &HINT.s, TEXT_3);
+        let lines = ui.tx.wrap(h, w - 4.0, 3, &HINT.s).len().max(1);
+        ui.text_wrapped(Rect::new(x + 4.0, y + 2.0, w - 4.0, 0.0), 3, HINT.lh, h, &HINT.s, TEXT_3);
         y += 2.0 + lines as f32 * HINT.lh;
     }
     y + 12.0
@@ -205,16 +207,17 @@ pub fn note(ui: &mut Ui, x: f32, y: f32, w: f32, s: &str, c: Color) -> f32 {
     y + lines as f32 * HINT.lh + 8.0
 }
 
-/// An exclusive choice: an M3 list item, checked and tonal when selected. Returns the click.
-pub fn choice(ui: &mut Ui, key: Id, r: Rect, label: &str, selected: bool) -> bool {
-    ui.list_item(r, ListItem::new(key, label).selected(selected).trailing(Trailing::Check)).row.clicked
+/// An exclusive choice: row `i` of `n` in a connected group, checked and tonal when selected.
+/// Returns the click.
+pub fn choice(ui: &mut Ui, key: Id, r: Rect, label: &str, selected: bool, (i, n): (usize, usize)) -> bool {
+    ui.list_item(r, ListItem::new(key, label).selected(selected).trailing(Trailing::Check).connected(i, n)).row.clicked
 }
 
-/// A folder in a list (M3 list item: leading folder icon, path, trailing remove button). A
-/// missing folder says "Folder not found" as supporting text. Returns true when remove was pressed.
-pub fn folder_row(ui: &mut Ui, n: u32, r: Rect, path: &Path, missing: bool) -> bool {
+/// A folder in a connected list (leading folder icon, path, trailing remove button). A missing
+/// folder says "Folder not found" as supporting text. Returns true when remove was pressed.
+pub fn folder_row(ui: &mut Ui, n: u32, count: usize, r: Rect, path: &Path, missing: bool) -> bool {
     let text = path.to_string_lossy();
-    let mut it = ListItem::new(id("folder-row", n), &text).leading(Icon::Folder).middle_ellipsis().action(Icon::Close, "Remove folder");
+    let mut it = ListItem::new(id("folder-row", n), &text).leading(Icon::Folder).middle_ellipsis().action(Icon::Close, "Remove folder").connected(n as usize, count);
     if missing {
         it = it.supporting("Folder not found").supporting_color(WARN).leading_color(WARN);
     }
@@ -222,7 +225,7 @@ pub fn folder_row(ui: &mut Ui, n: u32, r: Rect, path: &Path, missing: bool) -> b
 }
 
 pub fn folder_row_h(missing: bool) -> f32 {
-    if missing { 72.0 } else { 56.0 }
+    if missing { 72.0 } else { ROW_H }
 }
 
 /// A button of the given M3 variant at `(x, y)`, size S; returns the response and the x after it.

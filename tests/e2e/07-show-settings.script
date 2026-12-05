@@ -11,15 +11,15 @@ expect show Dandadan
 wait 1500
 shot $SHOTS/show-settings.png
 # progress +1 (the stepper in the Progress section)
-click 1008 686
+click 1008 670
 wait_for progress:Dandadan 1
-click 1008 686
+click 1008 670
 wait_for progress:Dandadan 2
 # Mark all watched, then Reset progress
-click 992 734
+click 992 718
 wait_for progress:Dandadan 3
 expect toast Marked 3 episodes watched
-click 1170 734
+click 1170 718
 wait_for progress:Dandadan 0
 # Escape closes the sheet but stays on the show
 key Escape
