@@ -1,0 +1,38 @@
+# Arrow keys move the focus between poster cards; Enter opens the focused show, p plays it.
+engine on
+wait_for provisional false
+click 307 24
+expect_route library:Seasonal
+wait 300
+# Shift+Tab from nothing lands on the last card (Sousou no Frieren); Left twice reaches Dandadan
+key Tab shift
+snap last
+key Left
+key Left
+snap first
+expect_diff last 0 120 700 300
+# Left at the start stays; Right moves to Kaiju No. 8
+key Left
+expect_same first 0 120 700 300
+key Right
+# p plays the focused card's next episode
+key p
+wait_real 800
+expect_file $TANA_FAKE_OUT Kaiju
+key Enter
+expect_route show:Kaiju
+wait 300
+key Escape
+expect_route library:Seasonal
+# on Home the arrows move through the rows: Down changes the focused card
+key Tab shift
+key Left
+click 110 24
+expect_route home
+wait 300
+key Tab shift
+snap a
+key Up
+expect_diff a 0 60 1280 700
+key Down
+key Right

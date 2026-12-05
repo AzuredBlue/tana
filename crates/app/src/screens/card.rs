@@ -177,6 +177,11 @@ pub fn card(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shelf
         out.push(Action::Open(Route::Show(show.key.clone())));
     }
 
+    // `p` plays the focused card's next episode
+    if !greyed && ui.is_focused(cid) && let Some(ep) = show.next_episode && ui.key(tana_kit::Key::Char('p'), false, false) {
+        out.push(Action::Play { key: show.key.clone(), episode: ep });
+    }
+
     // poster
     match &image {
         Some(img) => ui.p.draw_image(img, poster, POSTER_RADIUS, if greyed { 0.45 } else { 1.0 }, greyed),
@@ -266,6 +271,7 @@ pub fn grid(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shelf
 }
 
 /// The open card menu, drawn over everything else.
+#[inline(never)]
 pub fn menu_overlay(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     let Some(m) = st.card_menu.clone() else { return };
     let Some(show) = st.show(&m.key) else {
