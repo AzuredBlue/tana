@@ -10,6 +10,7 @@
 pub mod app;
 pub mod clipboard;
 pub mod components;
+pub mod hct;
 pub mod icons;
 pub mod image;
 pub mod m3;
@@ -22,6 +23,7 @@ pub mod widgets;
 
 pub use app::{App, Cursor, Cx, Event, ImeEvent, Key, KeyEvent, Mods, MouseButton, Proxy, WindowOpts, run};
 pub use components::{Chip, ChipKind, ChipResponse, DialogResult, DialogSpec, GroupItem, IconButton, IconVariant, IconWidth, SheetFrame, SnackTone, Tab, TabKind};
+pub use hct::Accents;
 pub use icons::{Icon, Mask, icon};
 pub use image::{Image, ImageCache, Source};
 pub use m3::{FieldKind, FieldOpts, ListItem, ListResponse, Trailing};
