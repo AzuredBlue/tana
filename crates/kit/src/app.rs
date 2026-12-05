@@ -593,6 +593,10 @@ impl<A: App> Runner<A> {
     }
 
     fn redraw(&mut self) {
+        // Code pages touched by the last frame are dropped before this one, so a burst of frames
+        // (an animation) never holds the code, the page tables of the two shm buffers and the
+        // buffers themselves at once. They fault back in as cheap minor faults (~0.1 ms per frame).
+        release_code();
         let Some(st) = self.st.as_mut() else { return };
         let size = st.cx.win().inner_size();
         let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
@@ -632,11 +636,9 @@ impl<A: App> Runner<A> {
         // both (the compositor has its own mapping; the data stays in the shm object) so they
         // don't count towards our RSS. They fault back in, zero cost, on the next paint.
         let idle = !(st.cx.redraw || st.wheel.active);
-        if idle {
-            release_pages(cur);
-            if let Some(prev) = st.prev_buf {
-                release_pages(prev);
-            }
+        release_pages(cur);
+        if let Some(prev) = st.prev_buf {
+            release_pages(prev);
         }
         st.prev_buf = Some(cur);
 
