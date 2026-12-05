@@ -10,6 +10,8 @@ pub enum Msg {
     /// Paint is done once: time to start the engine.
     StartEngine,
     Engine(Event),
+    /// A folder or program dialog finished (see `picker`).
+    Picked(crate::picker::Target, crate::picker::Outcome),
 }
 
 /// `$TANA_ROOT` (a fresh config and cache root, for trying a first run) or the real folders.

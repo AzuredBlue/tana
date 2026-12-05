@@ -240,6 +240,11 @@ impl ImageCache {
     pub fn set_budget(&mut self, bytes: usize) {
         self.budget = bytes;
     }
+
+    /// Drops least recently used images until the budget holds (after `set_budget` shrank it).
+    pub fn trim(&mut self) {
+        self.evict();
+    }
 }
 
 #[cfg(target_os = "linux")]

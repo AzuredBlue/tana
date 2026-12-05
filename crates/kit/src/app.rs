@@ -69,6 +69,8 @@ pub enum MouseButton {
     Left,
     Right,
     Middle,
+    /// The "back" side button of a mouse.
+    Back,
     Other,
 }
 
@@ -462,6 +464,7 @@ fn map_button(b: WButton) -> MouseButton {
         WButton::Left => MouseButton::Left,
         WButton::Right => MouseButton::Right,
         WButton::Middle => MouseButton::Middle,
+        WButton::Back => MouseButton::Back,
         _ => MouseButton::Other,
     }
 }

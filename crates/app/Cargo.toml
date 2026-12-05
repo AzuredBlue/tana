@@ -9,3 +9,8 @@ description = "A desktop shelf for the anime you have downloaded."
 [dependencies]
 tana-core.workspace = true
 tana-kit.workspace = true
+
+# Windows folder/program dialogs; nothing is loaded until a picker button is pressed. Linux uses
+# kdialog/zenity/yad as child processes (see picker.rs).
+[target.'cfg(windows)'.dependencies]
+rfd = { version = "0.17", default-features = false }

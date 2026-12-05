@@ -143,6 +143,11 @@ pub struct Palette {
     pub surface: Color,
     pub line: Color,
     pub line_field: Color,
+    /// Selected list item fill and its content (M3 secondary-container roles).
+    pub selected: Color,
+    pub on_selected: Color,
+    /// Error text and outline.
+    pub error: Color,
     /// Corner radius of buttons and tabs (M3 Expressive square shape: never a pill).
     pub radius: f32,
 }
@@ -439,6 +444,35 @@ pub enum ButtonStyle {
     Ghost,
 }
 
+/// M3 button variants. Square shape family only (never a pill).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ButtonVariant {
+    Filled,
+    Tonal,
+    Outlined,
+    Text,
+    /// No shadows exist here: drawn like Tonal.
+    Elevated,
+}
+
+/// M3 Expressive button sizes: extra small 32, small 40, medium 56 (height, padding).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ButtonSize {
+    XS,
+    S,
+    M,
+}
+
+impl ButtonSize {
+    fn metrics(self) -> (f32, f32) {
+        match self {
+            ButtonSize::XS => (32.0, 12.0),
+            ButtonSize::S => (40.0, 16.0),
+            ButtonSize::M => (56.0, 24.0),
+        }
+    }
+}
+
 pub struct MenuItem<'a> {
     pub label: &'a str,
     pub icon: Option<Icon>,
@@ -484,7 +518,8 @@ pub struct Button<'a> {
     id: Id,
     label: &'a str,
     icon: Option<Icon>,
-    style: ButtonStyle,
+    trailing: Option<Icon>,
+    style: ButtonVariant,
     enabled: bool,
     h: f32,
     pad: f32,
@@ -492,14 +527,32 @@ pub struct Button<'a> {
 
 impl<'a> Button<'a> {
     pub fn new(id: Id, label: &'a str) -> Button<'a> {
-        Button { id, label, icon: None, style: ButtonStyle::Secondary, enabled: true, h: 32.0, pad: 12.0 }
+        Button { id, label, icon: None, trailing: None, style: ButtonVariant::Tonal, enabled: true, h: 32.0, pad: 12.0 }
     }
     pub fn icon(mut self, i: Icon) -> Self {
         self.icon = Some(i);
         self
     }
+    /// An icon after the label (a menu button's chevron).
+    pub fn trailing_icon(mut self, i: Icon) -> Self {
+        self.trailing = Some(i);
+        self
+    }
+    pub fn variant(mut self, v: ButtonVariant) -> Self {
+        self.style = v;
+        self
+    }
+    pub fn size(mut self, s: ButtonSize) -> Self {
+        (self.h, self.pad) = s.metrics();
+        self
+    }
+    /// The older three-way style: Primary is Filled, Secondary Tonal, Ghost Text.
     pub fn style(mut self, s: ButtonStyle) -> Self {
-        self.style = s;
+        self.style = match s {
+            ButtonStyle::Primary => ButtonVariant::Filled,
+            ButtonStyle::Secondary => ButtonVariant::Tonal,
+            ButtonStyle::Ghost => ButtonVariant::Text,
+        };
         self
     }
     pub fn enabled(mut self, e: bool) -> Self {
@@ -515,14 +568,16 @@ impl<'a> Button<'a> {
         self
     }
     fn tstyle(&self) -> TextStyle {
-        TextStyle::new(if self.style == ButtonStyle::Primary { Weight::Bold } else { Weight::Medium }, 14.0)
+        TextStyle::new(if self.style == ButtonVariant::Filled { Weight::Bold } else { Weight::Medium }, 14.0)
     }
-    /// Width the button wants (label, icon and padding).
+    /// Width the button wants (label, icons and padding).
     pub fn width(&self, ui: &mut Ui) -> f32 {
         let ts = self.tstyle();
         let t = if self.label.is_empty() { 0.0 } else { ui.tx.measure(self.label, &ts) };
-        let i = if self.icon.is_some() { 16.0 + if t > 0.0 { 6.0 } else { 0.0 } } else { 0.0 };
-        2.0 * self.pad + t + i
+        let gap = if t > 0.0 { 6.0 } else { 0.0 };
+        let lead = if self.icon.is_some() { 16.0 + gap } else { 0.0 };
+        let trail = if self.trailing.is_some() { 16.0 + gap } else { 0.0 };
+        2.0 * self.pad + t + lead + trail
     }
     /// At `(x, y)`, as wide as its content.
     pub fn show_at(self, ui: &mut Ui, x: f32, y: f32) -> Response {
@@ -538,25 +593,37 @@ impl<'a> Button<'a> {
         }
         // M3: a container colour, with the state layer of the content colour on top.
         let (bg, content) = match self.style {
-            ButtonStyle::Primary => (pal.ac_strong, pal.ac_ink),
-            ButtonStyle::Secondary => (pal.raised, pal.text),
-            ButtonStyle::Ghost => (Color::TRANSPARENT, pal.text),
+            ButtonVariant::Filled => (pal.ac_strong, pal.ac_ink),
+            ButtonVariant::Tonal | ButtonVariant::Elevated => (pal.raised, pal.text),
+            ButtonVariant::Outlined => (Color::TRANSPARENT, pal.text),
+            ButtonVariant::Text => (Color::TRANSPARENT, pal.ac),
         };
         let a = if self.enabled { 1.0 } else { 0.4 };
         ui.p.fill_rounded_rect(r, pal.radius, bg.fade(a));
-        let t = if self.enabled { ui.state_layer(&resp, r, pal.radius, content) } else { 0.0 };
-        let fg = if self.style == ButtonStyle::Ghost { pal.text_3.lerp(pal.text, t.min(1.0)) } else { content };
+        if self.style == ButtonVariant::Outlined {
+            ui.p.stroke_rounded_rect(r, pal.radius, pal.line_field.fade(a));
+        }
+        if self.enabled {
+            ui.state_layer(&resp, r, pal.radius, content);
+        }
+        let fg = content;
         let ts = self.tstyle();
         let tw = if self.label.is_empty() { 0.0 } else { ui.tx.measure(self.label, &ts) };
-        let iw = if self.icon.is_some() { 16.0 + if tw > 0.0 { 6.0 } else { 0.0 } } else { 0.0 };
-        let mut x = r.x + (r.w - tw - iw) / 2.0;
+        let gap = if tw > 0.0 { 6.0 } else { 0.0 };
+        let lead = if self.icon.is_some() { 16.0 + gap } else { 0.0 };
+        let trail = if self.trailing.is_some() { 16.0 + gap } else { 0.0 };
+        let mut x = r.x + (r.w - tw - lead - trail) / 2.0;
         if let Some(i) = self.icon {
             ui.icon(Rect::new(x, r.y, 16.0, r.h), i, fg.fade(a), false);
-            x += iw;
+            x += lead;
         }
         if tw > 0.0 {
             let b = ui.tx.baseline_in(r.y, r.h, &ts);
             ui.tx.draw(ui.p, self.label, x, b, &ts, fg.fade(a));
+            x += tw + gap;
+        }
+        if let Some(i) = self.trailing {
+            ui.icon(Rect::new(x, r.y, 16.0, r.h), i, fg.fade(a), false);
         }
         resp
     }
@@ -974,7 +1041,7 @@ mod tests {
 
     fn pal() -> Palette {
         let c = Color::rgb(0x808080);
-        Palette { text: c, text_3: c, ac: c, ac_strong: c, ac_ink: c, raised: c, raised2: c, surface: c, line: c, line_field: c, radius: 10.0 }
+        Palette { text: c, text_3: c, ac: c, ac_strong: c, ac_ink: c, raised: c, raised2: c, surface: c, line: c, line_field: c, selected: c, on_selected: c, error: c, radius: 10.0 }
     }
 
     /// Runs one frame with a single button at (10, 10, 80, 32) and returns its response.

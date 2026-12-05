@@ -8,6 +8,7 @@
 mod action;
 mod engine_link;
 mod libraries;
+mod picker;
 mod screens;
 mod state;
 mod theme;
@@ -48,6 +49,10 @@ impl App for Tana {
                 let width = poster_width_for_card(theme::CARD_W, self.st.scale);
                 self.st.link.start(cx.proxy(), width);
             }
+            Event::User(Msg::Picked(target, outcome)) => {
+                action::apply(&mut self.st, cx, Action::Picked(target, outcome));
+                cx.request_redraw();
+            }
             Event::User(Msg::Engine(e)) => {
                 match &e {
                     EngineEvent::Playing { timed } => match self.st.settings.after_play {
@@ -86,6 +91,10 @@ impl App for Tana {
                 cx.request_redraw();
             }
             Event::CloseRequested => self.st.link.send(engine::Command::Shutdown),
+            Event::MouseDown { button: tana_kit::MouseButton::Back, .. } => {
+                action::apply(&mut self.st, cx, Action::Back);
+                cx.request_redraw();
+            }
             other => self.ui.event(cx, &other),
         }
         self.flush_timer(cx);

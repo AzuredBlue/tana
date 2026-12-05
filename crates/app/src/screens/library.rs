@@ -1,16 +1,377 @@
-//! Library grid. STUB: heading and Back. `card::grid` already draws a
-//! justified grid of cards; the sort menu, sections and filtering are still to do.
+//! Library grid: the shows of one library as a justified poster grid, in
+//! sections when the library has subfolders, sorted, narrowed by the top bar's filter. Only the
+//! cards near the visible area are drawn (and their posters decoded).
 
-use tana_kit::Ui;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use super::stub_page;
+use tana_core::library::{Shelf, Show};
+use tana_kit::ui::id;
+use tana_kit::{Align, Button, ButtonSize, ButtonVariant, Icon, MenuItem, MenuResult, Rect, Scroll, Ui};
+
+use super::card;
 use crate::action::Action;
 use crate::state::{AppState, Route};
+use crate::theme::*;
+
+/// Name of the section that holds the shows AniList has no entry for.
+pub const NOT_MATCHED: &str = "Not matched";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Sort {
+    #[default]
+    Title,
+    RecentlyAdded,
+    RecentlyWatched,
+    UnwatchedFirst,
+}
+
+impl Sort {
+    pub const ALL: [Sort; 4] = [Sort::Title, Sort::RecentlyAdded, Sort::RecentlyWatched, Sort::UnwatchedFirst];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Sort::Title => "Title",
+            Sort::RecentlyAdded => "Recently added",
+            Sort::RecentlyWatched => "Recently watched",
+            Sort::UnwatchedFirst => "Unwatched first",
+        }
+    }
+}
+
+/// A heading and the shows under it (indices into `shelf.shows`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Section {
+    pub name: String,
+    pub shows: Vec<usize>,
+}
+
+type CacheKey = (usize, i64, String, String, Sort, usize);
+
+struct Cached {
+    key: CacheKey,
+    sections: Vec<Section>,
+    total: usize,
+    shown: usize,
+}
 
 #[derive(Default)]
-pub struct State {}
+pub struct State {
+    /// Scroll position per library, kept while the app runs (Back from a show returns to it).
+    scroll: HashMap<String, Scroll>,
+    /// Sort per library (not saved to disk yet).
+    sort: HashMap<String, Sort>,
+    menu: bool,
+    cache: Option<Cached>,
+    last_filter: String,
+}
+
+// ---- sorting and sections (pure) -------------------------------------------------------------
+
+/// The folders between the library and the show's own folder ("Fall 2025" for
+/// `Seasonal/Fall 2025/<show>`), joined with `/`; empty when the show sits right in the library.
+pub fn section_name(show: &Show, roots: &[PathBuf]) -> String {
+    if show.media.is_none() {
+        return NOT_MATCHED.into();
+    }
+    let Some(folder) = &show.folder else { return String::new() };
+    let root = roots.iter().filter(|r| folder.path.starts_with(r)).max_by_key(|r| r.as_os_str().len());
+    let Some(rel) = root.and_then(|r| folder.path.strip_prefix(r).ok()) else { return String::new() };
+    let parts: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    // `Seasonal/Fall 2025/Show`: the first folder names the library, the last is the show.
+    let skip = usize::from(!show.category.is_empty());
+    if parts.len() <= skip + 1 {
+        return String::new();
+    }
+    parts[skip..parts.len() - 1].join("/")
+}
+
+/// `(year, season)` of a heading such as "Fall 2025" or "2019", when it holds a year.
+fn period(name: &str) -> Option<(i32, u8)> {
+    let year = name
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|t| t.len() == 4)
+        .filter_map(|t| t.parse::<i32>().ok())
+        .find(|y| (1900..=2100).contains(y))?;
+    let lower = name.to_lowercase();
+    let season = [("winter", 0), ("spring", 1), ("summer", 2), ("fall", 3), ("autumn", 3)]
+        .iter()
+        .find(|(w, _)| lower.contains(w))
+        .map_or(0, |(_, r)| *r);
+    Some((year, season))
+}
+
+/// Section order: shows without a deeper path first, "Not matched" last, the rest newest first
+/// when every heading holds a year, else alphabetical.
+fn order_sections(names: &mut [String]) {
+    let all_years = names.iter().filter(|n| !n.is_empty() && *n != NOT_MATCHED).all(|n| period(n).is_some());
+    names.sort_by(|a, b| {
+        let rank = |n: &str| if n.is_empty() { 0 } else if n == NOT_MATCHED { 2 } else { 1 };
+        rank(a).cmp(&rank(b)).then_with(|| {
+            if rank(a) != 1 {
+                std::cmp::Ordering::Equal
+            } else if all_years {
+                period(b).cmp(&period(a)).then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))
+            } else {
+                a.to_lowercase().cmp(&b.to_lowercase())
+            }
+        })
+    });
+}
+
+pub fn sort_shows(shelf: &Shelf, v: &mut [usize], sort: Sort) {
+    let shows = &shelf.shows;
+    v.sort_by_cached_key(|&i| {
+        let s = &shows[i];
+        let title = s.title.to_lowercase();
+        match sort {
+            Sort::Title => (0i64, title),
+            Sort::RecentlyAdded => (-s.last_file_at, title),
+            Sort::RecentlyWatched => (-s.last_watched_at, title),
+            Sort::UnwatchedFirst => (i64::from(s.unwatched_downloaded == 0), title),
+        }
+    });
+}
+
+/// The members of one library (indices into `shelf.shows`) as sorted sections, keeping only the
+/// shows `filter` matches.
+pub fn build_sections(shelf: &Shelf, members: &[usize], roots: &[PathBuf], sort: Sort, filter: &str) -> Vec<Section> {
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    for &i in members {
+        if filter.is_empty() || AppState::matches_filter(&shelf.shows[i], filter) {
+            by_name.entry(section_name(&shelf.shows[i], roots)).or_default().push(i);
+        }
+    }
+    let mut names: Vec<String> = by_name.keys().cloned().collect();
+    order_sections(&mut names);
+    names
+        .into_iter()
+        .map(|name| {
+            let mut shows = by_name.remove(&name).unwrap_or_default();
+            sort_shows(shelf, &mut shows, sort);
+            Section { name, shows }
+        })
+        .collect()
+}
+
+/// Headings are drawn when the library has more than one section, or its one section is named.
+fn show_headings(sections: &[Section]) -> bool {
+    sections.len() > 1 || sections.first().is_some_and(|s| !s.name.is_empty() && s.name != NOT_MATCHED)
+}
+
+// ---- drawing ---------------------------------------------------------------------------------
+
+const SECTION_GAP: f32 = 32.0;
 
 pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     let Route::Library(name) = st.route.clone() else { return };
-    stub_page(ui, st, out, &name, "Library grid: not built yet.");
+    let view = st.content;
+    let shelf = st.shelf.clone();
+    let Some(li) = st.libs.iter().position(|l| l.name == name) else {
+        let msg = if shelf.provisional { "Looking through your folders\u{2026}".to_string() } else { format!("Nothing in {name} yet.") };
+        ui.text(view, &msg, &BODY.s, TEXT_2, Align::Center);
+        return;
+    };
+
+    let sort = st.library.sort.get(&name).copied().unwrap_or_default();
+    let filter = st.filter.text().trim().to_string();
+    let key: CacheKey = (Arc::as_ptr(&shelf) as usize, shelf.built_at, name.clone(), filter.clone(), sort, st.libs[li].count);
+    let mut scroll = st.library.scroll.remove(&name).unwrap_or_default();
+    let cache = match st.library.cache.take() {
+        Some(c) if c.key == key => c,
+        _ => {
+            let members: Vec<usize> = (0..shelf.shows.len()).filter(|&i| st.assign.get(i) == Some(&Some(li))).collect();
+            let sections = build_sections(&shelf, &members, &st.settings.library_dirs, sort, &filter);
+            if filter != st.library.last_filter {
+                scroll.offset = 0.0;
+                st.library.last_filter = filter.clone();
+            }
+            let shown = sections.iter().map(|s| s.shows.len()).sum();
+            Cached { key, sections, total: members.len(), shown }
+        }
+    };
+
+    let mut sort_anchor = None;
+    ui.vscroll(id("library-scroll", 0), view, &mut scroll, |ui, y0| {
+        let w = view.w;
+        let mut y = y0 + 24.0;
+
+        // title and count on one baseline, the sort button at the right
+        let b = ui.tx.baseline_in(y, PAGE_TITLE.lh, &PAGE_TITLE.s);
+        let tw = ui.tx.draw_ellipsis(ui.p, &name, GUTTER, b, w - 2.0 * GUTTER - 260.0, &PAGE_TITLE.s, TEXT);
+        let count = if cache.shown == cache.total { cache.total.to_string() } else { format!("{} of {}", cache.shown, cache.total) };
+        ui.tx.draw(ui.p, &count, GUTTER + tw + 12.0, b, &ROW_COUNT.s, TEXT_3);
+        let label = format!("Sort: {}", sort.label());
+        let btn = Button::new(id("sort-button", 0), &label).variant(ButtonVariant::Tonal).size(ButtonSize::S).trailing_icon(Icon::ChevronDown);
+        let bw = btn.width(ui);
+        let br = Rect::new(w - GUTTER - bw, y - 2.0, bw, 40.0);
+        let resp = btn.show(ui, br);
+        if resp.clicked {
+            st.library.menu = !st.library.menu;
+        }
+        sort_anchor = Some(br);
+        y += PAGE_TITLE.lh + 20.0;
+
+        if cache.shown == 0 {
+            let top = y + 80.0;
+            if filter.is_empty() {
+                ui.text(Rect::new(0.0, top, w, 24.0), &format!("Nothing in {name} yet."), &BODY.s, TEXT_2, Align::Center);
+                let root = st.settings.library_dirs.iter().find(|r| r.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(&name))).cloned();
+                if let Some(root) = root {
+                    open_folder_button(ui, out, root, Rect::new(0.0, top + 44.0, w, 40.0));
+                }
+            } else {
+                ui.text(Rect::new(0.0, top, w, 24.0), &format!("No shows match \u{201c}{filter}\u{201d}."), &BODY.s, TEXT_2, Align::Center);
+                let btn = Button::new(id("clear-filter", 0), "Clear filter").variant(ButtonVariant::Filled).size(ButtonSize::S);
+                let bw = btn.width(ui);
+                if btn.show(ui, Rect::new((w - bw) / 2.0, top + 44.0, bw, 40.0)).clicked {
+                    st.filter.clear();
+                }
+            }
+            return top + 120.0 - y0;
+        }
+
+        let headings = show_headings(&cache.sections);
+        for (si, sec) in cache.sections.iter().enumerate() {
+            if si > 0 {
+                y += SECTION_GAP;
+            }
+            if headings && !sec.name.is_empty() {
+                let b = ui.tx.baseline_in(y, ROW_HEADING.lh, &ROW_HEADING.s);
+                let tw = ui.tx.draw_ellipsis(ui.p, &sec.name, GUTTER, b, w - 2.0 * GUTTER - 80.0, &ROW_HEADING.s, TEXT);
+                ui.tx.draw(ui.p, &sec.shows.len().to_string(), GUTTER + tw + 8.0, b, &ROW_COUNT.s, TEXT_3);
+                y += ROW_HEADING.lh + 12.0;
+            }
+            y += card::grid(ui, st, out, &shelf, &sec.shows, 0, (y, w));
+        }
+        y + SECTION_GAP - y0
+    });
+
+    // the sort menu goes over everything else, so it is registered after the page
+    if st.library.menu
+        && let Some(anchor) = sort_anchor
+    {
+        let items: Vec<MenuItem> =
+            Sort::ALL.iter().map(|s| MenuItem { label: s.label(), icon: (*s == sort).then_some(Icon::Check), enabled: true }).collect();
+        match ui.menu("sort-menu", anchor, 200.0, &items) {
+            MenuResult::Open => {}
+            MenuResult::Dismissed => st.library.menu = false,
+            MenuResult::Chosen(i) => {
+                st.library.menu = false;
+                st.library.sort.insert(name.clone(), Sort::ALL[i]);
+            }
+        }
+    }
+    st.library.scroll.insert(name, scroll);
+    st.library.cache = Some(cache);
+}
+
+fn open_folder_button(ui: &mut Ui, out: &mut Vec<Action>, path: impl AsRef<Path>, r: Rect) {
+    let btn = Button::new(id("open-folder", 0), "Open folder").icon(Icon::Folder).variant(ButtonVariant::Tonal).size(ButtonSize::S);
+    let w = btn.width(ui);
+    if btn.show(ui, Rect::new(r.x + (r.w - w) / 2.0, r.y, w, r.h)).clicked {
+        out.push(Action::OpenFolder(path.as_ref().to_path_buf()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tana_core::library::{ProgressSource, ShowKey};
+    use tana_core::model::Media;
+    use tana_core::scan::FolderScan;
+
+    fn show(path: &str, category: &str, title: &str, matched: bool) -> Show {
+        Show {
+            key: ShowKey::Folder(path.into()),
+            title: title.into(),
+            media: matched.then(|| Media { id: 1, ..Default::default() }),
+            folder: Some(FolderScan { path: path.into(), name: title.into(), files: Vec::new(), modified: 0, category: category.into() }),
+            list_status: None,
+            episodes: Vec::new(),
+            extras: Vec::new(),
+            offset: 0,
+            offset_manual: false,
+            progress: 0,
+            progress_source: ProgressSource::None,
+            next_episode: None,
+            unwatched_downloaded: 0,
+            total_episodes: None,
+            last_file_at: 0,
+            last_watched_at: 0,
+            poster: None,
+            banner: None,
+            category: category.into(),
+        }
+    }
+
+    fn roots() -> Vec<PathBuf> {
+        vec!["/a/Anime".into()]
+    }
+
+    #[test]
+    fn section_is_the_path_between_library_and_show() {
+        let r = roots();
+        assert_eq!(section_name(&show("/a/Anime/Seasonal/Fall 2025/X", "Seasonal", "X", true), &r), "Fall 2025");
+        assert_eq!(section_name(&show("/a/Anime/Seasonal/X", "Seasonal", "X", true), &r), "");
+        assert_eq!(section_name(&show("/a/Anime/X", "", "X", true), &r), "");
+        assert_eq!(section_name(&show("/a/Anime/Series/Pack/Season 2", "Series", "X", true), &r), "Pack");
+        assert_eq!(section_name(&show("/a/Anime/Seasonal/X", "Seasonal", "X", false), &r), NOT_MATCHED);
+    }
+
+    #[test]
+    fn sections_newest_first_with_years_unmatched_last() {
+        let r = roots();
+        let shelf = Shelf {
+            shows: vec![
+                show("/a/Anime/Seasonal/Fall 2025/B", "Seasonal", "B", true),
+                show("/a/Anime/Seasonal/Summer 2025/A", "Seasonal", "A", true),
+                show("/a/Anime/Seasonal/C", "Seasonal", "c", true),
+                show("/a/Anime/Seasonal/Winter 2026/D", "Seasonal", "D", true),
+                show("/a/Anime/Seasonal/E", "Seasonal", "E", false),
+                show("/a/Anime/Seasonal/Fall 2025/Aa", "Seasonal", "Aa", true),
+            ],
+            ..Default::default()
+        };
+        let all: Vec<usize> = (0..6).collect();
+        let s = build_sections(&shelf, &all, &r, Sort::Title, "");
+        let names: Vec<_> = s.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["", "Winter 2026", "Fall 2025", "Summer 2025", NOT_MATCHED]);
+        assert_eq!(s[2].shows, [5, 0], "sorted by title inside a section");
+        assert!(show_headings(&s));
+        assert!(!show_headings(&s[..1]));
+    }
+
+    #[test]
+    fn named_sections_without_years_are_alphabetical() {
+        let mut n = vec!["Zeta".to_string(), "alpha".into(), String::new()];
+        order_sections(&mut n);
+        assert_eq!(n, ["", "alpha", "Zeta"]);
+        assert_eq!(period("Fall 2025"), Some((2025, 3)));
+        assert_eq!(period("2019"), Some((2019, 0)));
+        assert_eq!(period("Misc"), None);
+    }
+
+    #[test]
+    fn filter_and_sorts() {
+        let r = roots();
+        let mut a = show("/a/Anime/Seasonal/A", "Seasonal", "Alpha", true);
+        let mut b = show("/a/Anime/Seasonal/B", "Seasonal", "beta", true);
+        let c = show("/a/Anime/Seasonal/C", "Seasonal", "Gamma", true);
+        (a.last_file_at, b.last_file_at) = (5, 9);
+        (a.last_watched_at, b.last_watched_at) = (9, 5);
+        b.unwatched_downloaded = 2;
+        let shelf = Shelf { shows: vec![a, b, c], ..Default::default() };
+        let all = [0, 1, 2];
+        let order = |sort| build_sections(&shelf, &all, &r, sort, "")[0].shows.clone();
+        assert_eq!(order(Sort::Title), [0, 1, 2]);
+        assert_eq!(order(Sort::RecentlyAdded), [1, 0, 2]);
+        assert_eq!(order(Sort::RecentlyWatched), [0, 1, 2]);
+        assert_eq!(order(Sort::UnwatchedFirst), [1, 0, 2]);
+        let hits = build_sections(&shelf, &all, &r, Sort::Title, "ALP");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].shows, [0]);
+        assert!(build_sections(&shelf, &all, &r, Sort::Title, "zzz").is_empty());
+    }
 }

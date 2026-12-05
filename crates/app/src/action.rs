@@ -19,10 +19,20 @@ pub enum Action {
     Back,
     OpenSheet(Sheet),
     CloseSheet,
+    /// Save these settings (and tell the engine, which rescans or syncs as needed).
+    SetSettings(Box<tana_core::model::Settings>),
+    /// Open the folder or program dialog for this target.
+    Pick(crate::picker::Target),
+    /// A dialog answered.
+    Picked(crate::picker::Target, crate::picker::Outcome),
+    /// A path for this target, from a dialog or typed.
+    Chosen(crate::picker::Target, PathBuf),
     /// Play an episode. Queued until the first real scan when the shelf is still the boot one.
     Play { key: ShowKey, episode: u32 },
     MarkWatched { key: ShowKey, episode: u32 },
     OpenFolder(PathBuf),
+    /// Open a file with the system handler.
+    OpenFile(PathBuf),
     CardMenu(Option<CardMenu>),
     /// Any engine command (for screens that need more than the helpers above).
     Engine(Command),
@@ -35,6 +45,15 @@ pub enum Action {
 }
 
 pub fn apply(st: &mut AppState, cx: &mut Cx<Msg>, a: Action) {
+    let was_show = matches!(st.route, Route::Show(_));
+    apply_action(st, cx, a);
+    // Leaving a show page drops what only it holds (the decoded banner).
+    if was_show && !matches!(st.route, Route::Show(_)) {
+        st.show.leave(st.images.as_mut());
+    }
+}
+
+fn apply_action(st: &mut AppState, cx: &mut Cx<Msg>, a: Action) {
     match a {
         Action::Nav(r) => {
             st.back.clear();
@@ -55,10 +74,33 @@ pub fn apply(st: &mut AppState, cx: &mut Cx<Msg>, a: Action) {
             }
         }
         Action::OpenSheet(s) => {
+            // Players are looked for when the settings open, not at startup.
+            if s == Sheet::AppSettings {
+                st.link.send(Command::DetectPlayers);
+            }
+            st.close_sheet();
             st.sheet = Some(s);
             st.card_menu = None;
         }
-        Action::CloseSheet => st.sheet = None,
+        Action::CloseSheet => st.close_sheet(),
+        Action::SetSettings(s) => st.set_settings(*s),
+        Action::Pick(t) => {
+            st.picker.busy = Some(t.clone());
+            st.picker.manual = None;
+            crate::picker::spawn(t, cx.proxy());
+        }
+        Action::Picked(t, outcome) => {
+            st.picker.busy = None;
+            match outcome {
+                crate::picker::Outcome::Chosen(p) => st.chosen(t, p),
+                crate::picker::Outcome::Cancelled => {}
+                crate::picker::Outcome::Unavailable => {
+                    st.picker.manual = Some(t);
+                    st.picker.field = None;
+                }
+            }
+        }
+        Action::Chosen(t, p) => st.chosen(t, p),
         Action::Play { key, episode } => {
             if st.shelf.provisional {
                 st.pending_play = Some((key, episode));
@@ -75,6 +117,11 @@ pub fn apply(st: &mut AppState, cx: &mut Cx<Msg>, a: Action) {
         Action::OpenFolder(p) => {
             if players::open_with_default(&p).is_err() {
                 st.toast("Couldn't open the folder.", ToastKind::Error);
+            }
+        }
+        Action::OpenFile(p) => {
+            if players::open_with_default(&p).is_err() {
+                st.toast("Couldn't open the file. Check the folder.", ToastKind::Error);
             }
         }
         Action::CardMenu(m) => st.card_menu = m,

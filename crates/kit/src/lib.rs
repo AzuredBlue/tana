@@ -11,13 +11,15 @@ pub mod image;
 pub mod paint;
 pub mod png;
 pub mod text;
+pub mod m3;
 pub mod ui;
 pub mod widgets;
 
 pub use app::{App, Cursor, Cx, Event, ImeEvent, Key, KeyEvent, Mods, MouseButton, Proxy, WindowOpts, run};
 pub use icons::{Icon, Mask, icon};
 pub use image::{Image, ImageCache, Source};
+pub use m3::{ListItem, ListResponse, Trailing};
 pub use paint::{Color, Painter, Rect, resize_cover};
 pub use text::{Text, TextStyle, Weight};
-pub use ui::{Align, Button, ButtonStyle, Flow, Grid, HScroll, MenuItem, MenuResult, Motion, Palette, Response, Ui, UiState};
+pub use ui::{Align, Button, ButtonSize, ButtonStyle, ButtonVariant, Flow, Grid, HScroll, MenuItem, MenuResult, Motion, Palette, Response, Ui, UiState};
 pub use widgets::{FieldAction, FieldStyle, Hits, Id, Scroll, TextField, Tooltip, TooltipStyle};

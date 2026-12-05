@@ -99,6 +99,7 @@ pub struct AppState {
     pub settings_show: settings_show::State,
     pub settings_app: settings_app::State,
     pub onboarding: onboarding::State,
+    pub picker: crate::picker::State,
 }
 
 impl AppState {
@@ -142,6 +143,7 @@ impl AppState {
             settings_show: Default::default(),
             settings_app: Default::default(),
             onboarding: Default::default(),
+            picker: Default::default(),
         };
         st.rebuild();
         st.check_onboarding();
@@ -163,6 +165,14 @@ impl AppState {
             "show" => {
                 if let Some(k) = first {
                     self.route = Route::Show(k);
+                }
+            }
+            // a made-up show with episodes, for screenshots (headless has no engine)
+            "show-demo" => {
+                self.shelf = Arc::new(show::demo_shelf(&self.shelf));
+                self.rebuild();
+                if let Some(s) = self.shelf.shows.first() {
+                    self.route = Route::Show(s.key.clone());
                 }
             }
             "settings" => self.sheet = Some(Sheet::AppSettings),
@@ -190,10 +200,11 @@ impl AppState {
     }
 
     fn check_onboarding(&mut self) {
-        if self.settings_loaded && self.settings.library_dirs.is_empty() {
+        // Both a library folder and an AniList username are required. The onboarding screen
+        // leaves by itself once the name checked out.
+        if self.settings_loaded && !crate::screens::onboarding::complete(&self.settings) && self.route != Route::Onboarding {
             self.route = Route::Onboarding;
-        } else if self.route == Route::Onboarding && !self.settings.library_dirs.is_empty() {
-            self.route = Route::Home;
+            self.sheet = None;
         }
     }
 

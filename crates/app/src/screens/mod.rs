@@ -2,6 +2,7 @@
 //! Vec<Action>)`: straight-line immediate-mode code that draws and pushes `Action`s.
 
 pub mod card;
+pub mod forms;
 pub mod home;
 pub mod library;
 pub mod nav;
@@ -51,13 +52,15 @@ fn global_keys(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             out.push(Action::Back);
         }
     }
-    if ui.key(Key::Char('/'), false, false) || ui.key(Key::Char('f'), true, false) {
+    // Onboarding has no filter, no settings and nowhere to go back to; a sheet is modal.
+    let free = st.sheet.is_none() && st.route != Route::Onboarding;
+    if (ui.key(Key::Char('/'), false, false) || ui.key(Key::Char('f'), true, false)) && free {
         ui.set_focus(Some(titlebar::filter_id()));
     }
-    if ui.key(Key::Backspace, false, false) || ui.key(Key::Left, false, true) {
+    if (ui.key(Key::Backspace, false, false) || ui.key(Key::Left, false, true)) && free {
         out.push(Action::Back);
     }
-    if ui.key(Key::Char(','), true, false) {
+    if ui.key(Key::Char(','), true, false) && st.route != Route::Onboarding && st.sheet.is_none() {
         out.push(Action::OpenSheet(Sheet::AppSettings));
     }
 }

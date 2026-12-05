@@ -1,16 +1,222 @@
-//! App settings sheet. STUB: the sheet frame with a heading.
+//! App settings sheet: library folders, AniList username (required), sync,
+//! player, after playing and titles. Everything is an M3 list, switch, button or field from the kit.
 
-use tana_kit::{Align, Ui};
+use tana_core::model::{AfterPlay, PlayerChoice, Settings, TitleLanguage, now};
+use tana_kit::ui::id;
+use tana_kit::{Align, ButtonVariant, FieldAction, Icon, ListItem, Rect, Scroll, TextField, Trailing, Ui};
 
+use super::forms::{self, FIELD_H, ROW_H};
 use super::sheet_frame;
 use crate::action::Action;
+use crate::picker::Target;
 use crate::state::AppState;
 use crate::theme::*;
 
 #[derive(Default)]
-pub struct State {}
+pub struct State {
+    pub scroll: Scroll,
+    /// The username being typed; made from the saved one the first time the sheet draws.
+    pub user: Option<TextField>,
+}
+
+/// The trimmed text of the username field when it holds a new, non-empty name.
+fn pending_user(st: &AppState) -> Option<String> {
+    let typed = st.settings_app.user.as_ref()?.text().trim().to_string();
+    (!typed.is_empty() && typed != st.settings.anilist_user).then_some(typed)
+}
+
+/// Saves a name typed but not entered (closing the sheet must not lose it). The name is required:
+/// an emptied field just gets the saved one back next time.
+pub fn commit_user(st: &mut AppState) {
+    if let Some(name) = pending_user(st) {
+        let mut s = st.settings.clone();
+        s.anilist_user = name;
+        st.set_settings(s);
+    }
+}
+
+/// After playing as two switches: at most one is on.
+pub fn after_play_with(current: AfterPlay, which: AfterPlay, on: bool) -> AfterPlay {
+    match (which, on) {
+        (w, true) => w,
+        (w, false) if current == w => AfterPlay::Stay,
+        _ => current,
+    }
+}
 
 pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     let body = sheet_frame(ui, st, out, "Settings");
-    ui.text(body.inset_xy(24.0, 24.0).split_top(24.0).0, "Not built yet.", &BODY.s, TEXT_2, Align::Left);
+    let mut field = st.settings_app.user.take().unwrap_or_else(|| {
+        let mut f = TextField::new("");
+        f.set_text(&st.settings.anilist_user);
+        f
+    });
+    let mut scroll = std::mem::take(&mut st.settings_app.scroll);
+    let (x, w) = (body.x + 24.0, body.w - 48.0);
+    let settings = st.settings.clone();
+
+    ui.vscroll(id("sa-scroll", 0), body, &mut scroll, |ui, y0| {
+        let mut y = y0 + 24.0;
+
+        // ---- library folders
+        y = forms::section(ui, x, y, w, "Library folders", Some("Subfolders such as Seasonal or Movies become libraries by themselves."));
+        let mut remove = None;
+        if settings.library_dirs.is_empty() {
+            y = forms::note(ui, x, y, w, "No folders yet.", TEXT_3);
+        }
+        for (i, dir) in settings.library_dirs.iter().enumerate() {
+            let missing = st.shelf.missing_dirs.contains(dir);
+            let h = forms::folder_row_h(missing);
+            if forms::folder_row(ui, i as u32, Rect::new(x, y, w, h), dir, missing) {
+                remove = Some(i);
+            }
+            y += h + 4.0;
+        }
+        if let Some(i) = remove {
+            let mut s = settings.clone();
+            s.library_dirs.remove(i);
+            out.push(Action::SetSettings(Box::new(s)));
+        }
+        y += 8.0;
+        forms::pick_button(ui, st, out, id("sa-add-folder", 0), "Add folder\u{2026}", Icon::Plus, Target::Library, ButtonVariant::Tonal, x, y);
+        y += 40.0 + 12.0;
+        y = forms::manual_path(ui, st, out, &Target::Library, x, y, w, true);
+        y += 20.0;
+
+        // ---- AniList
+        y = forms::section(ui, x, y, w, "AniList", Some("Required. tana matches your folders with your list by this name. Nothing is written to your account."));
+        y += 22.0;
+        let (status, tone) = forms::status_line(st);
+        let error = (tone == forms::Tone::Error).then_some(status.as_str());
+        let fr = Rect::new(x, y, w, FIELD_H);
+        match ui.labeled_field(id("sa-user", 0), fr, "AniList username", &mut field, error) {
+            FieldAction::Submit => {
+                if let Some(name) = pending_user_from(&field, &settings) {
+                    let mut s = settings.clone();
+                    s.anilist_user = name;
+                    out.push(Action::SetSettings(Box::new(s)));
+                }
+            }
+            FieldAction::Escape => out.push(Action::CloseSheet),
+            _ => {}
+        }
+        y += FIELD_H + if error.is_some() { 26.0 } else { 8.0 };
+        if error.is_none() {
+            y = forms::note(ui, x + 16.0, y, w - 16.0, &status, tone.color());
+        }
+        let can_save = pending_user_from(&field, &settings).is_some();
+        let (save, nx) = forms::button(ui, id("sa-save", 0), "Save", None, ButtonVariant::Filled, can_save, x, y);
+        if save.clicked && let Some(name) = pending_user_from(&field, &settings) {
+            let mut s = settings.clone();
+            s.anilist_user = name;
+            out.push(Action::SetSettings(Box::new(s)));
+        }
+        let (sync, nx) = forms::button(ui, id("sa-sync", 0), "Sync now", Some(Icon::Refresh), ButtonVariant::Tonal, !st.status.syncing && !settings.anilist_user.is_empty(), nx, y);
+        if sync.clicked {
+            out.push(Action::SyncNow);
+        }
+        let last = match st.status.last_synced {
+            Some(at) => format!("Last synced {}", forms::ago(at, now())),
+            None if st.status.syncing => "Syncing\u{2026}".to_string(),
+            None => "Not synced yet".to_string(),
+        };
+        ui.text(Rect::new(nx + 4.0, y, (x + w - nx - 4.0).max(0.0), 40.0), &last, &HINT.s, TEXT_3, Align::Left);
+        y += 40.0 + 28.0;
+
+        // ---- player
+        y = forms::section(ui, x, y, w, "Player", None);
+        let system = match st.players.iter().find(|p| p.is_default) {
+            Some(p) => format!("System default ({})", p.name),
+            None => "System default".to_string(),
+        };
+        let mut next = None;
+        if forms::choice(ui, id("sa-player-system", 0), Rect::new(x, y, w, ROW_H), &system, settings.player == PlayerChoice::SystemDefault) {
+            next = Some(PlayerChoice::SystemDefault);
+        }
+        y += ROW_H + 4.0;
+        let mut known = false;
+        for (i, p) in st.players.iter().enumerate().filter(|(_, p)| !p.is_default) {
+            let selected = matches!(&settings.player, PlayerChoice::Command { program, .. } if *program == p.program);
+            known |= selected;
+            if forms::choice(ui, id("sa-player", i as u32), Rect::new(x, y, w, ROW_H), &p.name, selected) {
+                next = Some(PlayerChoice::Command { name: p.name.clone(), program: p.program.clone(), args: p.args.clone() });
+            }
+            y += ROW_H + 4.0;
+        }
+        // A program chosen by hand (or one no longer detected) stays visible and selected.
+        if !known && let PlayerChoice::Command { name, .. } = &settings.player {
+            forms::choice(ui, id("sa-player-custom", 0), Rect::new(x, y, w, ROW_H), name, true);
+            y += ROW_H + 4.0;
+        }
+        if let Some(p) = next {
+            let mut s = settings.clone();
+            s.player = p;
+            out.push(Action::SetSettings(Box::new(s)));
+        }
+        y += 8.0;
+        forms::pick_button(ui, st, out, id("sa-choose-program", 0), "Choose a program\u{2026}", Icon::Folder, Target::Program, ButtonVariant::Tonal, x, y);
+        y += 40.0 + 12.0;
+        y = forms::manual_path(ui, st, out, &Target::Program, x, y, w, true);
+        y += 20.0;
+
+        // ---- after playing: two switches, at most one on
+        y = forms::section(ui, x, y, w, "After playing", None);
+        for (n, (label, which)) in [("Minimise tana", AfterPlay::Minimize), ("Close tana", AfterPlay::Close)].into_iter().enumerate() {
+            let on = settings.after_play == which;
+            let r = ui.list_item(Rect::new(x, y, w, ROW_H), ListItem::new(id("sa-after", n as u32), label).trailing(Trailing::Switch(on)));
+            if r.row.clicked {
+                let mut s = settings.clone();
+                s.after_play = after_play_with(settings.after_play, which, !on);
+                out.push(Action::SetSettings(Box::new(s)));
+            }
+            y += ROW_H + 4.0;
+        }
+        y += 20.0;
+
+        // ---- titles
+        y = forms::section(ui, x, y, w, "Titles", None);
+        for (n, (label, lang)) in [("English", TitleLanguage::English), ("Romaji", TitleLanguage::Romaji)].into_iter().enumerate() {
+            if forms::choice(ui, id("sa-title", n as u32), Rect::new(x, y, w, ROW_H), label, settings.title_language == lang) {
+                let mut s: Settings = settings.clone();
+                s.title_language = lang;
+                out.push(Action::SetSettings(Box::new(s)));
+            }
+            y += ROW_H + 4.0;
+        }
+        y + 32.0 - y0
+    });
+
+    st.settings_app.scroll = scroll;
+    st.settings_app.user = Some(field);
+}
+
+fn pending_user_from(field: &TextField, settings: &Settings) -> Option<String> {
+    let typed = field.text().trim();
+    (!typed.is_empty() && typed != settings.anilist_user).then(|| typed.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn after_play_switches_are_exclusive() {
+        use AfterPlay::*;
+        assert_eq!(after_play_with(Stay, Minimize, true), Minimize);
+        assert_eq!(after_play_with(Minimize, Close, true), Close);
+        assert_eq!(after_play_with(Close, Close, false), Stay);
+        // turning off the one that is not on changes nothing
+        assert_eq!(after_play_with(Close, Minimize, false), Close);
+    }
+
+    #[test]
+    fn a_new_name_is_pending_only_when_different_and_not_empty() {
+        let s = Settings { anilist_user: "me".into(), ..Default::default() };
+        let mut f = TextField::new("");
+        assert_eq!(pending_user_from(&f, &s), None);
+        f.set_text("  me ");
+        assert_eq!(pending_user_from(&f, &s), None);
+        f.set_text(" other ");
+        assert_eq!(pending_user_from(&f, &s), Some("other".to_string()));
+    }
 }

@@ -71,6 +71,9 @@ pub fn palette() -> Palette {
         surface: SURFACE_CONTAINER,
         line: LINE,
         line_field: LINE_FIELD,
+        selected: TONAL,
+        on_selected: AC_SOFT,
+        error: BAD,
         radius: SHAPE_BUTTON,
     }
 }
@@ -113,3 +116,10 @@ pub const UI: Ty = ty(Weight::Regular, 14.0, 20.0);
 pub const HINT: Ty = ty(Weight::Regular, 13.0, 18.0);
 pub const BADGE: Ty = ty(Weight::Bold, 13.0, 18.0);
 pub const PLAY_NUM: Ty = ty(Weight::Bold, 14.0, 20.0);
+
+// Show page roles (M3: display-small, title-medium, body-large, label-medium, label-large).
+pub const SHOW_TITLE: Ty = ty(Weight::Bold, 36.0, 44.0);
+pub const SHOW_ALT_TITLE: Ty = ty(Weight::Medium, 16.0, 24.0);
+pub const SHOW_SYNOPSIS: Ty = ty(Weight::Regular, 16.0, 24.0);
+pub const LABEL_MEDIUM: Ty = ty(Weight::Medium, 12.0, 16.0);
+pub const LABEL_LARGE: Ty = ty(Weight::Medium, 14.0, 20.0);
