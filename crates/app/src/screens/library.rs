@@ -252,9 +252,8 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     if st.library.menu
         && let Some(anchor) = sort_anchor
     {
-        let items: Vec<MenuItem> =
-            Sort::ALL.iter().map(|s| MenuItem { label: s.label(), icon: (*s == sort).then_some(Icon::Check), enabled: true }).collect();
-        match ui.menu("sort-menu", anchor, 200.0, &items) {
+        let items: Vec<MenuItem> = Sort::ALL.iter().map(|s| MenuItem::new(s.label()).selected(*s == sort)).collect();
+        match ui.menu("sort-menu", anchor, 220.0, &items) {
             MenuResult::Open => {}
             MenuResult::Dismissed => st.library.menu = false,
             MenuResult::Chosen(i) => {

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use tana_kit::ui::id;
-use tana_kit::{Align, Button, ButtonStyle, Cursor, HScroll, Rect, Scroll, Ui};
+use tana_kit::{Align, Button, ButtonSize, ButtonVariant, HScroll, Rect, Scroll, Ui};
 
 use super::card;
 use crate::action::Action;
@@ -49,9 +49,9 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             if hits.is_empty() {
                 let msg = Rect::new(0.0, y + 80.0, w, 24.0);
                 ui.text(msg, &format!("No shows match \u{201c}{filter}\u{201d}."), &BODY.s, TEXT_2, Align::Center);
-                let btn = Button::new(id("clear-filter", 0), "Clear filter").style(ButtonStyle::Primary).pad(16.0);
+                let btn = Button::new(id("clear-filter", 0), "Clear filter").variant(ButtonVariant::Filled).size(ButtonSize::S);
                 let bw = btn.width(ui);
-                if btn.show(ui, Rect::new((w - bw) / 2.0, y + 124.0, bw, 32.0)).clicked {
+                if btn.show(ui, Rect::new((w - bw) / 2.0, y + 124.0, bw, 40.0)).clicked {
                     st.filter.clear();
                 }
                 return y + 200.0 - y0;
@@ -72,29 +72,22 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             s.view = w;
 
             // header: heading and count share a baseline; See all and the arrows sit at the right
-            let b = ui.tx.baseline_in(y, ROW_HEADING.lh, &ROW_HEADING.s);
-            let tw = ui.tx.draw_ellipsis(ui.p, &row.title, GUTTER, b, w - 2.0 * GUTTER - 220.0, &ROW_HEADING.s, TEXT);
-            ui.tx.draw(ui.p, &n.to_string(), GUTTER + tw + 8.0, b, &ROW_COUNT.s, TEXT_3);
+            let b = ui.tx.baseline_in(y + 2.0, ROW_HEADING.lh, &ROW_HEADING.s);
+            let tw = ui.tx.draw_ellipsis(ui.p, &row.title, GUTTER, b, w - 2.0 * GUTTER - 220.0, &ROW_HEADING.s, ON_SURFACE);
+            ui.tx.draw(ui.p, &n.to_string(), GUTTER + tw + 8.0, b, &ROW_COUNT.s, ON_SURFACE_VARIANT);
             let mut right = w - GUTTER;
             if overflow {
                 ui.arrows(row.key, right, y, s, page);
-                right -= 60.0 + 16.0;
+                right -= 68.0 + 8.0;
             }
             if let Some(lib) = &row.see_all {
-                let sw = ui.measure("See all", &UI_MED.s);
-                let r = Rect::new(right - sw, y, sw, 28.0);
-                let resp = ui.interact(id("see-all", row.key), r);
-                ui.text(r, "See all", &UI_MED.s, AC_SOFT, Align::Left);
-                if resp.hovered {
-                    ui.set_cursor(Cursor::Pointer);
-                    let ub = ui.tx.baseline_in(r.y, r.h, &UI_MED.s) + 2.0;
-                    ui.p.hline(r.x, r.right(), ub, AC_SOFT);
-                }
-                if resp.clicked {
+                let btn = Button::new(id("see-all", row.key), "See all").variant(ButtonVariant::Text).size(ButtonSize::XS);
+                let bw = btn.width(ui);
+                if btn.show(ui, Rect::new(right - bw, y, bw, 32.0)).clicked {
                     out.push(Action::Nav(Route::Library(lib.clone())));
                 }
             }
-            y += 28.0 + 12.0;
+            y += 32.0 + 12.0;
 
             let cards_y = y;
             ui.hscroll(id("row-scroll", row.key), Rect::new(0.0, cards_y, w, CARD_TOTAL_H), s, content_w, |ui, origin| {

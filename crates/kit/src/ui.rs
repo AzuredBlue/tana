@@ -14,7 +14,7 @@ use std::time::Duration;
 use crate::app::{Cursor, Cx, Event, ImeEvent, Key, KeyEvent, MouseButton};
 use crate::icons::{Icon, icon};
 use crate::paint::{Color, Painter, Rect};
-use crate::text::{Text, TextStyle, Weight};
+use crate::text::{Text, TextStyle};
 use crate::widgets::{FieldAction, FieldStyle, Id, Scroll, TextField};
 
 /// A stable id from a name and an index, so screens never number widgets by hand.
@@ -130,27 +130,8 @@ impl Grid {
 
 // ---- state ---------------------------------------------------------------------------------
 
-/// Colours the built-in widgets need; the app fills it from its theme.
-#[derive(Clone, Copy)]
-pub struct Palette {
-    pub text: Color,
-    pub text_3: Color,
-    pub ac: Color,
-    pub ac_strong: Color,
-    pub ac_ink: Color,
-    pub raised: Color,
-    pub raised2: Color,
-    pub surface: Color,
-    pub line: Color,
-    pub line_field: Color,
-    /// Selected list item fill and its content (M3 secondary-container roles).
-    pub selected: Color,
-    pub on_selected: Color,
-    /// Error text and outline.
-    pub error: Color,
-    /// Corner radius of buttons and tabs (M3 Expressive square shape: never a pill).
-    pub radius: f32,
-}
+pub use crate::tokens::Palette;
+use crate::tokens::{shape, state, ty};
 
 /// An M3 spring: `stiffness` (1/s^2) and `damping` as a ratio (1.0 = no overshoot).
 #[derive(Clone, Copy, Debug)]
@@ -160,10 +141,10 @@ pub struct Motion {
 }
 
 impl Motion {
-    /// Spatial springs (position, size) overshoot slightly.
-    pub const SPATIAL_FAST: Motion = Motion { stiffness: 1400.0, damping: 0.9 };
-    pub const SPATIAL_DEFAULT: Motion = Motion { stiffness: 700.0, damping: 0.9 };
-    pub const SPATIAL_SLOW: Motion = Motion { stiffness: 300.0, damping: 0.9 };
+    /// M3 Expressive spatial springs (position, size, shape): they overshoot.
+    pub const SPATIAL_FAST: Motion = Motion { stiffness: 800.0, damping: 0.6 };
+    pub const SPATIAL_DEFAULT: Motion = Motion { stiffness: 380.0, damping: 0.8 };
+    pub const SPATIAL_SLOW: Motion = Motion { stiffness: 200.0, damping: 0.8 };
     /// Effects springs (colour, opacity) never overshoot.
     pub const EFFECTS_FAST: Motion = Motion { stiffness: 3800.0, damping: 1.0 };
     pub const EFFECTS_DEFAULT: Motion = Motion { stiffness: 1600.0, damping: 1.0 };
@@ -229,6 +210,8 @@ pub struct UiState {
     /// Seconds this frame advances the springs by.
     dt: f32,
     fixed_dt: bool,
+    /// Seconds of animation time, advanced while something is looping (indeterminate progress).
+    clock: f32,
 }
 
 impl UiState {
@@ -256,6 +239,7 @@ impl UiState {
             last_frame: None,
             dt: 1.0 / 60.0,
             fixed_dt: false,
+            clock: 0.0,
         }
     }
 
@@ -356,6 +340,7 @@ impl UiState {
             };
         }
         self.last_frame = Some(now);
+        self.clock += self.dt;
         self.moving = false;
         {
             let pal = self.pal;
@@ -455,20 +440,39 @@ pub enum ButtonVariant {
     Elevated,
 }
 
-/// M3 Expressive button sizes: extra small 32, small 40, medium 56 (height, padding).
+/// M3 Expressive sizes, shared by buttons and icon buttons: extra small to extra large.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ButtonSize {
     XS,
     S,
     M,
+    L,
+    XL,
+}
+
+/// The token row of one size.
+#[derive(Clone, Copy)]
+pub struct SizeSpec {
+    pub height: f32,
+    pub pad: f32,
+    pub icon: f32,
+    pub gap: f32,
+    pub label: crate::tokens::Ty,
+    /// Corner radius of the square shape at rest, and while pressed (the Expressive morph).
+    pub square: f32,
+    pub pressed: f32,
+    pub outline: f32,
 }
 
 impl ButtonSize {
-    fn metrics(self) -> (f32, f32) {
+    pub fn spec(self) -> SizeSpec {
+        use shape::*;
         match self {
-            ButtonSize::XS => (32.0, 12.0),
-            ButtonSize::S => (40.0, 16.0),
-            ButtonSize::M => (56.0, 24.0),
+            ButtonSize::XS => SizeSpec { height: 32.0, pad: 12.0, icon: 20.0, gap: 4.0, label: ty::LABEL_LARGE, square: MEDIUM, pressed: SMALL, outline: 1.0 },
+            ButtonSize::S => SizeSpec { height: 40.0, pad: 16.0, icon: 20.0, gap: 8.0, label: ty::LABEL_LARGE, square: MEDIUM, pressed: SMALL, outline: 1.0 },
+            ButtonSize::M => SizeSpec { height: 56.0, pad: 24.0, icon: 24.0, gap: 8.0, label: ty::TITLE_MEDIUM, square: LARGE, pressed: MEDIUM, outline: 1.0 },
+            ButtonSize::L => SizeSpec { height: 96.0, pad: 48.0, icon: 32.0, gap: 12.0, label: ty::HEADLINE_SMALL, square: EXTRA_LARGE, pressed: LARGE, outline: 2.0 },
+            ButtonSize::XL => SizeSpec { height: 136.0, pad: 64.0, icon: 40.0, gap: 16.0, label: ty::HEADLINE_LARGE, square: EXTRA_LARGE, pressed: LARGE, outline: 3.0 },
         }
     }
 }
@@ -477,6 +481,26 @@ pub struct MenuItem<'a> {
     pub label: &'a str,
     pub icon: Option<Icon>,
     pub enabled: bool,
+    /// The current choice: drawn on `secondary-container` with a check.
+    pub selected: bool,
+}
+
+impl<'a> MenuItem<'a> {
+    pub fn new(label: &'a str) -> MenuItem<'a> {
+        MenuItem { label, icon: None, enabled: true, selected: false }
+    }
+    pub fn icon(mut self, i: Icon) -> Self {
+        self.icon = Some(i);
+        self
+    }
+    pub fn selected(mut self, s: bool) -> Self {
+        self.selected = s;
+        self
+    }
+    pub fn enabled(mut self, e: bool) -> Self {
+        self.enabled = e;
+        self
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -513,7 +537,8 @@ impl HScroll {
     }
 }
 
-/// Button builder: `Button::new(id, "Play").icon(Icon::Play).style(ButtonStyle::Primary).show(ui, rect)`.
+/// Button builder: `Button::new(id, "Play").icon(Icon::Play).variant(ButtonVariant::Filled).show(ui, rect)`.
+/// `toggle(selected)` makes it a toggle button (selected: the stronger container).
 pub struct Button<'a> {
     id: Id,
     label: &'a str,
@@ -521,13 +546,21 @@ pub struct Button<'a> {
     trailing: Option<Icon>,
     style: ButtonVariant,
     enabled: bool,
+    size: ButtonSize,
     h: f32,
     pad: f32,
+    toggle: Option<bool>,
 }
 
 impl<'a> Button<'a> {
     pub fn new(id: Id, label: &'a str) -> Button<'a> {
-        Button { id, label, icon: None, trailing: None, style: ButtonVariant::Tonal, enabled: true, h: 32.0, pad: 12.0 }
+        let s = ButtonSize::XS.spec();
+        Button { id, label, icon: None, trailing: None, style: ButtonVariant::Tonal, enabled: true, size: ButtonSize::XS, h: s.height, pad: s.pad, toggle: None }
+    }
+    /// A toggle button in its `selected` state.
+    pub fn toggle(mut self, selected: bool) -> Self {
+        self.toggle = Some(selected);
+        self
     }
     pub fn icon(mut self, i: Icon) -> Self {
         self.icon = Some(i);
@@ -543,7 +576,8 @@ impl<'a> Button<'a> {
         self
     }
     pub fn size(mut self, s: ButtonSize) -> Self {
-        (self.h, self.pad) = s.metrics();
+        let sp = s.spec();
+        (self.size, self.h, self.pad) = (s, sp.height, sp.pad);
         self
     }
     /// The older three-way style: Primary is Filled, Secondary Tonal, Ghost Text.
@@ -567,18 +601,53 @@ impl<'a> Button<'a> {
         self.pad = p;
         self
     }
+    /// The label style; a selected toggle uses the emphasized (heavier) weight.
     fn tstyle(&self) -> TextStyle {
-        TextStyle::new(if self.style == ButtonVariant::Filled { Weight::Bold } else { Weight::Medium }, 14.0)
+        let t = self.size.spec().label;
+        if self.toggle == Some(true) { t.emphasized().s } else { t.s }
     }
     /// Width the button wants (label, icons and padding).
     pub fn width(&self, ui: &mut Ui) -> f32 {
         let ts = self.tstyle();
+        let sp = self.size.spec();
         let t = if self.label.is_empty() { 0.0 } else { ui.tx.measure(self.label, &ts) };
-        let gap = if t > 0.0 { 6.0 } else { 0.0 };
-        let lead = if self.icon.is_some() { 16.0 + gap } else { 0.0 };
-        let trail = if self.trailing.is_some() { 16.0 + gap } else { 0.0 };
+        let gap = if t > 0.0 { sp.gap } else { 0.0 };
+        let lead = if self.icon.is_some() { sp.icon + gap } else { 0.0 };
+        let trail = if self.trailing.is_some() { sp.icon + gap } else { 0.0 };
         2.0 * self.pad + t + lead + trail
     }
+    /// Container, content and outline colours (M3-TOKENS section 5), before disabling.
+    fn colors(&self, pal: &Palette) -> (Color, Color, Option<Color>) {
+        variant_colors(self.style, self.toggle, pal)
+    }
+}
+
+/// Colours of a button variant; `sel` is the toggle state (`None`: not a toggle).
+pub(crate) fn variant_colors(style: ButtonVariant, sel: Option<bool>, pal: &Palette) -> (Color, Color, Option<Color>) {
+    {
+        match style {
+            ButtonVariant::Filled => match sel {
+                Some(false) => (pal.surface_container, pal.on_surface_variant, None),
+                _ => (pal.primary, pal.on_primary, None),
+            },
+            ButtonVariant::Tonal => match sel {
+                Some(true) => (pal.secondary, pal.on_secondary, None),
+                _ => (pal.secondary_container, pal.on_secondary_container, None),
+            },
+            ButtonVariant::Elevated => match sel {
+                Some(true) => (pal.primary, pal.on_primary, None),
+                _ => (pal.surface_container_low, pal.primary, None),
+            },
+            ButtonVariant::Outlined => match sel {
+                Some(true) => (pal.inverse_surface, pal.inverse_on_surface, None),
+                _ => (Color::TRANSPARENT, pal.on_surface_variant, Some(pal.outline_variant)),
+            },
+            ButtonVariant::Text => (Color::TRANSPARENT, pal.primary, None),
+        }
+    }
+}
+
+impl Button<'_> {
     /// At `(x, y)`, as wide as its content.
     pub fn show_at(self, ui: &mut Ui, x: f32, y: f32) -> Response {
         let w = self.width(ui);
@@ -591,39 +660,46 @@ impl<'a> Button<'a> {
         if resp.hovered && self.enabled {
             ui.set_cursor(Cursor::Pointer);
         }
-        // M3: a container colour, with the state layer of the content colour on top.
-        let (bg, content) = match self.style {
-            ButtonVariant::Filled => (pal.ac_strong, pal.ac_ink),
-            ButtonVariant::Tonal | ButtonVariant::Elevated => (pal.raised, pal.text),
-            ButtonVariant::Outlined => (Color::TRANSPARENT, pal.text),
-            ButtonVariant::Text => (Color::TRANSPARENT, pal.ac),
-        };
-        let a = if self.enabled { 1.0 } else { 0.4 };
-        ui.p.fill_rounded_rect(r, pal.radius, bg.fade(a));
-        if self.style == ButtonVariant::Outlined {
-            ui.p.stroke_rounded_rect(r, pal.radius, pal.line_field.fade(a));
-        }
+        // M3: a container colour, with the state layer of the content colour on top. The corner
+        // radius is the square shape and springs to the smaller pressed shape while held.
+        let sp = self.size.spec();
+        let (bg, content, outline) = self.colors(&pal);
+        // default shape: round (full); pressed morphs to the small square, a selected toggle
+        // rests on the squarer shape
+        let rest = if self.toggle == Some(true) { sp.square } else { r.h / 2.0 };
+        let target = if resp.held && self.enabled { sp.pressed } else { rest };
+        let rad = ui.animate(self.id ^ 0x5348_4150, target, Motion::SPATIAL_FAST).max(0.0);
         if self.enabled {
-            ui.state_layer(&resp, r, pal.radius, content);
+            ui.p.fill_rounded_rect(r, rad, bg);
+        } else if self.style != ButtonVariant::Text && self.style != ButtonVariant::Outlined {
+            ui.p.fill_rounded_rect(r, rad, pal.on_surface.fade(state::DISABLED_CONTAINER));
         }
-        let fg = content;
+        if let Some(o) = outline {
+            let o = if self.enabled { o } else { pal.on_surface.fade(0.12) };
+            ui.p.stroke_rounded_rect_w(r, rad, sp.outline, o);
+        }
+        let fg = if self.enabled { content } else { pal.on_surface.fade(state::DISABLED_CONTENT) };
+        if self.enabled {
+            ui.state_layer(&resp, r, rad, content);
+            ui.focus_ring(self.id, r, rad);
+        }
         let ts = self.tstyle();
         let tw = if self.label.is_empty() { 0.0 } else { ui.tx.measure(self.label, &ts) };
-        let gap = if tw > 0.0 { 6.0 } else { 0.0 };
-        let lead = if self.icon.is_some() { 16.0 + gap } else { 0.0 };
-        let trail = if self.trailing.is_some() { 16.0 + gap } else { 0.0 };
+        let gap = if tw > 0.0 { sp.gap } else { 0.0 };
+        let lead = if self.icon.is_some() { sp.icon + gap } else { 0.0 };
+        let trail = if self.trailing.is_some() { sp.icon + gap } else { 0.0 };
         let mut x = r.x + (r.w - tw - lead - trail) / 2.0;
         if let Some(i) = self.icon {
-            ui.icon(Rect::new(x, r.y, 16.0, r.h), i, fg.fade(a), false);
+            ui.icon_sized(Rect::new(x, r.y, sp.icon, r.h), i, sp.icon, fg, false);
             x += lead;
         }
         if tw > 0.0 {
             let b = ui.tx.baseline_in(r.y, r.h, &ts);
-            ui.tx.draw(ui.p, self.label, x, b, &ts, fg.fade(a));
+            ui.tx.draw(ui.p, self.label, x, b, &ts, fg);
             x += tw + gap;
         }
         if let Some(i) = self.trailing {
-            ui.icon(Rect::new(x, r.y, 16.0, r.h), i, fg.fade(a), false);
+            ui.icon_sized(Rect::new(x, r.y, sp.icon, r.h), i, sp.icon, fg, false);
         }
         resp
     }
@@ -651,6 +727,10 @@ impl Ui<'_, '_> {
     }
     pub fn hover_any(&self, ids: &[Id]) -> bool {
         self.st.hovered.is_some_and(|h| ids.contains(&h))
+    }
+    /// The button is held down and the press started on `id`.
+    pub fn held_id(&self, id: Id) -> bool {
+        self.st.input.down && self.st.press_id == Some(id)
     }
     pub fn press_count(&self) -> u32 {
         self.st.input.press_count
@@ -691,14 +771,32 @@ impl Ui<'_, '_> {
     }
 
     /// Draws the M3 state layer of a widget: `content` over `r` at 8% (hover) or 10% (focus,
-    /// pressed), faded with an effects spring. Returns the animated hover amount 0..1.25.
+    /// pressed), faded with an effects spring. Returns the animated amount: 1.0 at hover, 1.25
+    /// when pressed or focused.
     pub fn state_layer(&mut self, resp: &Response, r: Rect, radius: f32, content: Color) -> f32 {
-        let on = if resp.held || (self.is_focused(resp.id) && !resp.hovered) { 1.25 } else if resp.hovered { 1.0 } else { 0.0 };
+        let on = if resp.held || (self.is_focused(resp.id) && !resp.hovered) { state::PRESSED / state::HOVER } else if resp.hovered { 1.0 } else { 0.0 };
         let t = self.animate(resp.id ^ 0x5157_4C59, on, Motion::EFFECTS_FAST);
         if t > 0.01 {
-            self.p.fill_rounded_rect(r, radius, content.fade(0.08 * t));
+            self.p.fill_rounded_rect(r, radius, content.fade(state::HOVER * t));
         }
         t
+    }
+
+    /// The M3 focus indicator (3 px `secondary`, 2 px outside the container) while `id` has focus.
+    pub fn focus_ring(&mut self, id: Id, r: Rect, radius: f32) {
+        if self.is_focused(id) {
+            let c = self.pal.secondary;
+            self.p.stroke_rounded_rect_w(r.inset(-5.0), radius + 5.0, 3.0, c);
+        }
+    }
+
+    /// Seconds on the looping clock (advances while a widget calls `keep_animating`).
+    pub fn clock(&self) -> f32 {
+        self.st.clock
+    }
+    /// Asks for a frame after this one (indeterminate progress and the loading indicator).
+    pub fn keep_animating(&mut self) {
+        self.st.moving = true;
     }
 
     pub fn focus(&self) -> Option<Id> {
@@ -774,7 +872,11 @@ impl Ui<'_, '_> {
     /// An icon centred in `r` at the nearest built size to 16 (`mirror` flips it horizontally,
     /// which is how chevron-right is made).
     pub fn icon(&mut self, r: Rect, i: Icon, c: Color, mirror: bool) {
-        let m = icon(i, 16, self.scale);
+        self.icon_sized(r, i, 16.0, c, mirror);
+    }
+    /// An icon centred in `r` at the nearest built size (16, 20, 24, 32 or 40 logical px).
+    pub fn icon_sized(&mut self, r: Rect, i: Icon, size: f32, c: Color, mirror: bool) {
+        let m = icon(i, size as u32, self.scale);
         if mirror {
             self.p.draw_mask_flipped(&m, r, c);
         } else {
@@ -784,37 +886,39 @@ impl Ui<'_, '_> {
 
     // -- widgets --
 
-    /// A 32x32-style ghost button holding only an icon.
+    /// A standard (container-less) icon button filling `r`; the size row follows `r.h`.
     pub fn icon_button(&mut self, id: Id, r: Rect, i: Icon, mirror: bool, enabled: bool) -> Response {
-        let pal = self.pal;
-        let resp = if enabled { self.interact(id, r) } else { Response { id, rect: r, ..Default::default() } };
-        if resp.hovered && enabled {
-            self.set_cursor(Cursor::Pointer);
-        }
-        let t = if enabled { self.state_layer(&resp, r, pal.radius, pal.text) } else { 0.0 };
-        self.icon(r, i, pal.text_3.lerp(pal.text, t.min(1.0)).fade(if enabled { 1.0 } else { 0.3 }), mirror);
-        resp
+        crate::components::IconButton::new(id, i).mirror(mirror).enabled(enabled).fit(r.h).show(self, r)
     }
 
+    /// An M3 checkbox: 18 px box, corner 2, in the 40 px hit and state area `r` (centred). Pass
+    /// `r` of any size; the box is always 18.
     pub fn checkbox(&mut self, id: Id, r: Rect, checked: bool) -> Response {
         let pal = self.pal;
         let resp = self.interact(id, r);
         if resp.hovered {
             self.set_cursor(Cursor::Pointer);
         }
-        self.p.fill_rounded_rect(r, 4.0, if checked { pal.ac_strong } else { Color::TRANSPARENT });
-        if !checked {
-            self.p.stroke_rounded_rect(r, 4.0, if resp.hovered { pal.text_3 } else { pal.line_field });
+        let on = if checked { 1.0 } else { 0.0 };
+        let t = self.animate(id ^ 0x4348_4B58, on, Motion::EFFECTS_FAST).clamp(0.0, 1.0);
+        let area = r.centered(40.0, 40.0);
+        let ink = if checked { pal.primary } else { pal.on_surface_variant.lerp(pal.on_surface, if resp.hovered { 1.0 } else { 0.0 }) };
+        self.state_layer(&resp, area, 20.0, ink);
+        let b = r.centered(18.0, 18.0);
+        if t < 1.0 {
+            self.p.stroke_rounded_rect_w(b, 2.0, 2.0, ink.fade(1.0 - t));
         }
-        if checked {
-            self.icon(r, Icon::Check, pal.ac_ink, false);
+        if t > 0.0 {
+            self.p.fill_rounded_rect(b, 2.0, pal.primary.fade(t));
+            self.icon_sized(b, Icon::Check, 16.0, pal.on_primary.fade(t), false);
         }
+        self.focus_ring(id, b, 2.0);
         resp
     }
 
     /// `[-] value [+]` at `(x, y)`; returns true when `value` changed.
     pub fn stepper(&mut self, id: Id, x: f32, y: f32, value: &mut i32, min: i32, max: i32) -> bool {
-        let st = TextStyle::new(Weight::Medium, 14.0);
+        let st = ty::LABEL_LARGE.s;
         let (m, v, pl) = (Rect::new(x, y, 32.0, 32.0), Rect::new(x + 32.0, y, 56.0, 32.0), Rect::new(x + 88.0, y, 32.0, 32.0));
         let before = *value;
         if self.icon_button(id, m, Icon::Minus, false, *value > min).clicked {
@@ -823,7 +927,7 @@ impl Ui<'_, '_> {
         if self.icon_button(id.wrapping_add(1), pl, Icon::Plus, false, *value < max).clicked {
             *value += 1;
         }
-        let c = self.pal.text;
+        let c = self.pal.on_surface;
         self.text(v, &value.to_string(), &st, c, Align::Center);
         *value != before
     }
@@ -900,10 +1004,11 @@ impl Ui<'_, '_> {
         self.p.pop_clip();
     }
 
-    /// The two 28x28 arrow buttons of a row, right edge at `right`; scrolls `s` by `page`.
+    /// The two 32x32 arrow buttons of a row (4 apart, 68 wide), right edge at `right`; scrolls
+    /// `s` by `page`.
     pub fn arrows(&mut self, key: u32, right: f32, y: f32, s: &mut HScroll, page: f32) {
-        let l = Rect::new(right - 60.0, y, 28.0, 28.0);
-        let r = Rect::new(right - 28.0, y, 28.0, 28.0);
+        let l = Rect::new(right - 68.0, y, 32.0, 32.0);
+        let r = Rect::new(right - 32.0, y, 32.0, 32.0);
         let at_start = s.target <= 0.5;
         let at_end = s.target >= s.max() - 0.5;
         if self.icon_button(id("arrow-l", key), l, Icon::ChevronLeft, false, !at_start).clicked {
@@ -945,7 +1050,7 @@ impl Ui<'_, '_> {
                 }
                 self.st.again = true;
             }
-            let c = self.pal.text_3.fade(if resp.hovered || s.is_dragging() { 0.6 } else { 0.35 });
+            let c = self.pal.on_surface_variant.fade(if resp.hovered || s.is_dragging() { 0.6 } else { 0.35 });
             s.draw_scrollbar(self.p, track, c);
         }
     }
@@ -962,20 +1067,21 @@ impl Ui<'_, '_> {
         if self.st.tip_shown != Some(tid) {
             return;
         }
-        let ts = TextStyle::new(Weight::Regular, 13.0);
-        let w = self.tx.measure(&label, &ts) + 16.0;
-        let h = 28.0;
+        // plain tooltip: inverse surface, BodySmall, 8 x 4 padding, at least 40 x 24
+        let ts = ty::BODY_SMALL.s;
+        let w = (self.tx.measure(&label, &ts) + 16.0).max(40.0);
+        let h = 24.0;
         let (ww, wh) = self.size;
-        let mut y = anchor.bottom() + 6.0;
+        let mut y = anchor.bottom() + 4.0;
         if y + h > wh {
-            y = anchor.y - h - 6.0;
+            y = anchor.y - h - 4.0;
         }
         let x = (anchor.x + (anchor.w - w) / 2.0).clamp(4.0, (ww - w - 4.0).max(4.0));
         let r = Rect::new(x, y, w, h);
         let pal = self.pal;
-        self.p.fill_rounded_rect(r, 4.0, pal.raised);
-        self.p.stroke_rounded_rect(r, 4.0, pal.line);
-        self.text(r, &label, &ts, pal.text, Align::Center);
+        let a = self.animate_from(0x544F_4F4C ^ tid, 0.0, 1.0, Motion::EFFECTS_FAST).clamp(0.0, 1.0);
+        self.p.fill_rounded_rect(r, shape::EXTRA_SMALL, pal.inverse_surface.fade(a));
+        self.text(r, &label, &ts, pal.inverse_on_surface.fade(a), Align::Center);
     }
 
     /// A popup under `anchor` (right edges aligned, flipped above when it does not fit) over a
@@ -984,32 +1090,51 @@ impl Ui<'_, '_> {
         let pal = self.pal;
         let (ww, wh) = self.size;
         let scrim = self.interact(id(key, 0xFFFF), Rect::new(0.0, 0.0, ww, wh));
-        let h = items.len() as f32 * 32.0 + 8.0;
+        // M3 menu: 48 px rows inset 4 in a `surface-container` panel of 8 px padding; it opens
+        // with a spatial slide and an effects fade.
+        let h = items.len() as f32 * 48.0 + 8.0;
         let mut y = anchor.bottom() + 4.0;
-        if y + h > wh {
+        let flip = y + h > wh;
+        if flip {
             y = (anchor.y - h - 4.0).max(4.0);
         }
+        let kid = id(key, 0xFFFD);
+        let slide = self.animate_from(kid, if flip { 8.0 } else { -8.0 }, 0.0, Motion::SPATIAL_FAST);
+        let a = self.animate_from(kid ^ 1, 0.0, 1.0, Motion::EFFECTS_FAST).clamp(0.0, 1.0);
+        y += slide;
         let x = (anchor.right() - width).clamp(8.0, (ww - width - 8.0).max(8.0));
         let panel = Rect::new(x, y, width, h);
         self.interact(id(key, 0xFFFE), panel);
-        self.p.fill_rounded_rect(panel, 4.0, pal.raised);
-        self.p.stroke_rounded_rect(panel, 4.0, pal.line);
-        let ts = TextStyle::new(Weight::Regular, 14.0);
+        self.p.fill_rounded_rect(panel, shape::MEDIUM, pal.surface_container.fade(a));
+        self.p.stroke_rounded_rect(panel, shape::MEDIUM, pal.outline_variant.fade(a));
+        let ts = ty::BODY_LARGE.s;
         let mut out = MenuResult::Open;
         for (i, it) in items.iter().enumerate() {
-            let row = Rect::new(x + 4.0, y + 4.0 + i as f32 * 32.0, width - 8.0, 32.0);
+            let row = Rect::new(x + 4.0, y + 4.0 + i as f32 * 48.0, width - 8.0, 48.0);
             let resp = if it.enabled { self.interact(id(key, i as u32), row) } else { Response::default() };
             if resp.hovered {
                 self.set_cursor(Cursor::Pointer);
             }
+            let ink = if it.selected { pal.on_secondary_container } else { pal.on_surface };
+            if it.selected {
+                self.p.fill_rounded_rect(row, shape::SMALL, pal.secondary_container.fade(a));
+            }
             if it.enabled {
-                self.state_layer(&resp, row, 4.0, pal.text);
+                self.state_layer(&resp, row, shape::SMALL, ink);
             }
-            let c = if it.enabled { pal.text } else { pal.text_3.fade(0.5) };
+            let c = if it.enabled { ink } else { pal.on_surface.fade(state::DISABLED_CONTENT) };
+            let c = c.fade(a);
+            let mut tx = row.x + 12.0;
             if let Some(ic) = it.icon {
-                self.icon(Rect::new(row.x + 8.0, row.y, 16.0, 32.0), ic, c, false);
+                let ic_c = if it.enabled && !it.selected { pal.on_surface_variant.fade(a) } else { c };
+                self.icon_sized(Rect::new(tx, row.y, 24.0, row.h), ic, 24.0, ic_c, false);
+                tx += 36.0;
             }
-            self.text(Rect::new(row.x + 32.0, row.y, row.w - 40.0, 32.0), it.label, &ts, c, Align::Left);
+            let right = if it.selected { 40.0 } else { 12.0 };
+            self.text(Rect::new(tx, row.y, row.right() - tx - right, row.h), it.label, &ts, c, Align::Left);
+            if it.selected {
+                self.icon_sized(Rect::new(row.right() - 36.0, row.y, 24.0, row.h), Icon::Check, 24.0, c, false);
+            }
             if resp.clicked {
                 out = MenuResult::Chosen(i);
             }
@@ -1040,8 +1165,7 @@ mod tests {
     }
 
     fn pal() -> Palette {
-        let c = Color::rgb(0x808080);
-        Palette { text: c, text_3: c, ac: c, ac_strong: c, ac_ink: c, raised: c, raised2: c, surface: c, line: c, line_field: c, selected: c, on_selected: c, error: c, radius: 10.0 }
+        Palette::flat(Color::rgb(0x808080))
     }
 
     /// Runs one frame with a single button at (10, 10, 80, 32) and returns its response.

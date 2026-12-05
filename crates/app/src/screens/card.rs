@@ -3,7 +3,7 @@
 use tana_core::library::{Shelf, Show};
 use tana_core::model::now;
 use tana_kit::ui::id;
-use tana_kit::{Align, Button, ButtonStyle, Color, Cursor, Grid, Icon, MenuItem, MenuResult, Motion, Rect, Source, Ui};
+use tana_kit::{Align, Button, ButtonSize, ButtonVariant, Color, Cursor, Grid, IconButton, Icon, MenuItem, MenuResult, Motion, Rect, Source, Ui};
 
 use crate::action::Action;
 use crate::state::{AppState, CardMenu, Route, Sheet};
@@ -158,7 +158,7 @@ pub fn card(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shelf
     match &image {
         Some(img) => ui.p.draw_image(img, poster, POSTER_RADIUS, if greyed { 0.45 } else { 1.0 }, greyed),
         None => {
-            ui.p.fill_rounded_rect(poster, POSTER_RADIUS, SURFACE_CONTAINER);
+            ui.p.fill_rounded_rect(poster, POSTER_RADIUS, SURFACE_CONTAINER_LOW);
             if show.media.is_none() {
                 let name = &show.title;
                 let lines = ui.tx.wrap(name, CARD_W - 28.0, 6, &POSTER_NAME.s).len();
@@ -172,35 +172,31 @@ pub fn card(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shelf
     // unwatched count
     if show.unwatched_downloaded > 0 && !greyed {
         let label = if show.unwatched_downloaded > 9 { "9+".to_string() } else { show.unwatched_downloaded.to_string() };
-        let w = (ui.measure(&label, &BADGE.s) + 16.0).max(22.0);
-        let b = Rect::new(x, y, w, 22.0);
-        ui.p.fill_rounded_rect4(b, [POSTER_RADIUS, 0.0, 4.0, 0.0], AC_STRONG);
-        ui.text(b, &label, &BADGE.s, AC_INK, Align::Center);
+        let w = (ui.measure(&label, &BADGE.s) + 16.0).max(24.0);
+        let b = Rect::new(x, y, w, 24.0);
+        ui.p.fill_rounded_rect4(b, [POSTER_RADIUS, 0.0, 8.0, 0.0], PRIMARY_CONTAINER);
+        ui.text(b, &label, &BADGE.s, ON_PRIMARY_CONTAINER, Align::Center);
     }
 
     // hover controls
     if hover {
         let gear = Rect::new(x + CARD_W - 40.0, y + 8.0, 32.0, 32.0);
-        let g = ui.interact(gid, gear);
-        if g.hovered {
-            ui.set_cursor(Cursor::Pointer);
-        }
-        ui.p.fill_rounded_rect(gear, 4.0, if g.hovered { hud_hover() } else { hud() });
-        ui.icon(gear, Icon::Gear, TEXT, false);
+        ui.p.fill_rounded_rect(gear, 16.0, if ui.hovered(gid) { hud_hover() } else { hud() });
+        let g = IconButton::new(gid, Icon::Gear).size(ButtonSize::XS).show(ui, gear);
         if g.clicked {
             out.push(Action::CardMenu(Some(CardMenu { key: show.key.clone(), anchor: gear })));
         }
         let target = if greyed { None } else { show.next_episode };
         if greyed {
-            let btn = Button::new(lid, "Link folder").style(ButtonStyle::Primary).pad(16.0);
+            let btn = Button::new(lid, "Link folder").variant(ButtonVariant::Filled).size(ButtonSize::S);
             let w = btn.width(ui);
-            if btn.show(ui, poster.centered(w, 32.0)).clicked {
+            if btn.show(ui, poster.centered(w, 40.0)).clicked {
                 out.push(Action::OpenSheet(Sheet::ShowSettings(show.key.clone())));
             }
         } else if let Some(ep) = target {
             let label = ep.to_string();
             let movie = is_movie(show);
-            let btn = Button::new(pid, if movie { "" } else { label.as_str() }).icon(Icon::Play).style(ButtonStyle::Primary).pad(if movie { 8.0 } else { 11.0 });
+            let btn = Button::new(pid, if movie { "" } else { label.as_str() }).icon(Icon::Play).variant(ButtonVariant::Filled).size(ButtonSize::XS).pad(if movie { 6.0 } else { 10.0 });
             let w = btn.width(ui);
             if btn.show(ui, Rect::new(poster.right() - 8.0 - w, poster.bottom() - 40.0, w, 32.0)).clicked {
                 out.push(Action::Play { key: show.key.clone(), episode: ep });
@@ -209,10 +205,10 @@ pub fn card(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shelf
     }
 
     // caption
-    let meta_c = if hover { TEXT_2 } else { TEXT_3 };
+    let meta_c = if hover { ON_SURFACE } else { ON_SURFACE_VARIANT };
     let right = meta_right(show);
-    let rw = if right.is_empty() { 0.0 } else { ui.text(Rect::new(x, y + 280.0, CARD_W, 18.0), &right, &CARD_META.s, meta_c, Align::Right) + 8.0 };
-    ui.text(Rect::new(x, y + 280.0, CARD_W - rw, 18.0), &meta_left(show, now()), &CARD_META.s, meta_c, Align::Left);
+    let rw = if right.is_empty() { 0.0 } else { ui.text(Rect::new(x, y + 280.0, CARD_W, 16.0), &right, &CARD_META.s, meta_c, Align::Right) + 8.0 };
+    ui.text(Rect::new(x, y + 280.0, CARD_W - rw, 16.0), &meta_left(show, now()), &CARD_META.s, meta_c, Align::Left);
     // only the title colour reacts: an effects spring from rest to the show's tint
     let t = ui.animate(id("card-title", n), f32::from(hover), Motion::EFFECTS_DEFAULT);
     let rest = if greyed { TEXT_3 } else { TEXT };
@@ -258,8 +254,8 @@ pub fn menu_overlay(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         items.push((Item::Link, "Link folder".into(), Icon::Link));
     }
     let folder = show.folder.as_ref().map(|f| f.path.clone());
-    let list: Vec<MenuItem> = items.iter().map(|(_, l, i)| MenuItem { label: l, icon: Some(*i), enabled: true }).collect();
-    match ui.menu("card-menu", m.anchor, 200.0, &list) {
+    let list: Vec<MenuItem> = items.iter().map(|(_, l, i)| MenuItem::new(l).icon(*i)).collect();
+    match ui.menu("card-menu", m.anchor, 240.0, &list) {
         MenuResult::Open => {}
         MenuResult::Dismissed => out.push(Action::CardMenu(None)),
         MenuResult::Chosen(i) => {

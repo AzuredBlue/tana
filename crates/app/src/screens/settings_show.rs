@@ -147,7 +147,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             y += 40.0 + 12.0;
 
             // search
-            y += 22.0;
+            y += 12.0;
             let sw = w - 48.0;
             let mut go = false;
             match ui.labeled_field(id("ss-search", 0), Rect::new(x, y, sw, FIELD_H), "Search AniList", &mut search, None) {
@@ -175,11 +175,11 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
                         for m in results.iter().take(8) {
                             let d = details(m);
                             let title = m.title(lang);
-                            let r = ui.list_item(Rect::new(x, y, w, 64.0), ListItem::new(id("ss-result", m.id as u32), title).supporting(&d));
+                            let r = ui.list_item(Rect::new(x, y, w, 72.0), ListItem::new(id("ss-result", m.id as u32), title).supporting(&d));
                             if r.row.clicked {
                                 picked = Some((m.id, title.to_string()));
                             }
-                            y += 64.0 + 4.0;
+                            y += 72.0 + 4.0;
                         }
                         if let Some((media_id, title)) = picked {
                             out.push(Action::Engine(Command::LinkMedia { folder: f.clone(), media_id }));

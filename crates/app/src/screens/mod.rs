@@ -13,7 +13,7 @@ pub mod show;
 pub mod titlebar;
 
 use tana_kit::ui::id;
-use tana_kit::{Align, Button, Icon, Key, Motion, Rect, Ui};
+use tana_kit::{Align, Button, Icon, Key, Rect, SnackTone, Ui};
 
 use crate::action::Action;
 use crate::state::{AppState, Route, Sheet, ToastKind};
@@ -68,42 +68,28 @@ fn global_keys(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
 /// Bottom-left, newest on top, 3 at most.
 fn toasts(ui: &mut Ui, st: &AppState) {
     let (_, h) = ui.size;
-    let mut y = h - 24.0 - 40.0;
+    let mut bottom = h - 24.0;
     for t in &st.toasts {
-        let tw = ui.measure(&t.text, &UI.s).min(420.0 - 32.0);
-        let r = Rect::new(24.0, y, tw + 32.0, 40.0);
-        ui.p.fill_rounded_rect(r, 4.0, RAISED);
-        ui.p.stroke_rounded_rect(r, 4.0, LINE);
-        let c = match t.kind {
-            ToastKind::Info => TEXT,
-            ToastKind::Warn => WARN,
-            ToastKind::Error => BAD,
+        let tone = match t.kind {
+            ToastKind::Info => SnackTone::Normal,
+            ToastKind::Warn => SnackTone::Warn,
+            ToastKind::Error => SnackTone::Error,
         };
-        ui.text(r.inset_xy(16.0, 0.0), &t.text, &UI.s, c, Align::Left);
-        y -= 48.0;
+        let key = id(&t.text, 0x544F_4153);
+        let (top, _) = ui.snackbar(key, 24.0, bottom, &t.text, None, tone, 420.0);
+        bottom = top - 8.0;
     }
 }
 
-/// A sheet over the content area: scrim, a 440 wide panel, title and close button. Returns the
-/// body rectangle (under the 56 px header). Clicking the scrim or the close button closes it.
+/// A modal side sheet over the content area (400 wide, M3 side sheet), with its title and close
+/// button. Returns the body rectangle under the header. Clicking the scrim or the close button
+/// closes it.
 pub fn sheet_frame(ui: &mut Ui, st: &AppState, out: &mut Vec<Action>, title: &str) -> Rect {
-    let c = st.content;
-    let backdrop = ui.interact(id("sheet-scrim", 0), c);
-    // slides in from the right with a spatial spring; the scrim fades with it
-    let t = ui.animate_from(id("sheet-slide", 0), 0.0, 1.0, Motion::SPATIAL_DEFAULT);
-    ui.p.fill_rect(c, scrim().fade(t.clamp(0.0, 1.0)));
-    let panel = Rect::new(c.right() - 440.0 * t, c.y, 440.0, c.h);
-    ui.interact(id("sheet-panel", 0), panel);
-    ui.p.fill_rect(panel, SURFACE_CONTAINER);
-    ui.p.vline(panel.x, panel.y, panel.bottom(), LINE);
-    ui.text(Rect::new(panel.x + 24.0, panel.y, 340.0, 56.0), title, &ROW_HEADING.s, TEXT, Align::Left);
-    let close = Rect::new(panel.right() - 44.0, panel.y + 12.0, 32.0, 32.0);
-    let x = ui.icon_button(id("sheet-close", 0), close, Icon::Close, false, true);
-    ui.p.hline(panel.x + 1.0, panel.right(), panel.y + 56.0, LINE_SOFT);
-    if backdrop.clicked || x.clicked {
+    let f = ui.side_sheet(0, st.content, 400.0, title);
+    if f.close {
         out.push(Action::CloseSheet);
     }
-    Rect::new(panel.x, panel.y + 57.0, panel.w, panel.h - 57.0)
+    f.body
 }
 
 /// Placeholder body for pages not built yet: a heading and a Back button.

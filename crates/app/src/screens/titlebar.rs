@@ -3,7 +3,7 @@
 
 use tana_core::model::now;
 use tana_kit::ui::id;
-use tana_kit::{Align, Color, Cursor, FieldAction, FieldStyle, Icon, Rect, Ui};
+use tana_kit::{Align, Color, Cursor, FieldAction, Icon, IconButton, Rect, Ui};
 use tana_kit::widgets::Id;
 
 use super::nav;
@@ -41,8 +41,7 @@ fn sync_text(st: &AppState) -> (String, Color) {
 pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     let (w, _) = ui.size;
     let bar = Rect::new(0.0, 0.0, w, BAR_H);
-    ui.p.fill_rect(bar, CHROME);
-    ui.p.hline(0.0, w, BAR_H - 1.0, LINE_SOFT);
+    ui.p.fill_rect(bar, SURFACE_CONTAINER);
 
     // drag area: registered first, so everything else is on top of it
     let drag = ui.interact(id("drag", 0), bar);
@@ -70,9 +69,9 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         let r = Rect::new(cx0 + i as f32 * 46.0, 0.0, 46.0, BAR_H);
         let resp = ui.interact(id("winctl", kind), r);
         if resp.hovered {
-            ui.p.fill_rect(r, if kind == 2 { CLOSE_HOVER } else { RAISED });
+            ui.p.fill_rect(r, if kind == 2 { CLOSE_HOVER } else { ON_SURFACE.fade(0.08) });
         }
-        ui.icon(r, ic, if resp.hovered { TEXT } else { TEXT_3 }, false);
+        ui.icon(r, ic, if resp.hovered { ON_SURFACE } else { ON_SURFACE_VARIANT }, false);
         if resp.clicked {
             out.push(match kind {
                 0 => Action::Minimize,
@@ -86,20 +85,15 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     }
 
     // settings, refresh, sync status
-    let gear = Rect::new(cx0 - 32.0, 8.0, 32.0, 32.0);
-    let g = ui.icon_button(id("gear", 0), gear, Icon::Gear, false, true);
+    let gear = Rect::new(cx0 - 44.0, 4.0, 40.0, 40.0);
+    let g = IconButton::new(id("gear", 0), Icon::Gear).fit(40.0).show(ui, gear);
     ui.tooltip(&g, "Settings");
     if g.clicked {
         out.push(Action::OpenSheet(Sheet::AppSettings));
     }
-    let refresh = Rect::new(gear.x - 8.0 - 32.0, 8.0, 32.0, 32.0);
-    let rr = ui.interact(id("refresh", 0), refresh);
-    if rr.hovered {
-        ui.set_cursor(Cursor::Pointer);
-        ui.p.fill_rounded_rect(refresh, 4.0, RAISED);
-    }
-    let ic = if rr.hovered { TEXT } else { TEXT_3 };
-    ui.icon(refresh, Icon::Refresh, if st.status.syncing { ic.fade(0.5) } else { ic }, false);
+    let refresh = Rect::new(gear.x - 4.0 - 40.0, 4.0, 40.0, 40.0);
+    // while it syncs the button is disabled (38%)
+    let rr = IconButton::new(id("refresh", 0), Icon::Refresh).fit(40.0).enabled(!st.status.syncing).show(ui, refresh);
     let (sync, sync_c) = sync_text(st);
     ui.tooltip(&rr, &sync);
     if rr.clicked {
@@ -115,33 +109,20 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     // filter field (a search button below 1000 px, expanding while it has focus or text)
     let fid = filter_id();
     let collapsed = w < 1000.0 && st.filter.text().is_empty() && !ui.is_focused(fid);
-    let fw = if collapsed { 32.0 } else { 220.0 };
-    let fr = Rect::new(left - 16.0 - fw, 8.0, fw, 32.0);
+    let fw = if collapsed { 40.0 } else { 240.0 };
+    let fr = Rect::new(left - 16.0 - fw, 4.0, fw, 40.0);
     if collapsed {
-        if ui.icon_button(id("filter-btn", 0), fr, Icon::Search, false, true).clicked {
+        if IconButton::new(id("filter-btn", 0), Icon::Search).fit(40.0).show(ui, fr).clicked {
             ui.set_focus(Some(fid));
         }
     } else {
-        let style = FieldStyle {
-            text: UI.s,
-            color: TEXT,
-            placeholder: TEXT_3,
-            selection: Color::rgba(0x8DA2F5, 0x60),
-            caret: TEXT,
-            bg: SUNKEN,
-            border: if ui.hovered(fid) { LINE_HOVER } else { LINE_FIELD },
-            border_focus: AC,
-            radius: 4.0,
-            pad: 34.0,
-        };
-        match ui.text_field(fid, fr, &mut st.filter, &style) {
+        match ui.search_bar(fid, fr, &mut st.filter) {
             FieldAction::Escape => st.filter.clear(),
             FieldAction::Changed => st.home.scroll.offset = 0.0,
             _ => {}
         }
-        ui.icon(Rect::new(fr.x + 10.0, fr.y, 16.0, 32.0), Icon::Search, TEXT_3, false);
         if st.filter.text().is_empty() && !ui.is_focused(fid) {
-            ui.text(Rect::new(fr.right() - 28.0, fr.y, 16.0, 32.0), "/", &HINT.s, TEXT_3, Align::Right);
+            ui.text(Rect::new(fr.right() - 36.0, fr.y, 24.0, 40.0), "/", &LABEL_MEDIUM.s, ON_SURFACE_VARIANT, Align::Right);
         }
     }
 

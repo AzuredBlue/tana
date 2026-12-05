@@ -20,11 +20,19 @@ pub enum Weight {
 pub struct TextStyle {
     pub weight: Weight,
     pub size: f32,
+    /// Letter spacing in logical px (the M3 type scale's tracking).
+    pub tracking: f32,
 }
 
 impl TextStyle {
     pub const fn new(weight: Weight, size: f32) -> TextStyle {
-        TextStyle { weight, size }
+        TextStyle { weight, size, tracking: 0.0 }
+    }
+    pub const fn tracked(self, tracking: f32) -> TextStyle {
+        TextStyle { tracking, ..self }
+    }
+    pub const fn weighted(self, weight: Weight) -> TextStyle {
+        TextStyle { weight, ..self }
     }
 }
 
@@ -136,7 +144,8 @@ impl Text {
 
     // ---- layout ---------------------------------------------------------------------------
 
-    fn layout(&mut self, s: &str, size_phys: f32, weight: Weight) -> Vec<G> {
+    fn layout(&mut self, s: &str, size_phys: f32, st: &TextStyle) -> Vec<G> {
+        let (weight, track) = (st.weight, st.tracking * self.scale);
         let mut out: Vec<G> = Vec::with_capacity(s.len());
         let mut pen = 0.0f32;
         let mut prev: Option<(u8, GlyphId)> = None;
@@ -159,7 +168,7 @@ impl Text {
             }
             let adv = sf.h_advance(gid);
             out.push(G { ch, byte, font: fi, gid, x: pen, adv });
-            pen += adv;
+            pen += adv + track;
             prev = Some((fi, gid));
         }
         out
@@ -171,13 +180,13 @@ impl Text {
 
     /// Width in logical px.
     pub fn measure(&mut self, s: &str, st: &TextStyle) -> f32 {
-        let g = self.layout(s, st.size * self.scale, st.weight);
+        let g = self.layout(s, st.size * self.scale, st);
         Self::width_phys(&g) / self.scale
     }
 
     /// Byte index of the character boundary closest to logical x (relative to the text origin).
     pub fn index_at(&mut self, s: &str, st: &TextStyle, x: f32) -> usize {
-        let g = self.layout(s, st.size * self.scale, st.weight);
+        let g = self.layout(s, st.size * self.scale, st);
         let xp = x * self.scale;
         for (i, c) in g.iter().enumerate() {
             if xp < c.x + c.adv / 2.0 {
@@ -192,8 +201,8 @@ impl Text {
     /// Draws a single line with the baseline at `baseline` (logical). Returns its width.
     pub fn draw(&mut self, p: &mut Painter, s: &str, x: f32, baseline: f32, st: &TextStyle, c: Color) -> f32 {
         let size = st.size * self.scale;
-        let g = self.layout(s, size, st.weight);
-        let by = (baseline * self.scale).round() as i32;
+        let g = self.layout(s, size, st);
+        let by =(baseline * self.scale).round() as i32;
         self.render(p, &g, x * self.scale, by, size, c);
         Self::width_phys(&g) / self.scale
     }
@@ -237,12 +246,12 @@ impl Text {
     /// `s` shortened with an end ellipsis to fit `max_w` logical px.
     pub fn fit_end(&mut self, s: &str, max_w: f32, st: &TextStyle) -> String {
         let size = st.size * self.scale;
-        let g = self.layout(s, size, st.weight);
+        let g = self.layout(s, size, st);
         let max = max_w * self.scale;
         if Self::width_phys(&g) <= max {
             return s.to_string();
         }
-        let ell = self.layout("\u{2026}", size, st.weight);
+        let ell = self.layout("\u{2026}", size, st);
         let ew = Self::width_phys(&ell);
         let mut n = 0;
         while n < g.len() && g[n].x + g[n].adv + ew <= max {
@@ -255,13 +264,13 @@ impl Text {
     /// `s` shortened with a middle ellipsis (keeps the end, e.g. a file extension).
     pub fn fit_middle(&mut self, s: &str, max_w: f32, st: &TextStyle) -> String {
         let size = st.size * self.scale;
-        let g = self.layout(s, size, st.weight);
+        let g = self.layout(s, size, st);
         let max = max_w * self.scale;
         let total = Self::width_phys(&g);
         if total <= max {
             return s.to_string();
         }
-        let ell = self.layout("\u{2026}", size, st.weight);
+        let ell = self.layout("\u{2026}", size, st);
         let ew = Self::width_phys(&ell);
         let n = g.len();
         let head_w = |h: usize| if h == 0 { 0.0 } else { g[h].x };
@@ -310,7 +319,7 @@ impl Text {
                 lines.push(self.fit_end(rest, max_w, st));
                 break;
             }
-            let g = self.layout(rest, size, st.weight);
+            let g = self.layout(rest, size, st);
             let nl = rest.find('\n');
             let mut cut = None;
             for (i, c) in g.iter().enumerate() {

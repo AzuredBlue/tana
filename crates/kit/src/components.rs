@@ -1,0 +1,770 @@
+//! Material 3 Expressive components built on `Ui`: icon buttons, button groups, tabs, search
+//! bar, chips, progress and loading indicators, snackbar, side sheet and dialog. Values come
+//! from the M3 Expressive tokens; colours are palette roles. Shapes stay in the square family (no
+//! pills): where the spec says "full" a rounded square is used.
+
+use crate::app::{Cursor, Key};
+use crate::icons::Icon;
+use crate::paint::{Color, Rect};
+use crate::text::TextStyle;
+use crate::tokens::{shape, state, ty};
+use crate::ui::{Align, ButtonSize, ButtonVariant, Motion, Response, Ui, variant_colors};
+use crate::widgets::{FieldAction, FieldStyle, Id, TextField};
+
+// ---- icon buttons --------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum IconVariant {
+    Standard,
+    Filled,
+    Tonal,
+    Outlined,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum IconWidth {
+    Narrow,
+    Default,
+    Wide,
+}
+
+/// An M3 icon button (token table of M3-TOKENS section 6); `toggle(selected)` makes it a toggle.
+pub struct IconButton {
+    id: Id,
+    icon: Icon,
+    variant: IconVariant,
+    size: ButtonSize,
+    width: IconWidth,
+    toggle: Option<bool>,
+    enabled: bool,
+    mirror: bool,
+}
+
+impl IconButton {
+    pub fn new(id: Id, icon: Icon) -> IconButton {
+        IconButton { id, icon, variant: IconVariant::Standard, size: ButtonSize::S, width: IconWidth::Default, toggle: None, enabled: true, mirror: false }
+    }
+    pub fn variant(mut self, v: IconVariant) -> Self {
+        self.variant = v;
+        self
+    }
+    pub fn size(mut self, s: ButtonSize) -> Self {
+        self.size = s;
+        self
+    }
+    pub fn width(mut self, w: IconWidth) -> Self {
+        self.width = w;
+        self
+    }
+    pub fn toggle(mut self, selected: bool) -> Self {
+        self.toggle = Some(selected);
+        self
+    }
+    pub fn enabled(mut self, e: bool) -> Self {
+        self.enabled = e;
+        self
+    }
+    pub fn mirror(mut self, m: bool) -> Self {
+        self.mirror = m;
+        self
+    }
+    /// The size row whose height is the nearest at or above `h` (32, 40, 56, 96, 136).
+    pub fn fit(mut self, h: f32) -> Self {
+        self.size = match h {
+            h if h <= 32.5 => ButtonSize::XS,
+            h if h <= 40.5 => ButtonSize::S,
+            h if h <= 56.5 => ButtonSize::M,
+            h if h <= 96.5 => ButtonSize::L,
+            _ => ButtonSize::XL,
+        };
+        self
+    }
+    /// Glyph size of the size row.
+    fn glyph(&self) -> f32 {
+        match self.size {
+            ButtonSize::XS => 20.0,
+            ButtonSize::S | ButtonSize::M => 24.0,
+            ButtonSize::L => 32.0,
+            ButtonSize::XL => 40.0,
+        }
+    }
+    /// `(width, height)` of the container for the chosen width.
+    pub fn dims(&self) -> (f32, f32) {
+        let (n, d, w) = match self.size {
+            ButtonSize::XS => (28.0, 32.0, 40.0),
+            ButtonSize::S => (32.0, 40.0, 52.0),
+            ButtonSize::M => (48.0, 56.0, 72.0),
+            ButtonSize::L => (64.0, 96.0, 128.0),
+            ButtonSize::XL => (104.0, 136.0, 184.0),
+        };
+        let wd = match self.width {
+            IconWidth::Narrow => n,
+            IconWidth::Default => d,
+            IconWidth::Wide => w,
+        };
+        (wd, self.size.spec().height)
+    }
+    pub fn show_at(self, ui: &mut Ui, x: f32, y: f32) -> Response {
+        let (w, h) = self.dims();
+        self.show(ui, Rect::new(x, y, w, h))
+    }
+    pub fn show(self, ui: &mut Ui, r: Rect) -> Response {
+        let pal = ui.pal;
+        let resp = if self.enabled { ui.interact(self.id, r) } else { Response { id: self.id, rect: r, ..Default::default() } };
+        if resp.hovered && self.enabled {
+            ui.set_cursor(Cursor::Pointer);
+        }
+        let sp = self.size.spec();
+        let sel = self.toggle;
+        let (bg, ink, outline) = match self.variant {
+            IconVariant::Standard => (Color::TRANSPARENT, if sel == Some(true) { pal.primary } else { pal.on_surface_variant }, None),
+            IconVariant::Filled => variant_colors(ButtonVariant::Filled, sel, &pal),
+            IconVariant::Tonal => variant_colors(ButtonVariant::Tonal, sel, &pal),
+            IconVariant::Outlined => variant_colors(ButtonVariant::Outlined, sel, &pal),
+        };
+        let rest = if sel == Some(true) { sp.square } else { r.h.min(r.w) / 2.0 };
+        let target = if resp.held && self.enabled { sp.pressed } else { rest };
+        let rad = ui.animate(self.id ^ 0x4942_4150, target, Motion::SPATIAL_FAST).max(0.0);
+        let ink = if self.enabled { ink } else { pal.on_surface.fade(state::DISABLED_CONTENT) };
+        if self.enabled {
+            ui.p.fill_rounded_rect(r, rad, bg);
+        } else if self.variant != IconVariant::Standard && self.variant != IconVariant::Outlined {
+            ui.p.fill_rounded_rect(r, rad, pal.on_surface.fade(state::DISABLED_CONTAINER));
+        }
+        if let Some(o) = outline {
+            ui.p.stroke_rounded_rect_w(r, rad, sp.outline, if self.enabled { o } else { pal.on_surface.fade(0.12) });
+        }
+        if self.enabled {
+            ui.state_layer(&resp, r, rad, ink);
+            ui.focus_ring(self.id, r, rad);
+        }
+        ui.icon_sized(r, self.icon, self.glyph(), ink, self.mirror);
+        resp
+    }
+}
+
+impl Ui<'_, '_> {
+    /// A 40 px tonal icon button (kept for callers that predate `IconButton`).
+    pub fn tonal_icon_button(&mut self, id: Id, r: Rect, i: Icon, enabled: bool) -> Response {
+        IconButton::new(id, i).variant(IconVariant::Tonal).fit(r.h).enabled(enabled).show(self, r)
+    }
+}
+
+// ---- button groups -------------------------------------------------------------------------
+
+pub struct GroupItem<'a> {
+    pub label: &'a str,
+    pub icon: Option<Icon>,
+}
+
+impl<'a> GroupItem<'a> {
+    pub fn new(label: &'a str) -> GroupItem<'a> {
+        GroupItem { label, icon: None }
+    }
+    pub fn icon(mut self, i: Icon) -> Self {
+        self.icon = Some(i);
+        self
+    }
+}
+
+impl Ui<'_, '_> {
+    /// A row of toggle buttons at `(x, y)`; returns the clicked index. `connected` is the M3
+    /// connected group (2 px apart, inner corners small); otherwise the standard group (12 px
+    /// apart) where the pressed item grows 15% and its neighbours give way. Returns the total
+    /// width through `width_out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn button_group(&mut self, key: u32, x: f32, y: f32, size: ButtonSize, connected: bool, items: &[GroupItem], selected: Option<usize>) -> (Option<usize>, f32) {
+        let pal = self.pal;
+        let sp = size.spec();
+        let ts = sp.label.s;
+        let gap = if connected { 2.0 } else { 12.0 };
+        let base: Vec<f32> = items
+            .iter()
+            .map(|it| {
+                let t = if it.label.is_empty() { 0.0 } else { self.tx.measure(it.label, &ts) };
+                let ic = if it.icon.is_some() { sp.icon + if t > 0.0 { sp.gap } else { 0.0 } } else { 0.0 };
+                2.0 * sp.pad + t + ic
+            })
+            .collect();
+        let total: f32 = base.iter().sum::<f32>() + gap * items.len().saturating_sub(1) as f32;
+        // pressed growth (standard group): widths are fixed by the previous frame's hold state
+        let n = items.len();
+        let grow: Vec<f32> = (0..n).map(|i| self.animate(crate::ui::id("bg-grow", key ^ i as u32), if !connected && self.held_id(crate::ui::id("bg", key ^ i as u32)) { 1.0 } else { 0.0 }, Motion::SPATIAL_FAST)).collect();
+        let mut widths = base.clone();
+        for i in 0..n {
+            let extra = 0.15 * base[i] * grow[i];
+            widths[i] += extra;
+            let nb = (i > 0) as usize + (i + 1 < n) as usize;
+            if nb > 0 {
+                if i > 0 {
+                    widths[i - 1] -= extra / nb as f32;
+                }
+                if i + 1 < n {
+                    widths[i + 1] -= extra / nb as f32;
+                }
+            }
+        }
+        let mut clicked = None;
+        let mut cx = x;
+        for (i, it) in items.iter().enumerate() {
+            let r = Rect::new(cx, y, widths[i], sp.height);
+            cx += widths[i] + gap;
+            let rid = crate::ui::id("bg", key ^ i as u32);
+            let resp = self.interact(rid, r);
+            if resp.hovered {
+                self.set_cursor(Cursor::Pointer);
+            }
+            let sel = selected == Some(i);
+            let (bg, ink, _) = variant_colors(ButtonVariant::Tonal, Some(sel), &pal);
+            // corners: outer ones are the square shape, inner ones small (extra small while
+            // pressed); a selected item is square all round
+            let outer = r.h / 2.0;
+            let inner = if sel || !connected { outer } else if resp.held { shape::EXTRA_SMALL } else { shape::SMALL };
+            let radii = if connected && !sel {
+                [if i == 0 { outer } else { inner }, if i + 1 == n { outer } else { inner }, if i + 1 == n { outer } else { inner }, if i == 0 { outer } else { inner }]
+            } else {
+                let rr = if resp.held { sp.pressed } else { outer };
+                [rr; 4]
+            };
+            self.p.fill_rounded_rect4(r, radii, bg);
+            self.state_layer(&resp, r, radii[0], ink);
+            let tw = if it.label.is_empty() { 0.0 } else { self.tx.measure(it.label, &ts) };
+            let ic = if it.icon.is_some() { sp.icon + if tw > 0.0 { sp.gap } else { 0.0 } } else { 0.0 };
+            let mut x0 = r.x + (r.w - tw - ic) / 2.0;
+            if let Some(i) = it.icon {
+                self.icon_sized(Rect::new(x0, r.y, sp.icon, r.h), i, sp.icon, ink, false);
+                x0 += ic;
+            }
+            if tw > 0.0 {
+                let b = self.tx.baseline_in(r.y, r.h, &ts);
+                let st = if sel { sp.label.emphasized().s } else { ts };
+                self.tx.draw(self.p, it.label, x0, b, &st, ink);
+            }
+            if resp.clicked {
+                clicked = Some(i);
+            }
+        }
+        (clicked, total)
+    }
+}
+
+// ---- tabs ----------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TabKind {
+    Primary,
+    Secondary,
+}
+
+pub struct Tab<'a> {
+    pub label: &'a str,
+    pub icon: Option<Icon>,
+}
+
+impl<'a> Tab<'a> {
+    pub fn new(label: &'a str) -> Tab<'a> {
+        Tab { label, icon: None }
+    }
+    pub fn icon(mut self, i: Icon) -> Self {
+        self.icon = Some(i);
+        self
+    }
+}
+
+impl Ui<'_, '_> {
+    /// One tab cell: state layer (a square over the whole cell) and label, active in `primary`
+    /// (primary tabs) or `on-surface` (secondary). The sliding indicator is `tab_indicator`.
+    pub fn tab_cell(&mut self, id: Id, r: Rect, tab: &Tab, selected: bool, kind: TabKind) -> Response {
+        let pal = self.pal;
+        let resp = self.interact(id, r);
+        if resp.hovered {
+            self.set_cursor(Cursor::Pointer);
+        }
+        let active = if kind == TabKind::Primary { pal.primary } else { pal.on_surface };
+        let t = self.state_layer(&resp, r, shape::NONE, if selected { active } else { pal.on_surface });
+        let ink = if selected { active } else { pal.on_surface_variant.lerp(pal.on_surface, t.min(1.0)) };
+        let ts = ty::TITLE_SMALL.s;
+        let tw = self.tx.measure(tab.label, &ts);
+        match tab.icon {
+            Some(ic) if r.h >= 64.0 => {
+                // icon above the label
+                self.icon_sized(Rect::new(r.x, r.y + 10.0, r.w, 24.0), ic, 24.0, ink, false);
+                self.text(Rect::new(r.x, r.y + 36.0, r.w, 20.0), tab.label, &ts, ink, Align::Center);
+            }
+            Some(ic) => {
+                let x0 = r.x + (r.w - tw - 32.0) / 2.0;
+                self.icon_sized(Rect::new(x0, r.y, 24.0, r.h), ic, 24.0, ink, false);
+                self.text(Rect::new(x0 + 32.0, r.y, tw + 4.0, r.h), tab.label, &ts, ink, Align::Left);
+            }
+            None => {
+                self.text(Rect::new(r.x + 12.0, r.y, (r.w - 24.0).max(0.0), r.h), tab.label, &ts, ink, Align::Center);
+            }
+        }
+        resp
+    }
+
+    /// The animated indicator under the selected tab. `cell` is the tab's rectangle, `label_w`
+    /// the label width (primary indicators are as wide as the label).
+    pub fn tab_indicator(&mut self, key: u32, cell: Rect, label_w: f32, kind: TabKind) {
+        let pal = self.pal;
+        let (x, w) = match kind {
+            TabKind::Primary => (cell.x + (cell.w - label_w) / 2.0, label_w),
+            TabKind::Secondary => (cell.x, cell.w),
+        };
+        let ix = self.animate(crate::ui::id("tab-ind-x", key), x, Motion::SPATIAL_DEFAULT);
+        let iw = self.animate(crate::ui::id("tab-ind-w", key), w, Motion::SPATIAL_DEFAULT).max(0.0);
+        match kind {
+            TabKind::Primary => self.p.fill_rounded_rect4(Rect::new(ix, cell.bottom() - 3.0, iw, 3.0), [3.0, 3.0, 0.0, 0.0], pal.primary),
+            TabKind::Secondary => self.p.fill_rect(Rect::new(ix, cell.bottom() - 2.0, iw, 2.0), pal.primary),
+        }
+    }
+
+    /// A tab row in `r` (cells of content width plus 32), a divider under it and the sliding
+    /// indicator. Returns the clicked tab.
+    pub fn tabs(&mut self, key: u32, r: Rect, kind: TabKind, tabs: &[Tab], selected: usize) -> Option<usize> {
+        let pal = self.pal;
+        self.p.hline(r.x, r.right(), r.bottom() - 1.0, pal.outline_variant);
+        let ts = ty::TITLE_SMALL.s;
+        let mut clicked = None;
+        let mut x = r.x;
+        let mut cur = None;
+        for (i, t) in tabs.iter().enumerate() {
+            let tw = self.tx.measure(t.label, &ts);
+            let w = tw + if t.icon.is_some() && r.h < 64.0 { 32.0 } else { 0.0 } + 32.0;
+            let cell = Rect::new(x, r.y, w, r.h);
+            x += w;
+            if i == selected {
+                cur = Some((cell, tw));
+            }
+            if self.tab_cell(crate::ui::id("tab", key ^ (i as u32) << 8), cell, t, i == selected, kind).clicked {
+                clicked = Some(i);
+            }
+        }
+        if let Some((cell, tw)) = cur {
+            self.tab_indicator(key, cell, tw, kind);
+        }
+        clicked
+    }
+}
+
+// ---- search bar ----------------------------------------------------------------------------
+
+impl Ui<'_, '_> {
+    /// An M3 search bar filling `r` (56 high by the spec; 40 fits a top bar): container
+    /// `surface-container-high`, leading search icon, `f.placeholder` as the hint, a clear button
+    /// once there is text. The shape is the large square (the spec's full shape is a pill).
+    pub fn search_bar(&mut self, id: Id, r: Rect, f: &mut TextField) -> FieldAction {
+        let pal = self.pal;
+        let big = r.h >= 56.0;
+        let rad = r.h / 2.0;
+        let (lead, glyph) = if big { (16.0, 24.0) } else { (12.0, 20.0) };
+        self.p.fill_rounded_rect(r, rad, pal.surface_container_high);
+        let hov = self.hovered(id);
+        if hov && !self.is_focused(id) {
+            self.p.fill_rounded_rect(r, rad, pal.on_surface.fade(state::HOVER));
+        }
+        let pad = lead + glyph + if big { 16.0 } else { 8.0 };
+        let style = FieldStyle {
+            text: ty::BODY_LARGE.s,
+            color: pal.on_surface,
+            placeholder: pal.on_surface_variant,
+            selection: pal.primary.fade(0.38),
+            caret: pal.primary,
+            bg: Color::TRANSPARENT,
+            border: Color::TRANSPARENT,
+            border_focus: Color::TRANSPARENT,
+            radius: rad,
+            pad,
+        };
+        let mut act = self.text_field(id, r, f, &style);
+        if self.is_focused(id) {
+            self.p.stroke_rounded_rect_w(r, rad, 2.0, pal.primary);
+        }
+        self.icon_sized(Rect::new(r.x + lead, r.y, glyph, r.h), Icon::Search, glyph, pal.on_surface, false);
+        if !f.text().is_empty() {
+            let b = Rect::new(r.right() - 4.0 - 32.0, r.y + (r.h - 32.0) / 2.0, 32.0, 32.0);
+            if IconButton::new(crate::ui::id("sb-clear", id), Icon::Close).size(ButtonSize::XS).show(self, b).clicked {
+                f.clear();
+                self.set_focus(Some(id));
+                act = FieldAction::Changed;
+            }
+        }
+        act
+    }
+}
+
+// ---- chips ---------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ChipKind {
+    Assist,
+    Filter,
+    Input,
+    Suggestion,
+}
+
+/// What a chip reports: the chip itself, or (input chips) its trailing remove icon.
+#[derive(Clone, Copy, Default)]
+pub struct ChipResponse {
+    pub chip: Response,
+    pub trailing: bool,
+}
+
+pub struct Chip<'a> {
+    id: Id,
+    label: &'a str,
+    kind: ChipKind,
+    icon: Option<Icon>,
+    selected: bool,
+    elevated: bool,
+    enabled: bool,
+}
+
+impl<'a> Chip<'a> {
+    pub fn new(id: Id, label: &'a str, kind: ChipKind) -> Chip<'a> {
+        Chip { id, label, kind, icon: None, selected: false, elevated: false, enabled: true }
+    }
+    pub fn icon(mut self, i: Icon) -> Self {
+        self.icon = Some(i);
+        self
+    }
+    pub fn selected(mut self, s: bool) -> Self {
+        self.selected = s;
+        self
+    }
+    pub fn elevated(mut self, e: bool) -> Self {
+        self.elevated = e;
+        self
+    }
+    pub fn enabled(mut self, e: bool) -> Self {
+        self.enabled = e;
+        self
+    }
+    fn leading(&self) -> Option<Icon> {
+        if self.kind == ChipKind::Filter && self.selected { Some(Icon::Check) } else { self.icon }
+    }
+    fn trailing_icon(&self) -> bool {
+        self.kind == ChipKind::Input
+    }
+    /// Width: 8 or 16 leading, 16 icon + 8 gap, label, trailing 16 or (with icon) 8.
+    pub fn width(&self, ui: &mut Ui) -> f32 {
+        let tw = ui.tx.measure(self.label, &ty::LABEL_LARGE.s);
+        let lead = if self.leading().is_some() { 8.0 + 16.0 + 8.0 } else { 16.0 };
+        let trail = if self.trailing_icon() { 8.0 + 16.0 + 8.0 } else { 16.0 };
+        lead + tw + trail
+    }
+    pub fn show_at(self, ui: &mut Ui, x: f32, y: f32) -> ChipResponse {
+        let w = self.width(ui);
+        self.show(ui, Rect::new(x, y, w, 32.0))
+    }
+    pub fn show(self, ui: &mut Ui, r: Rect) -> ChipResponse {
+        let pal = ui.pal;
+        let resp = if self.enabled { ui.interact(self.id, r) } else { Response { id: self.id, rect: r, ..Default::default() } };
+        if resp.hovered && self.enabled {
+            ui.set_cursor(Cursor::Pointer);
+        }
+        let selected = self.selected && matches!(self.kind, ChipKind::Filter | ChipKind::Input);
+        let (bg, outline) = if selected {
+            (pal.secondary_container, None)
+        } else if self.elevated {
+            (pal.surface_container_low, None)
+        } else {
+            (Color::TRANSPARENT, Some(pal.outline_variant))
+        };
+        let label_c = match (self.kind, selected) {
+            (_, true) => pal.on_secondary_container,
+            (ChipKind::Assist, _) => pal.on_surface,
+            _ => pal.on_surface_variant,
+        };
+        let icon_c = if selected { pal.on_secondary_container } else if self.kind == ChipKind::Input { pal.on_surface_variant } else { pal.primary };
+        let off = |c: Color| if self.enabled { c } else { pal.on_surface.fade(state::DISABLED_CONTENT) };
+        let rad = shape::SMALL;
+        if bg.alpha() > 0 {
+            ui.p.fill_rounded_rect(r, rad, if self.enabled { bg } else { pal.on_surface.fade(0.12) });
+        }
+        if let Some(o) = outline {
+            ui.p.stroke_rounded_rect(r, rad, if self.enabled { o } else { pal.on_surface.fade(0.12) });
+        }
+        if self.enabled {
+            ui.state_layer(&resp, r, rad, label_c);
+            ui.focus_ring(self.id, r, rad);
+        }
+        let ts = ty::LABEL_LARGE.s;
+        let mut x = r.x + if self.leading().is_some() { 8.0 } else { 16.0 };
+        if let Some(ic) = self.leading() {
+            ui.icon_sized(Rect::new(x, r.y, 16.0, r.h), ic, 16.0, off(icon_c), false);
+            x += 24.0;
+        }
+        let tw = ui.tx.measure(self.label, &ts);
+        let b = ui.tx.baseline_in(r.y, r.h, &ts);
+        ui.tx.draw(ui.p, self.label, x, b, &ts, off(label_c));
+        let mut trailing = false;
+        if self.trailing_icon() {
+            let t = Rect::new(x + tw + 4.0, r.y, 24.0, r.h);
+            let tr = if self.enabled { ui.interact(crate::ui::id("chip-x", self.id), t) } else { Response::default() };
+            ui.icon_sized(t, Icon::Close, 16.0, off(label_c), false);
+            trailing = tr.clicked;
+        }
+        ChipResponse { chip: resp, trailing }
+    }
+}
+
+// ---- progress ------------------------------------------------------------------------------
+
+impl Ui<'_, '_> {
+    /// Linear progress at `(x, y)`, `w` wide. `value` is 0..1, or `None` for indeterminate.
+    /// `wavy` draws the active part as a wave (10 px high instead of 4). Track `secondary-container`,
+    /// indicator `primary`, a 4 px gap between them and a stop dot at the track's end.
+    pub fn linear_progress(&mut self, x: f32, y: f32, w: f32, value: Option<f32>, wavy: bool) {
+        let pal = self.pal;
+        let (th, h) = (4.0, if wavy { 10.0 } else { 4.0 });
+        let cy = y + h / 2.0;
+        let bar = |ui: &mut Ui, x0: f32, x1: f32, c: Color, wave: bool| {
+            if x1 - x0 < 0.5 {
+                return;
+            }
+            if wave {
+                let phase = ui.clock() * 6.0;
+                ui.p.stroke_wave(x0, x1, cy, 3.0, 40.0, -phase, th, c);
+            } else {
+                ui.p.fill_rounded_rect(Rect::new(x0, cy - th / 2.0, x1 - x0, th), 2.0, c);
+            }
+        };
+        match value {
+            Some(v) => {
+                let v = v.clamp(0.0, 1.0);
+                let split = x + w * v;
+                bar(self, x, (split - 4.0).max(x), pal.primary, wavy);
+                bar(self, split, x + w, pal.secondary_container, false);
+                if v < 1.0 && w > 16.0 {
+                    self.p.fill_rounded_rect(Rect::new(x + w - 6.0, cy - 2.0, 4.0, 4.0), 2.0, pal.primary);
+                }
+                if wavy {
+                    self.keep_animating();
+                }
+            }
+            None => {
+                self.p.fill_rounded_rect(Rect::new(x, cy - th / 2.0, w, th), 2.0, pal.secondary_container);
+                self.p.push_clip(Rect::new(x, y, w, h));
+                let ph = (self.clock() % 1.8) / 1.8;
+                let ease = |t: f32| t * t * (3.0 - 2.0 * t);
+                let head = ease(ph);
+                let tail = ease((ph - 0.2).clamp(0.0, 1.0) / 0.8);
+                let (x0, x1) = (x + w * (-0.1 + 1.2 * tail) - 0.0, x + w * (-0.1 + 1.2 * head).max(0.0));
+                bar(self, x0.max(x), x1.min(x + w), pal.primary, wavy);
+                self.p.pop_clip();
+                self.keep_animating();
+            }
+        }
+    }
+
+    /// Circular progress centred at `(cx, cy)`: 40 px (48 when `large`), 4 px thick.
+    pub fn circular_progress(&mut self, cx: f32, cy: f32, large: bool, value: Option<f32>) {
+        let pal = self.pal;
+        let size = if large { 48.0 } else { 40.0 };
+        let (r_out, th) = ((size - 4.0) / 2.0, 4.0);
+        let top = -std::f32::consts::FRAC_PI_2;
+        let tau = std::f32::consts::TAU;
+        let gap = 4.0 / (r_out - th / 2.0);
+        match value {
+            Some(v) => {
+                let v = v.clamp(0.0, 1.0);
+                let end = top + tau * v;
+                if v < 1.0 {
+                    self.p.fill_arc(cx, cy, r_out, th, end + gap, top + tau - gap * if v > 0.0 { 1.0 } else { 0.0 }, true, pal.secondary_container);
+                }
+                if v > 0.0 {
+                    self.p.fill_arc(cx, cy, r_out, th, top, end, true, pal.primary);
+                }
+            }
+            None => {
+                let t = self.clock();
+                let sweep = 0.6 + 4.0 * (0.5 + 0.5 * (t * tau / 1.4).sin());
+                let start = top + t * tau / 1.6;
+                self.p.fill_arc(cx, cy, r_out, th, start, start + sweep, true, pal.primary);
+                self.keep_animating();
+            }
+        }
+    }
+
+    /// The M3 Expressive loading indicator: a 38 px shape that morphs through rounded polygons
+    /// while turning. `contained` puts it on a 48 px `primary-container` square.
+    pub fn loading_indicator(&mut self, cx: f32, cy: f32, contained: bool) {
+        let pal = self.pal;
+        if contained {
+            self.p.fill_rounded_rect(Rect::new(cx - 24.0, cy - 24.0, 48.0, 48.0), 24.0, pal.primary_container);
+        }
+        let ink = if contained { pal.on_primary_container } else { pal.primary };
+        let t = self.clock();
+        let seq = t / 0.45;
+        let (k0, f) = (seq.floor() as i32, seq.fract());
+        let f = f * f * (3.0 - 2.0 * f);
+        let lobes = |k: i32| [3.0, 5.0, 4.0, 6.0, 7.0][k.rem_euclid(5) as usize];
+        let (a, b) = (lobes(k0), lobes(k0 + 1));
+        let rot = t * 2.4;
+        let n = 72;
+        let pts: Vec<(f32, f32)> = (0..n)
+            .map(|i| {
+                let th = std::f32::consts::TAU * i as f32 / n as f32;
+                let wob = (1.0 - f) * (a * (th + rot)).cos() + f * (b * (th + rot)).cos();
+                let rr = 15.5 * (1.0 + 0.13 * wob);
+                (cx + rr * th.cos(), cy + rr * th.sin())
+            })
+            .collect();
+        self.p.fill_polygon(&pts, ink);
+        self.keep_animating();
+    }
+}
+
+// ---- snackbar ------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SnackTone {
+    Normal,
+    Warn,
+    Error,
+}
+
+impl Ui<'_, '_> {
+    /// An M3 snackbar whose bottom-left corner is `(x, bottom)`: 48 high, `inverse-surface`,
+    /// at most `max_w` wide, with an optional action. It slides up and fades in the first frame
+    /// it is shown under `key`. Returns its top y and whether the action was clicked.
+    pub fn snackbar(&mut self, key: u32, x: f32, bottom: f32, text: &str, action: Option<&str>, tone: SnackTone, max_w: f32) -> (f32, bool) {
+        let pal = self.pal;
+        let (bg, ink, act_c) = match tone {
+            SnackTone::Normal => (pal.inverse_surface, pal.inverse_on_surface, pal.inverse_primary),
+            SnackTone::Warn => (pal.tertiary_container, pal.on_tertiary_container, pal.on_tertiary_container),
+            SnackTone::Error => (pal.error_container, pal.on_error_container, pal.on_error_container),
+        };
+        let ts = ty::BODY_MEDIUM.s;
+        let al = ty::LABEL_LARGE.s;
+        let aw = action.map(|a| self.tx.measure(a, &al) + 24.0).unwrap_or(0.0);
+        let tw = self.tx.measure(text, &ts);
+        let w = (16.0 + tw + 20.0 + aw).min(max_w);
+        let slide = self.animate_from(crate::ui::id("snack-y", key), 16.0, 0.0, Motion::SPATIAL_DEFAULT);
+        let a = self.animate_from(crate::ui::id("snack-a", key), 0.0, 1.0, Motion::EFFECTS_DEFAULT).clamp(0.0, 1.0);
+        let r = Rect::new(x, bottom - 48.0 + slide, w, 48.0);
+        self.p.fill_rounded_rect(r, shape::EXTRA_SMALL, bg.fade(a));
+        self.text(Rect::new(r.x + 16.0, r.y, (w - 32.0 - aw).max(0.0), 48.0), text, &ts, ink.fade(a), Align::Left);
+        let mut clicked = false;
+        if let Some(label) = action {
+            let ar = Rect::new(r.right() - aw - 4.0, r.y + 4.0, aw, 40.0);
+            let resp = self.interact(crate::ui::id("snack-act", key), ar);
+            if resp.hovered {
+                self.set_cursor(Cursor::Pointer);
+            }
+            self.state_layer(&resp, ar, shape::EXTRA_SMALL, act_c);
+            self.text(ar, label, &al, act_c.fade(a), Align::Center);
+            clicked = resp.clicked;
+        }
+        (r.y, clicked)
+    }
+}
+
+// ---- side sheet ----------------------------------------------------------------------------
+
+pub struct SheetFrame {
+    /// Below the 64 px header.
+    pub body: Rect,
+    /// The scrim or the close button was clicked.
+    pub close: bool,
+    pub panel: Rect,
+}
+
+impl Ui<'_, '_> {
+    /// A modal side sheet over `area`: scrim (32% black, faded in), a `surface-container-low`
+    /// panel `width` wide with rounded leading corners that slides in with the default spatial
+    /// spring, a 64 px header with `title` and a close button.
+    pub fn side_sheet(&mut self, key: u32, area: Rect, width: f32, title: &str) -> SheetFrame {
+        let pal = self.pal;
+        let backdrop = self.interact(crate::ui::id("sheet-scrim", key), area);
+        let t = self.animate_from(crate::ui::id("sheet-slide", key), 0.0, 1.0, Motion::SPATIAL_DEFAULT);
+        let a = self.animate_from(crate::ui::id("sheet-fade", key), 0.0, 1.0, Motion::EFFECTS_DEFAULT).clamp(0.0, 1.0);
+        self.p.fill_rect(area, pal.scrim.fade(state::SCRIM * a));
+        let w = width.min(area.w);
+        let panel = Rect::new(area.right() - w * t.clamp(0.0, 1.0001), area.y, w, area.h);
+        self.interact(crate::ui::id("sheet-panel", key), panel);
+        self.p.fill_rounded_rect4(panel, [shape::LARGE, 0.0, 0.0, shape::LARGE], pal.surface_container_low);
+        self.text(Rect::new(panel.x + 24.0, panel.y, panel.w - 24.0 - 64.0, 64.0), title, &ty::TITLE_LARGE.s, pal.on_surface, Align::Left);
+        let close = self.icon_button(crate::ui::id("sheet-close", key), Rect::new(panel.right() - 12.0 - 40.0, panel.y + 12.0, 40.0, 40.0), Icon::Close, false, true);
+        SheetFrame { body: Rect::new(panel.x, panel.y + 64.0, panel.w, (panel.h - 64.0).max(0.0)), close: backdrop.clicked || close.clicked, panel }
+    }
+}
+
+// ---- dialog --------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DialogResult {
+    Open,
+    Action(usize),
+    Dismissed,
+}
+
+pub struct DialogSpec<'a> {
+    pub icon: Option<Icon>,
+    pub title: &'a str,
+    pub body: &'a str,
+    pub actions: &'a [&'a str],
+}
+
+impl Ui<'_, '_> {
+    /// A basic M3 dialog centred in the window over a scrim: `surface-container-high`, 28 px
+    /// corners, 24 px padding, optional icon, headline, body and right-aligned text actions.
+    pub fn dialog(&mut self, key: u32, spec: &DialogSpec) -> DialogResult {
+        let pal = self.pal;
+        let (ww, wh) = self.size;
+        let area = Rect::new(0.0, 0.0, ww, wh);
+        let backdrop = self.interact(crate::ui::id("dialog-scrim", key), area);
+        let a = self.animate_from(crate::ui::id("dialog-a", key), 0.0, 1.0, Motion::EFFECTS_DEFAULT).clamp(0.0, 1.0);
+        let grow = self.animate_from(crate::ui::id("dialog-s", key), 0.92, 1.0, Motion::SPATIAL_DEFAULT);
+        self.p.fill_rect(area, pal.scrim.fade(state::SCRIM * a));
+        let w = (ww - 48.0).clamp(280.0, 312.0);
+        let (th, bs) = (ty::HEADLINE_SMALL, ty::BODY_MEDIUM);
+        let title_lines = self.tx.wrap(spec.title, w - 48.0, 3, &th.s).len().max(1);
+        let body_lines = if spec.body.is_empty() { 0 } else { self.tx.wrap(spec.body, w - 48.0, 10, &bs.s).len() };
+        let mut h = 24.0 + 24.0;
+        if spec.icon.is_some() {
+            h += 24.0 + 16.0;
+        }
+        h += title_lines as f32 * th.lh;
+        if body_lines > 0 {
+            h += 16.0 + body_lines as f32 * bs.lh;
+        }
+        h += 24.0 + 40.0;
+        let (cw, ch) = (w * grow, h * grow);
+        let r = Rect::new((ww - cw) / 2.0, (wh - ch) / 2.0, cw, ch);
+        self.interact(crate::ui::id("dialog-panel", key), r);
+        self.p.fill_rounded_rect(r, shape::EXTRA_LARGE, pal.surface_container_high.fade(a));
+        let mut y = r.y + 24.0;
+        let fade = |c: Color| c.fade(a);
+        if let Some(ic) = spec.icon {
+            self.icon_sized(Rect::new(r.x + (r.w - 24.0) / 2.0, y, 24.0, 24.0), ic, 24.0, fade(pal.secondary), false);
+            y += 24.0 + 16.0;
+        }
+        let al = if spec.icon.is_some() { Align::Center } else { Align::Left };
+        let tb = TextStyle { ..th.s };
+        for (i, line) in self.tx.wrap(spec.title, w - 48.0, 3, &th.s).into_iter().enumerate() {
+            self.text(Rect::new(r.x + 24.0, y + i as f32 * th.lh, r.w - 48.0, th.lh), &line, &tb, fade(pal.on_surface), al);
+        }
+        y += title_lines as f32 * th.lh;
+        if body_lines > 0 {
+            y += 16.0;
+            self.text_wrapped(Rect::new(r.x + 24.0, y, r.w - 48.0, body_lines as f32 * bs.lh), 10, bs.lh, spec.body, &bs.s, fade(pal.on_surface_variant));
+        }
+        let mut out = DialogResult::Open;
+        let mut x = r.right() - 24.0;
+        for (i, label) in spec.actions.iter().enumerate().rev() {
+            let b = crate::ui::Button::new(crate::ui::id("dialog-act", key ^ i as u32), label).variant(ButtonVariant::Text).size(ButtonSize::S);
+            let bw = b.width(self);
+            x -= bw;
+            if b.show(self, Rect::new(x, r.bottom() - 24.0 - 40.0, bw, 40.0)).clicked {
+                out = DialogResult::Action(i);
+            }
+            x -= 8.0;
+        }
+        if out == DialogResult::Open && (backdrop.clicked || self.key(Key::Escape, false, false)) {
+            out = DialogResult::Dismissed;
+        }
+        out
+    }
+}

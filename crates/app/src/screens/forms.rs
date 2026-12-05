@@ -8,7 +8,7 @@ use tana_core::engine::{Command, SyncStatus};
 use tana_core::model::{PlayerChoice, Settings, now};
 use tana_kit::ui::id;
 use tana_kit::widgets::Id;
-use tana_kit::{Align, Button, ButtonSize, ButtonVariant, Color, FieldAction, Icon, ListItem, Rect, Response, TextStyle, Trailing, Ui, Weight};
+use tana_kit::{Align, Button, ButtonSize, ButtonVariant, Color, FieldAction, FieldKind, FieldOpts, Icon, ListItem, Rect, Response, Trailing, Ui, ty};
 
 use super::{settings_app, settings_show};
 use crate::action::Action;
@@ -16,9 +16,11 @@ use crate::picker::Target;
 use crate::state::{AppState, ToastKind};
 use crate::theme::*;
 
-pub const SECTION: Ty = Ty { s: TextStyle::new(Weight::SemiBold, 16.0), lh: 24.0 };
+/// Section heading in a sheet or onboarding: M3 title-medium.
+pub const SECTION: Ty = ty::TITLE_MEDIUM;
 pub const FIELD_H: f32 = 56.0;
-pub const ROW_H: f32 = 48.0;
+/// One-line M3 list item.
+pub const ROW_H: f32 = 56.0;
 
 // ---- app state glue ------------------------------------------------------------------------
 
@@ -207,7 +209,7 @@ pub fn folder_row(ui: &mut Ui, n: u32, r: Rect, path: &Path, missing: bool) -> b
 }
 
 pub fn folder_row_h(missing: bool) -> f32 {
-    if missing { 64.0 } else { 48.0 }
+    if missing { 72.0 } else { 56.0 }
 }
 
 /// A button of the given M3 variant at `(x, y)`, size S; returns the response and the x after it.
@@ -245,13 +247,15 @@ pub fn manual_path(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, target
     if st.picker.manual.as_ref() != Some(target) {
         return y;
     }
-    let y = note(ui, x, y, w, "No file dialog found on this system. Type the path instead.", TEXT_3) + 22.0;
+    let y = note(ui, x, y, w, "No file dialog found on this system. Type the path instead.", TEXT_3) + 16.0;
     let fid = id("manual-path", 0);
     let add = Button::new(id("manual-add", 0), "Add").variant(ButtonVariant::Filled).size(ButtonSize::M);
     let aw = add.width(ui);
     let fr = Rect::new(x, y, w - aw - 8.0, FIELD_H);
     let mut submit = false;
-    match ui.labeled_field(fid, fr, if target.is_folder() { "Folder path" } else { "Program path" }, st.picker.manual_field(), None) {
+    let ground = if in_sheet { SURFACE_CONTAINER_LOW } else { SURFACE };
+    let opts = FieldOpts::new(FieldKind::Outlined, if target.is_folder() { "Folder path" } else { "Program path" }).ground(ground);
+    match ui.text_field_m3(fid, fr, st.picker.manual_field(), &opts) {
         FieldAction::Submit => submit = true,
         FieldAction::Escape if in_sheet => out.push(Action::CloseSheet),
         _ => {}

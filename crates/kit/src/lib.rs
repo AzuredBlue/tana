@@ -4,22 +4,29 @@
 //! `App::paint`, registers hit rectangles while painting, and asks for a redraw when state
 //! changes. Nothing runs (no timers, no polling) while idle.
 
+// Style lints of the older kit code (long painter signatures, nested ifs in the text engine).
+#![allow(clippy::too_many_arguments, clippy::collapsible_if, clippy::chunks_exact_to_as_chunks, clippy::large_enum_variant, clippy::int_plus_one, clippy::let_and_return)]
+
 pub mod app;
 pub mod clipboard;
+pub mod components;
 pub mod icons;
 pub mod image;
+pub mod m3;
 pub mod paint;
 pub mod png;
 pub mod text;
-pub mod m3;
+pub mod tokens;
 pub mod ui;
 pub mod widgets;
 
 pub use app::{App, Cursor, Cx, Event, ImeEvent, Key, KeyEvent, Mods, MouseButton, Proxy, WindowOpts, run};
+pub use components::{Chip, ChipKind, ChipResponse, DialogResult, DialogSpec, GroupItem, IconButton, IconVariant, IconWidth, SheetFrame, SnackTone, Tab, TabKind};
 pub use icons::{Icon, Mask, icon};
 pub use image::{Image, ImageCache, Source};
-pub use m3::{ListItem, ListResponse, Trailing};
+pub use m3::{FieldKind, FieldOpts, ListItem, ListResponse, Trailing};
 pub use paint::{Color, Painter, Rect, resize_cover};
 pub use text::{Text, TextStyle, Weight};
-pub use ui::{Align, Button, ButtonSize, ButtonStyle, ButtonVariant, Flow, Grid, HScroll, MenuItem, MenuResult, Motion, Palette, Response, Ui, UiState};
+pub use tokens::{Palette, Ty, shape, state, ty};
+pub use ui::{Align, Button, ButtonSize, ButtonStyle, ButtonVariant, Flow, Grid, HScroll, MenuItem, MenuResult, Motion, Response, Ui, UiState};
 pub use widgets::{FieldAction, FieldStyle, Hits, Id, Scroll, TextField, Tooltip, TooltipStyle};

@@ -3,7 +3,7 @@
 
 use tana_core::model::{AfterPlay, PlayerChoice, Settings, TitleLanguage, now};
 use tana_kit::ui::id;
-use tana_kit::{Align, ButtonVariant, FieldAction, Icon, ListItem, Rect, Scroll, TextField, Trailing, Ui};
+use tana_kit::{Align, ButtonSize, ButtonVariant, FieldAction, GroupItem, Icon, ListItem, Rect, Scroll, TextField, Trailing, Ui};
 
 use super::forms::{self, FIELD_H, ROW_H};
 use super::sheet_frame;
@@ -85,7 +85,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
 
         // ---- AniList
         y = forms::section(ui, x, y, w, "AniList", Some("Required. tana matches your folders with your list by this name. Nothing is written to your account."));
-        y += 22.0;
+        y += 12.0;
         let (status, tone) = forms::status_line(st);
         let error = (tone == forms::Tone::Error).then_some(status.as_str());
         let fr = Rect::new(x, y, w, FIELD_H);
@@ -120,7 +120,12 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             None if st.status.syncing => "Syncing\u{2026}".to_string(),
             None => "Not synced yet".to_string(),
         };
-        ui.text(Rect::new(nx + 4.0, y, (x + w - nx - 4.0).max(0.0), 40.0), &last, &HINT.s, TEXT_3, Align::Left);
+        let mut tx = nx + 4.0;
+        if st.status.syncing {
+            ui.circular_progress(tx + 20.0, y + 20.0, false, None);
+            tx += 44.0;
+        }
+        ui.text(Rect::new(tx, y, (x + w - tx).max(0.0), 40.0), &last, &HINT.s, TEXT_3, Align::Left);
         y += 40.0 + 28.0;
 
         // ---- player
@@ -175,14 +180,16 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
 
         // ---- titles
         y = forms::section(ui, x, y, w, "Titles", None);
-        for (n, (label, lang)) in [("English", TitleLanguage::English), ("Romaji", TitleLanguage::Romaji)].into_iter().enumerate() {
-            if forms::choice(ui, id("sa-title", n as u32), Rect::new(x, y, w, ROW_H), label, settings.title_language == lang) {
-                let mut s: Settings = settings.clone();
-                s.title_language = lang;
-                out.push(Action::SetSettings(Box::new(s)));
-            }
-            y += ROW_H + 4.0;
+        // a connected button group: one toggle button per language
+        let langs = [("English", TitleLanguage::English), ("Romaji", TitleLanguage::Romaji)];
+        let items: Vec<GroupItem> = langs.iter().map(|(l, _)| GroupItem::new(l)).collect();
+        let current = langs.iter().position(|(_, l)| *l == settings.title_language);
+        if let (Some(i), _) = ui.button_group(0x7469_746C, x, y, ButtonSize::S, true, &items, current) {
+            let mut s: Settings = settings.clone();
+            s.title_language = langs[i].1;
+            out.push(Action::SetSettings(Box::new(s)));
         }
+        y += 40.0;
         y + 32.0 - y0
     });
 

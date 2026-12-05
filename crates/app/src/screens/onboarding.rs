@@ -4,7 +4,7 @@
 use tana_core::engine::{Command, SyncStatus};
 use tana_core::model::Settings;
 use tana_kit::ui::id;
-use tana_kit::{Align, ButtonVariant, FieldAction, Icon, Rect, TextField, Ui};
+use tana_kit::{Align, ButtonVariant, FieldAction, FieldKind, FieldOpts, Icon, Rect, TextField, Ui};
 
 use super::forms::{self, FIELD_H};
 use crate::action::Action;
@@ -81,7 +81,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         let dirs = st.settings.library_dirs.clone();
         if dirs.is_empty() {
             let r = Rect::new(x, y, w, 96.0);
-            ui.p.stroke_rounded_rect(r, 12.0, LINE_FIELD);
+            ui.p.stroke_rounded_rect(r, 12.0, OUTLINE_VARIANT);
             ui.text(r, "No folders yet", &BODY.s, TEXT_3, Align::Center);
             y += 96.0 + 16.0;
         }
@@ -112,7 +112,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         y += 40.0 + 16.0;
         forms::manual_path(ui, st, out, &Target::Library, x, y, w, false);
     } else {
-        y += 22.0;
+        y += 12.0;
         let saved = st.settings.anilist_user.clone();
         let typed = field.text().trim().to_string();
         let checking = st.onboarding.waiting.is_some();
@@ -120,12 +120,16 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         let shown_for_this_name = !saved.is_empty() && saved == typed;
         let error = (shown_for_this_name && tone == forms::Tone::Error).then_some(status.as_str());
         let mut finish = false;
-        match ui.labeled_field(id("ob-user", 0), Rect::new(x, y, w, FIELD_H), "AniList username", &mut field, error) {
-            FieldAction::Submit => finish = true,
-            FieldAction::Changed => {}
-            _ => {}
+        let opts = FieldOpts::new(FieldKind::Outlined, "AniList username").error(error).ground(SURFACE);
+        if ui.text_field_m3(id("ob-user", 0), Rect::new(x, y, w, FIELD_H), &mut field, &opts) == FieldAction::Submit {
+            finish = true;
         }
         y += FIELD_H + if error.is_some() { 26.0 } else { 8.0 };
+        if checking {
+            // the check is under way: an indeterminate bar under the field
+            ui.linear_progress(x, y - 4.0, w, None, false);
+            y += 8.0;
+        }
         if error.is_none() {
             let line = if checking {
                 "Checking your list\u{2026}".to_string()

@@ -234,9 +234,10 @@ impl<'a> Painter<'a> {
         let p = self.phys(r);
         let opaque = c.is_opaque();
         let col = c.0;
+        let s = self.scale;
         self.rrect_rows(
             p,
-            radii,
+            radii.map(|v| v * s),
             |s, _, _| {
                 if opaque {
                     s.fill(col)
@@ -300,8 +301,18 @@ impl<'a> Painter<'a> {
 
     /// 1 px (logical) anti-aliased rounded border drawn inside `r`.
     pub fn stroke_rounded_rect(&mut self, r: Rect, radius: f32, c: Color) {
-        let p = self.phys(r);
         let bw = self.line_px() as f32;
+        self.stroke_rrect(r, radius, bw, c);
+    }
+
+    /// Anti-aliased rounded border `width` logical px wide, drawn inside `r`.
+    pub fn stroke_rounded_rect_w(&mut self, r: Rect, radius: f32, width: f32, c: Color) {
+        let bw = (width * self.scale).round().max(1.0);
+        self.stroke_rrect(r, radius, bw, c);
+    }
+
+    fn stroke_rrect(&mut self, r: Rect, radius: f32, bw: f32, c: Color) {
+        let p = self.phys(r);
         let (w, h) = ((p.x1 - p.x0) as f32, (p.y1 - p.y0) as f32);
         if w < 1.0 || h < 1.0 {
             return;
@@ -334,6 +345,131 @@ impl<'a> Painter<'a> {
                 }
                 x += 1;
             }
+        }
+    }
+
+    // ---- polygons and waves ---------------------------------------------------------------
+
+    #[inline]
+    fn blend(&mut self, x: i32, y: i32, c: Color, cov: f32) {
+        if x < self.clip.x0 || x >= self.clip.x1 || y < self.clip.y0 || y >= self.clip.y1 {
+            return;
+        }
+        let a = (cov.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        if a > 0 {
+            let d = &mut self.buf[y as usize * self.w + x as usize];
+            *d = over(*d, mul255(c.0, a));
+        }
+    }
+
+    /// Fills a simple polygon (logical px, any winding) with 4 vertical samples per pixel row and
+    /// exact horizontal coverage.
+    pub fn fill_polygon(&mut self, pts: &[(f32, f32)], c: Color) {
+        const SUB: usize = 4;
+        let n = pts.len();
+        if n < 3 || c.alpha() == 0 {
+            return;
+        }
+        let s = self.scale;
+        let (mut ymin, mut ymax, mut xmin, mut xmax) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+        for &(x, y) in pts {
+            ymin = ymin.min(y);
+            ymax = ymax.max(y);
+            xmin = xmin.min(x);
+            xmax = xmax.max(x);
+        }
+        let y0 = ((ymin * s).floor() as i32).max(self.clip.y0);
+        let y1 = ((ymax * s).ceil() as i32).min(self.clip.y1);
+        let x0 = ((xmin * s).floor() as i32).max(self.clip.x0);
+        let x1 = ((xmax * s).ceil() as i32).min(self.clip.x1);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let mut cov = vec![0f32; (x1 - x0) as usize];
+        let mut xs: Vec<f32> = Vec::with_capacity(8);
+        for y in y0..y1 {
+            cov.fill(0.0);
+            for sy in 0..SUB {
+                let yy = (y as f32 + (sy as f32 + 0.5) / SUB as f32) / s;
+                xs.clear();
+                for i in 0..n {
+                    let (ax, ay) = pts[i];
+                    let (bx, by) = pts[(i + 1) % n];
+                    if (ay <= yy && by > yy) || (by <= yy && ay > yy) {
+                        xs.push(ax + (yy - ay) / (by - ay) * (bx - ax));
+                    }
+                }
+                xs.sort_by(|a, b| a.total_cmp(b));
+                for pair in xs.chunks_exact(2) {
+                    let (a, b) = (pair[0] * s, pair[1] * s);
+                    let ia = (a.floor() as i32).max(x0);
+                    let ib = (b.ceil() as i32).min(x1);
+                    for px in ia..ib {
+                        let l = a.max(px as f32);
+                        let r = b.min(px as f32 + 1.0);
+                        if r > l {
+                            cov[(px - x0) as usize] += (r - l) / SUB as f32;
+                        }
+                    }
+                }
+            }
+            for (i, &k) in cov.iter().enumerate() {
+                if k > 0.0 {
+                    self.blend(x0 + i as i32, y, c, k);
+                }
+            }
+        }
+    }
+
+    /// A ring segment of `thickness` around `(cx, cy)`: outer radius `r_out`, angles in radians
+    /// from the +x axis, increasing clockwise on screen. `round` adds round caps.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_arc(&mut self, cx: f32, cy: f32, r_out: f32, thickness: f32, a0: f32, a1: f32, round: bool, c: Color) {
+        let (a0, a1) = if a1 < a0 { (a1, a0) } else { (a0, a1) };
+        let r_in = (r_out - thickness).max(0.0);
+        let steps = (((a1 - a0) * r_out / 1.5).ceil() as usize).clamp(2, 240);
+        let mut pts = Vec::with_capacity(steps * 2 + 2);
+        for i in 0..=steps {
+            let a = a0 + (a1 - a0) * i as f32 / steps as f32;
+            pts.push((cx + r_out * a.cos(), cy + r_out * a.sin()));
+        }
+        for i in (0..=steps).rev() {
+            let a = a0 + (a1 - a0) * i as f32 / steps as f32;
+            pts.push((cx + r_in * a.cos(), cy + r_in * a.sin()));
+        }
+        self.fill_polygon(&pts, c);
+        if round {
+            let rm = (r_out + r_in) / 2.0;
+            for a in [a0, a1] {
+                let (x, y) = (cx + rm * a.cos(), cy + rm * a.sin());
+                self.fill_rounded_rect(Rect::new(x - thickness / 2.0, y - thickness / 2.0, thickness, thickness), thickness / 2.0, c);
+            }
+        }
+    }
+
+    /// A sine stroke from `x0` to `x1` (logical): centre line `yc`, amplitude `amp`, `wavelength`
+    /// and `phase` in radians, `thickness`. Round caps. A flat line when `amp` is 0.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stroke_wave(&mut self, x0: f32, x1: f32, yc: f32, amp: f32, wavelength: f32, phase: f32, thickness: f32, c: Color) {
+        if x1 <= x0 || c.alpha() == 0 {
+            return;
+        }
+        let s = self.scale;
+        let y_at = |x: f32| yc + amp * (std::f32::consts::TAU * x / wavelength + phase).sin();
+        let half = thickness * s / 2.0;
+        let (px0, px1) = (((x0 + thickness / 2.0) * s).floor() as i32, ((x1 - thickness / 2.0) * s).ceil() as i32);
+        for px in px0..px1 {
+            let x = (px as f32 + 0.5) / s;
+            let y = y_at(x) * s;
+            let (top, bot) = (y - half, y + half);
+            for py in (top.floor() as i32)..(bot.ceil() as i32) {
+                let cov = bot.min(py as f32 + 1.0) - top.max(py as f32);
+                self.blend(px, py, c, cov);
+            }
+        }
+        for x in [x0 + thickness / 2.0, x1 - thickness / 2.0] {
+            let y = y_at(x);
+            self.fill_rounded_rect(Rect::new(x - thickness / 2.0, y - thickness / 2.0, thickness, thickness), thickness / 2.0, c);
         }
     }
 

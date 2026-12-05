@@ -341,10 +341,10 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         && let Some(anchor) = menu_anchor
     {
         let items = [
-            MenuItem { label: "Mark all watched", icon: Some(Icon::CheckAll), enabled: !shelf.provisional },
-            MenuItem { label: "Reset progress", icon: Some(Icon::Reset), enabled: !shelf.provisional },
+            MenuItem::new("Mark all watched").icon(Icon::CheckAll).enabled(!shelf.provisional),
+            MenuItem::new("Reset progress").icon(Icon::Reset).enabled(!shelf.provisional),
         ];
-        match ui.menu("episodes-menu", anchor, 200.0, &items) {
+        match ui.menu("episodes-menu", anchor, 240.0, &items) {
             MenuResult::Open => {}
             MenuResult::Dismissed => st.show.menu = false,
             MenuResult::Chosen(i) => {
@@ -508,7 +508,7 @@ fn episodes(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, vi
     let pb = ui.tx.baseline_in(y, 40.0, &HINT.s);
     ui.tx.draw_middle_ellipsis(ui.p, &path, or.x - 16.0 - pw, pb, pw, &HINT.s, TEXT_3);
     y += 44.0;
-    ui.p.hline(GUTTER, w - GUTTER, y, LINE);
+    ui.p.hline(GUTTER, w - GUTTER, y, OUTLINE_VARIANT);
     y += 1.0;
 
     if pg.provisional {
@@ -641,7 +641,7 @@ fn episode_row(ui: &mut Ui, out: &mut Vec<Action>, pg: &Page, ep: &Episode, r: R
 
     // the checkbox sits on top of the row
     let watched = ep.number <= show.progress;
-    let cb = ui.checkbox(id("ep-check", n), Rect::new(r.x + 16.0, r.y + (r.h - 24.0) / 2.0, 24.0, 24.0), watched);
+    let cb = ui.checkbox(id("ep-check", n), Rect::new(r.x + 8.0, r.y + (r.h - 40.0) / 2.0, 40.0, 40.0), watched);
     if cb.clicked {
         out.push(Action::Engine(Command::SetProgress { key: key.clone(), episode: toggle_target(show.progress, n) }));
         out.push(Action::Toast(toggle_toast(show.progress, n), ToastKind::Info));
