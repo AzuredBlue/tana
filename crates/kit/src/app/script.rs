@@ -695,12 +695,11 @@ impl<A: App> Script<A> {
                 println!("{k} = {v}");
             }
             "rss" | "expect_rss" => {
-                let kb = std::fs::read_to_string("/proc/self/status")
-                    .ok()
-                    .and_then(|s| s.lines().find(|l| l.starts_with("VmRSS:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok()))
-                    .unwrap_or(0);
+                let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+                let field = |name: &str| status.lines().find(|l| l.starts_with(name)).and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok()).unwrap_or(0);
+                let kb = field("VmRSS:");
                 if cmd == "rss" {
-                    println!("rss = {:.1} MB", kb as f64 / 1024.0);
+                    println!("rss = {:.1} MB (peak {:.1} MB)", kb as f64 / 1024.0, field("VmHWM:") as f64 / 1024.0);
                 } else {
                     let max = num(0).unwrap_or(0.0) as f64;
                     self.check(cmd, (kb as f64 / 1024.0) <= max, || format!("rss {:.1} MB above {max}", kb as f64 / 1024.0));
