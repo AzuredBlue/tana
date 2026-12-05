@@ -9,8 +9,9 @@ expect_eq count:Non_seasonal 2
 expect_eq count:Movies 2
 # The nested folder Seasonal/Fall 2025/<show> still belongs to Seasonal.
 expect shows Kaiju No. 8
-# Offline: the sync failed, the shelf is still there.
-wait_for status Could not reach AniList 8000
+# The fixture cache is fresh: no sync is due, so nothing asked AniList and nothing failed.
+wait_for status last_synced: Some 8000
+wait_for status error: None 8000
 expect sheet none
 wait 500
 expect_pixel 5 5 0D1017 40

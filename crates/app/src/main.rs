@@ -49,7 +49,9 @@ impl App for Tana {
         match ev {
             Event::User(Msg::StartEngine) => {
                 let width = poster_width_for_card(theme::CARD_W, self.st.scale);
-                self.st.link.start(cx.proxy(), width, cx.scripted());
+                // TANA_OFFLINE=1: no AniList and no downloads in windowed runs too (measurements).
+                let offline = cx.scripted() || std::env::var_os("TANA_OFFLINE").is_some_and(|v| v == "1");
+                self.st.link.start(cx.proxy(), width, offline);
             }
             Event::User(Msg::Picked(target, outcome)) => {
                 action::apply(&mut self.st, cx, Action::Picked(target, outcome));
