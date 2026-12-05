@@ -19,7 +19,6 @@ strsim = "0.11"
 dirs = "6"
 notify = "8"
 log = "0.4"
-env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 anyhow = "1"
 regex-lite = "0.1"
 zune-jpeg = "0.5.15"
@@ -37,5 +36,58 @@ codegen-units = 1
 panic = "abort"
 opt-level = 3
 
+# Everything that is not on the paint path (network, TLS, JSON, windowing glue) is optimised for
+# size: same launch time and RSS, about 350 KB less. Keep tana-kit, tana-core, zune-* and the
+# font crates at opt-level 3.
+[profile.release.package.ureq]
+opt-level = "s"
+[profile.release.package.ureq-proto]
+opt-level = "s"
+[profile.release.package.rustls]
+opt-level = "s"
+[profile.release.package.rustls-webpki]
+opt-level = "s"
+[profile.release.package.rustls-pki-types]
+opt-level = "s"
+[profile.release.package.webpki-roots]
+opt-level = "s"
+[profile.release.package.ring]
+opt-level = "s"
+[profile.release.package.serde]
+opt-level = "s"
+[profile.release.package.serde_core]
+opt-level = "s"
+[profile.release.package.serde_json]
+opt-level = "s"
+[profile.release.package.http]
+opt-level = "s"
+[profile.release.package.httparse]
+opt-level = "s"
+[profile.release.package.base64]
+opt-level = "s"
+[profile.release.package.winit]
+opt-level = "s"
+[profile.release.package.wayland-client]
+opt-level = "s"
+[profile.release.package.wayland-backend]
+opt-level = "s"
+[profile.release.package.wayland-protocols]
+opt-level = "s"
+[profile.release.package.wayland-protocols-plasma]
+opt-level = "s"
+[profile.release.package.wayland-protocols-wlr]
+opt-level = "s"
+[profile.release.package.smithay-client-toolkit]
+opt-level = "s"
+[profile.release.package.x11rb]
+opt-level = "s"
+[profile.release.package.x11rb-protocol]
+opt-level = "s"
+[profile.release.package.notify]
+opt-level = "s"
+[profile.release.package.regex-lite]
+opt-level = "s"
+[profile.release.package.quick-xml]
+opt-level = "s"
 [profile.dev.package."*"]
 opt-level = 2
