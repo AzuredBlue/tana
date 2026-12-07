@@ -281,8 +281,17 @@ mod tests {
     }
 
     #[test]
-    fn retry_after_is_obeyed_and_capped() {
+    fn a_rate_limit_blocks_until_its_wait_passes() {
         let mut g = Governor::default();
+        let w = g.note_rate_limited(10.0, 10.0, &RateHeaders { retry_after: Some(2.0), ..Default::default() });
+        assert_eq!(w, 2.0);
+        // `post` sleeps this wait before retrying: acquiring sooner is refused outright.
+        assert_eq!(g.acquire(10.0).unwrap_err().seconds, 2.0);
+        assert!(g.acquire(12.0).is_ok());
+    }
+
+    #[test]
+    fn retry_after_is_obeyed_and_capped() {        let mut g = Governor::default();
         let w = g.note_rate_limited(0.0, 1000.0, &RateHeaders { retry_after: Some(40.0), ..Default::default() });
         assert_eq!(w, 40.0);
         assert_eq!(g.acquire(10.0).unwrap_err().seconds, 30.0);

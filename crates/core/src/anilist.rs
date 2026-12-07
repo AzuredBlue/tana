@@ -257,8 +257,13 @@ impl AniList {
             if status == 429 {
                 let seconds = gov.note_rate_limited(self.mono(), now() as f64, &headers);
                 drop(gov);
-                if !retried && seconds <= governor::MAX_PACING_WAIT {
+                if !retried
+                    && let Some(pause) = retry_pause(seconds)
+                {
+                    // The governor is blocked until the wait is over, so it must pass before the
+                    // retry: without this sleep the next turn is refused at once.
                     retried = true;
+                    std::thread::sleep(pause);
                     continue;
                 }
                 return Err(held_back(governor::Wait { seconds, cause: Cause::RateLimited }));
@@ -315,6 +320,12 @@ fn held_back(w: governor::Wait) -> AniListError {
         Cause::QuotaLow => AniListError::QuotaLow { retry_in },
         Cause::Pacing | Cause::Failing => AniListError::Paced { retry_in },
     }
+}
+
+/// How long a 429 makes the one retry wait: `None` when the wait is longer than the caller sleeps
+/// for (the engine then schedules the retry itself).
+fn retry_pause(seconds: f64) -> Option<Duration> {
+    (seconds <= governor::MAX_PACING_WAIT).then(|| Duration::from_secs_f64(seconds.max(0.0)))
 }
 
 /// Turns an HTTP answer into its `data`, or the right error.
@@ -546,6 +557,19 @@ mod tests {
         assert_eq!(parse_answer(400, other), Err(AniListError::Api("Validation error".into())));
         assert!(parse_answer(200, r#"{"data":{"Page":{"media":[]}}}"#).is_ok());
         assert!(matches!(parse_answer(502, "<html>"), Err(AniListError::Api(_))));
+    }
+
+    #[test]
+    fn a_short_rate_limit_is_waited_out_before_the_retry() {
+        assert_eq!(retry_pause(0.0), Some(Duration::ZERO));
+        assert_eq!(retry_pause(2.5), Some(Duration::from_secs_f64(2.5)));
+        assert_eq!(
+            retry_pause(governor::MAX_PACING_WAIT),
+            Some(Duration::from_secs_f64(governor::MAX_PACING_WAIT))
+        );
+        // Longer than the caller sleeps for: the engine schedules the retry instead.
+        assert_eq!(retry_pause(5.5), None);
+        assert_eq!(retry_pause(60.0), None);
     }
 
     #[test]
