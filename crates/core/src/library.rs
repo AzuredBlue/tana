@@ -615,14 +615,10 @@ fn goanime_order(a: &Show, b: &Show) -> Ordering {
         .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
 }
 
-/// The offset that makes a folder's episode numbers AniList's: when the show's length is known and
-/// the numbers count on from an earlier season ("- 25" for episode 1). `progress` is the episodes
-/// watched so far (merged local and AniList progress).
-fn auto_offset(numbers: &[u32], media: Option<&Media>, progress: u32) -> i32 {
-    let (Some(total), Some(&min), Some(&max)) = (media.and_then(|m| m.episodes), numbers.iter().min(), numbers.iter().max())
-    else {
-        return 0;
-    };
+/// The offset that makes episode numbers `min..=max` AniList's, for an entry of `total` episodes:
+/// non-zero when the numbers count on from an earlier season ("- 25" for episode 1). `progress` is
+/// the episodes watched so far (merged local and AniList progress).
+fn auto_offset(min: u32, max: u32, total: u32, progress: u32) -> i32 {
     if total == 0 || max <= total {
         return 0;
     }
@@ -637,58 +633,65 @@ fn auto_offset(numbers: &[u32], media: Option<&Media>, progress: u32) -> i32 {
     if min > total {
         return -(((min - 1) / total * total) as i32);
     }
-    // The run starts inside the season and spills past its end. Either the numbering continues
+    // A season that fits except for a file or two past the end ("10".."13" of 12, where 13 is an
+    // OVA) keeps its numbers.
+    if span * 2 <= total {
+        return 0;
+    }
+    // A long run starts inside the season and spills past its end. Either the numbering continues
     // from an earlier stage ("S06E04".."E12" of an 11 episode entry, the first numbers belonging
-    // to the earlier entry), or the watched episodes were deleted and the numbering is the
-    // entry's own plus a shift. The offset can be at most `total - max`, so the last file is at
-    // most the last episode. When the shelf knows the progress and the first file is the next
-    // unwatched episode, that is the offset.
+    // to the earlier entry: 1..9), or the watched episodes were deleted and the numbering is the
+    // entry's own plus a shift. The offset is at most `total - max` (the last file is at most the
+    // last episode). When the progress says the first file is the next unwatched episode, that is
+    // the offset; otherwise the tail reading wins.
     let (low, high) = (1 - min as i32, total as i32 - max as i32);
     let from_progress = progress as i32 + 1 - min as i32;
-    if progress > 0 && (low..=high).contains(&from_progress) {
-        return from_progress;
-    }
-    // Without that, a run over half the season is taken as its tail ("S06E04".."E12" of 11 is
-    // 1..9); a season that fits except for a file or two past the end ("10".."13" of 12, where 13
-    // is an OVA) keeps its numbers.
-    if span * 2 > total { low } else { 0 }
+    if progress > 0 && (low..=high).contains(&from_progress) { from_progress } else { low }
 }
 
-/// The offset of a folder: the user's, else the remembered one while every file still maps inside
-/// the entry, else a fresh `auto_offset`.
-fn resolve_offset(link: Option<&FolderLink>, numbers: &[u32], media: Option<&Media>, progress: u32) -> i32 {
+/// The offset of a folder and the range of episode numbers to remember for it. The user's offset
+/// wins. Otherwise the offset comes from every number ever seen in the folder plus the current
+/// ones, so deleting watched files never changes it and new files refine it. When that would put a
+/// current file outside the entry (a renumbered re-download), only the current numbers count and
+/// the old range is forgotten.
+fn resolve_offset(
+    link: Option<&FolderLink>,
+    numbers: &[u32],
+    media: Option<&Media>,
+    progress: u32,
+) -> (i32, Option<(u32, u32)>) {
+    let seen = link.and_then(|l| l.seen);
     if let Some(offset) = link.and_then(|l| l.offset) {
-        return offset;
+        return (offset, seen);
     }
-    if let Some(offset) = link.and_then(|l| l.auto_offset)
-        && remembered_fits(offset, numbers, media)
-    {
-        return offset;
-    }
-    auto_offset(numbers, media, progress)
-}
-
-/// Whether every number lands in `1..=total` with `offset` (an unknown length always fits).
-fn remembered_fits(offset: i32, numbers: &[u32], media: Option<&Media>) -> bool {
+    let (Some(&min), Some(&max)) = (numbers.iter().min(), numbers.iter().max()) else {
+        return (0, seen);
+    };
     let total = media.and_then(|m| m.episodes).filter(|&t| t > 0);
-    numbers.iter().all(|&n| {
-        let shifted = n as i64 + offset as i64;
-        shifted >= 1 && total.is_none_or(|t| shifted <= t as i64)
-    })
+    let wide = seen.map_or((min, max), |(lo, hi)| (lo.min(min), hi.max(max)));
+    let Some(total) = total else { return (0, Some(wide)) };
+    let offset = auto_offset(wide.0, wide.1, total, progress);
+    let fits = numbers.iter().all(|&n| (1..=total as i64).contains(&(n as i64 + offset as i64)));
+    if fits || wide == (min, max) {
+        (offset, Some(wide))
+    } else {
+        (auto_offset(min, max, total, progress), Some((min, max)))
+    }
 }
 
-/// Stores each automatic offset of the shelf in its folder's link, so later scans reuse it.
-/// Returns whether anything changed (nothing to save otherwise).
-pub fn remember_auto_offsets(shelf: &Shelf, user: &mut UserData) -> bool {
+/// Stores the range of episode numbers seen in each folder in its link, so later scans keep the
+/// evidence after files are deleted. Returns whether anything changed (nothing to save otherwise).
+pub fn remember_seen_episodes(shelf: &Shelf, user: &mut UserData) -> bool {
     let mut changed = false;
     for show in &shelf.shows {
         let (Some(folder), Some(media)) = (&show.folder, &show.media) else { continue };
-        if media.episodes.is_none_or(|t| t == 0) || episode_numbers(folder).is_empty() {
+        let Some(link) = user.links.get_mut(&link_key(&folder.path)) else { continue };
+        if link.offset.is_some() || link.media_id != Some(media.id) {
             continue;
         }
-        let Some(link) = user.links.get_mut(&link_key(&folder.path)) else { continue };
-        if link.offset.is_none() && link.media_id == Some(media.id) && link.auto_offset != Some(show.offset) {
-            link.auto_offset = Some(show.offset);
+        let (_, seen) = resolve_offset(Some(link), &episode_numbers(folder), Some(media), show.progress);
+        if seen != link.seen {
+            link.seen = seen;
             changed = true;
         }
     }
@@ -782,7 +785,7 @@ fn make_show(
         })
         .unwrap_or_default();
     let (progress, progress_source) = merge_progress(&key, entry, user);
-    let offset = resolve_offset(link, &numbered, media, progress);
+    let (offset, _) = resolve_offset(link, &numbered, media, progress);
 
     // A film, one-episode entry, or unmatched single-feature folder has its lone video file as
     // episode 1, unless that file is explicitly an OP/ED/PV/trailer/menu.
@@ -1719,36 +1722,117 @@ mod tests {
         assert_eq!(sbr_shelf(&run, 0, FolderLink::default()).0.offset, -3);
     }
 
+    /// One scan of a folder named `name` holding `files` (`{n}` in the pattern is the number),
+    /// linked to an entry of `total` episodes, with `progress` watched. The seen range is kept in
+    /// `user` between calls, like the engine does.
+    fn scan_step(user: &mut UserData, pattern: &str, id: i32, total: u32, numbers: &[u32], progress: u32) -> Show {
+        let names: Vec<(String, i64)> =
+            numbers.iter().map(|n| (pattern.replace("{n}", &format!("{n:02}")), *n as i64)).collect();
+        let refs: Vec<(&str, i64)> = names.iter().map(|(n, m)| (n.as_str(), *m)).collect();
+        let scan = folder("Show", &refs);
+        let mut m = media(id, "Show", None);
+        m.episodes = Some(total);
+        let cache = all_listed(vec![m]);
+        user.links.entry(link_key(&scan.path)).or_default().set_media(Some(id));
+        if progress > 0 {
+            set_progress(user, &ShowKey::Media(id), progress, 1);
+        }
+        let shelf = build_shelf(std::slice::from_ref(&scan), &cache, user, 0);
+        remember_seen_episodes(&shelf, user);
+        shelf.shows.into_iter().next().unwrap()
+    }
+
+    const SBR_PATTERN: &str = "JoJos.Bizarre.Adventure.S06E{n}.Title.1080p.NF.WEB-DL.DUAL.AAC2.0.H.264-VARYG.mkv";
+
     #[test]
-    fn a_remembered_offset_survives_deleting_files_and_is_dropped_when_they_stop_fitting() {
-        let remembered = FolderLink { auto_offset: Some(-1), ..Default::default() };
-        // E06..E12 alone would read as -5, but the remembered -1 still fits (5..11 of 11).
-        let (show, ..) = sbr_shelf(&[6, 7, 8, 9, 10, 11, 12], 0, remembered.clone());
+    fn deleting_watched_files_keeps_the_offset_and_the_next_episode() {
+        let mut user = UserData::default();
+        let all: Vec<u32> = (2..=12).collect();
+        assert_eq!(scan_step(&mut user, SBR_PATTERN, 1, 11, &all, 0).offset, -1);
+        // E02 and E03 watched and deleted.
+        let rest: Vec<u32> = (4..=12).collect();
+        let show = scan_step(&mut user, SBR_PATTERN, 1, 11, &rest, 2);
         assert_eq!(show.offset, -1);
-        // Deleting E04 and E05 from E04..E12 keeps it too.
-        assert_eq!(sbr_shelf(&(6..=12).collect::<Vec<_>>(), 4, remembered.clone()).0.offset, -1);
-        // A file that no longer maps inside 1..=11 forces a recompute.
-        let (show, ..) = sbr_shelf(&[4, 5, 13, 14], 0, remembered.clone());
-        assert_ne!(show.offset, -1);
-        // A manual offset always wins, and is not the remembered one.
-        let manual = FolderLink { offset: Some(-2), ..remembered };
-        let (show, ..) = sbr_shelf(&[4, 5], 0, manual);
-        assert_eq!((show.offset, show.offset_manual), (-2, true));
+        assert_eq!(show.next_episode, Some(3));
+        assert!(show.episodes.iter().find(|e| e.number == 3).unwrap().files[0].file_name.contains("S06E04"));
+        // Without progress the evidence alone keeps it.
+        let mut user = UserData::default();
+        scan_step(&mut user, SBR_PATTERN, 1, 11, &all, 0);
+        assert_eq!(scan_step(&mut user, SBR_PATTERN, 1, 11, &rest, 0).offset, -1);
     }
 
     #[test]
-    fn auto_offsets_are_remembered_once_and_changes_are_reported() {
+    fn the_first_guess_is_not_locked_in() {
+        let mut user = UserData::default();
         let run: Vec<u32> = (4..=12).collect();
-        let (show, mut user, scan, cache) = sbr_shelf(&run, 2, FolderLink::default());
+        assert_eq!(scan_step(&mut user, SBR_PATTERN, 1, 11, &run, 0).offset, -3);
+        // The evidence is the same; the progress now breaks the tie.
+        assert_eq!(scan_step(&mut user, SBR_PATTERN, 1, 11, &run, 2).offset, -1);
+    }
+
+    #[test]
+    fn absolute_numbering_of_an_airing_season_stays_put() {
+        let mut user = UserData::default();
+        let pattern = "[Group] Show - {n} [1080p].mkv";
+        assert_eq!(scan_step(&mut user, pattern, 7, 12, &[13, 14], 0).offset, -12);
+        let more: Vec<u32> = (13..=20).collect();
+        assert_eq!(scan_step(&mut user, pattern, 7, 12, &more, 0).offset, -12);
+        let rest: Vec<u32> = (17..=20).collect();
+        assert_eq!(scan_step(&mut user, pattern, 7, 12, &rest, 4).offset, -12);
+    }
+
+    #[test]
+    fn a_short_spill_keeps_its_numbers_whatever_the_progress() {
+        let mut user = UserData::default();
+        let show = scan_step(&mut user, "[Group] Show - {n} [1080p].mkv", 7, 12, &[10, 11, 12, 13], 8);
+        assert_eq!(show.offset, 0);
+    }
+
+    #[test]
+    fn a_renumbered_redownload_forgets_the_old_range() {
+        let mut user = UserData::default();
+        let pattern = "[Group] Show - {n} [1080p].mkv";
+        let old: Vec<u32> = (13..=24).collect();
+        assert_eq!(scan_step(&mut user, pattern, 7, 12, &old, 0).offset, -12);
+        let new: Vec<u32> = (1..=12).collect();
+        assert_eq!(scan_step(&mut user, pattern, 7, 12, &new, 0).offset, 0);
+        // Watching the first half and deleting it does not bring the old numbers back.
+        let rest: Vec<u32> = (7..=12).collect();
+        assert_eq!(scan_step(&mut user, pattern, 7, 12, &rest, 6).offset, 0);
+    }
+
+    #[test]
+    fn a_manual_offset_wins_and_the_seen_range_is_reported_once() {
+        let mut user = UserData::default();
+        let run: Vec<u32> = (4..=12).collect();
+        scan_step(&mut user, SBR_PATTERN, 1, 11, &run, 0);
+        let key = user.links.keys().next().unwrap().clone();
+        assert_eq!(user.links[&key].seen, Some((4, 12)));
+        // Same files again: nothing new to save.
+        let names: Vec<(String, i64)> =
+            run.iter().map(|n| (SBR_PATTERN.replace("{n}", &format!("{n:02}")), *n as i64)).collect();
+        let refs: Vec<(&str, i64)> = names.iter().map(|(n, m)| (n.as_str(), *m)).collect();
+        let scan = folder("Show", &refs);
+        let mut m = media(1, "Show", None);
+        m.episodes = Some(11);
+        let cache = all_listed(vec![m]);
         let shelf = build_shelf(std::slice::from_ref(&scan), &cache, &user, 0);
-        assert_eq!(show.offset, -1);
-        assert!(remember_auto_offsets(&shelf, &mut user));
-        assert_eq!(user.links[&link_key(&scan.path)].auto_offset, Some(-1));
-        // Nothing to save the second time.
-        assert!(!remember_auto_offsets(&shelf, &mut user));
-        // Relinking to another entry clears it.
-        user.links.get_mut(&link_key(&scan.path)).unwrap().set_media(Some(5));
-        assert_eq!(user.links[&link_key(&scan.path)].auto_offset, None);
+        assert!(!remember_seen_episodes(&shelf, &mut user));
+        // Fewer files do not shrink it, more widen it (and are reported).
+        scan_step(&mut user, SBR_PATTERN, 1, 11, &[8, 9], 0);
+        assert_eq!(user.links[&key].seen, Some((4, 12)));
+        let wider = [3u32, 4];
+        let more: Vec<(String, i64)> =
+            wider.iter().map(|n| (SBR_PATTERN.replace("{n}", &format!("{n:02}")), *n as i64)).collect();
+        let refs: Vec<(&str, i64)> = more.iter().map(|(n, m)| (n.as_str(), *m)).collect();
+        let shelf = build_shelf(&[folder("Show", &refs)], &cache, &user, 0);
+        assert!(remember_seen_episodes(&shelf, &mut user));
+        assert_eq!(user.links[&key].seen, Some((3, 12)));
+        // A manual offset wins, and relinking clears the range.
+        user.links.get_mut(&key).unwrap().offset = Some(-2);
+        assert_eq!(scan_step(&mut user, SBR_PATTERN, 1, 11, &[4, 5], 0).offset, -2);
+        user.links.get_mut(&key).unwrap().set_media(Some(5));
+        assert_eq!(user.links[&key].seen, None);
     }
 
     #[test]

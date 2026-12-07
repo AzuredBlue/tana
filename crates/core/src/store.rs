@@ -164,6 +164,17 @@ mod tests {
     }
 
     #[test]
+    fn a_link_with_the_old_remembered_offset_still_loads() {
+        let dir = TempDir::new();
+        let path = dir.0.join("user.json");
+        std::fs::write(&path, r#"{"links":{"/a/b":{"media_id":7,"manual":false,"offset":null,"auto_offset":-3}}}"#)
+            .unwrap();
+        let link = &load_user_from(&path).links["/a/b"];
+        assert_eq!((link.media_id, link.seen), (Some(7), None));
+        assert!(!dir.0.join("user.json.bad").exists());
+    }
+
+    #[test]
     fn user_round_trip() {
         let dir = TempDir::new();
         let path = dir.0.join("sub").join("user.json");

@@ -1442,7 +1442,7 @@ impl Engine {
     fn emit_shelf(&mut self) {
         let mut shelf = library::build_shelf(&self.scans, &self.cache, &self.user, now());
         shelf.missing_dirs = self.missing_dirs();
-        if library::remember_auto_offsets(&shelf, &mut self.user) {
+        if library::remember_seen_episodes(&shelf, &mut self.user) {
             self.mark_user();
         }
         for show in &mut shelf.shows {

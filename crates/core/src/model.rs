@@ -205,18 +205,19 @@ pub struct FolderLink {
     /// counts on from the first ("- 25" for its episode 1) needs -24. `None`: worked out from the
     /// files.
     pub offset: Option<i32>,
-    /// The offset worked out from the files, remembered so that deleting watched episodes does not
-    /// change it. Never a user setting: `offset` wins, and it is dropped when the folder is linked
-    /// to another entry or its files stop fitting.
+    /// The lowest and highest episode numbers ever seen in the folder for this entry. The
+    /// automatic offset is worked out from this range plus the current files, so deleting watched
+    /// episodes does not change it. Cleared when the folder is linked to another entry. Files
+    /// written by older versions may carry an `auto_offset` field; it is ignored.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub auto_offset: Option<i32>,
+    pub seen: Option<(u32, u32)>,
 }
 
 impl FolderLink {
-    /// Links the folder to `media_id`, forgetting the remembered offset when the entry changes.
+    /// Links the folder to `media_id`, forgetting the seen range when the entry changes.
     pub fn set_media(&mut self, media_id: Option<i32>) {
         if self.media_id != media_id {
-            self.auto_offset = None;
+            self.seen = None;
         }
         self.media_id = media_id;
     }
