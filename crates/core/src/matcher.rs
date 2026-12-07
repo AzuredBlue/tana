@@ -214,18 +214,31 @@ fn span_of(key: &TitleKey) -> (u32, u32) {
     (first, key.season_end.unwrap_or(first).max(first))
 }
 
+/// Whether every word of `short` appears unbroken and in order inside `long`
+/// ("Frieren" in "Sousou no Frieren", "Steins gate" in "Steins gate 0").
+fn contained_words(short: &str, long: &str) -> bool {
+    let short: Vec<&str> = short.split_whitespace().collect();
+    if short.is_empty() {
+        return false;
+    }
+    long.split_whitespace().collect::<Vec<_>>().windows(short.len()).any(|w| w == short.as_slice())
+}
+
 /// How well a name found on disk fits one AniList title, from 0 to about 1.1.
 pub fn score_keys(disk: &TitleKey, title: &TitleKey) -> f64 {
     let mut score = similarity(&disk.base, &title.base);
-    // A short title fully contained in a longer one ("Frieren" in "Sousou no Frieren") is close.
-    if score < 0.9 && disk.base.len() >= 5 && title.base.len() >= 5 {
+    // A name that is only part of the other ("Frieren" in "Sousou no Frieren", "Love Live!" in
+    // "Love Live! Sunshine!!", "Steins;Gate" in "Steins;Gate 0") cannot say which entry it is: it
+    // stays below CONFIDENT, so a spinoff is never linked on its own and the user picks in search.
+    if disk.base != title.base {
         let (short, long) = if disk.base.len() < title.base.len() {
             (&disk.base, &title.base)
         } else {
             (&title.base, &disk.base)
         };
-        if long.split(' ').collect::<Vec<_>>().windows(short.split(' ').count()).any(|w| w.join(" ") == *short) {
-            score = score.max(0.86);
+        if contained_words(short, long) {
+            // Close enough to find in search, never close enough to be taken without asking.
+            score = score.clamp(0.78, 0.8);
         }
     }
     // Sequel markers tell titles apart: "2nd - 3rd STAGE" is not "1st STAGE", an exact span wins.
@@ -386,7 +399,24 @@ mod tests {
         assert!(score_keys(&disk, &title_key("Aoashi Season 2")) > CONFIDENT);
         assert!(score_keys(&disk, &title_key("Aoashi")) < 0.72);
         let disk = title_key("Frieren");
-        assert!(score_keys(&disk, &title_key("Sousou no Frieren")) >= 0.86);
+        let frieren_score = score_keys(&disk, &title_key("Sousou no Frieren"));
+        // An abbreviation is close enough to find in search, never close enough to auto-link.
+        assert!(frieren_score >= 0.72 && frieren_score < CONFIDENT);
+    }
+
+    #[test]
+    fn a_partial_name_does_not_auto_link_a_spinoff() {
+        for (disk, entry) in [
+            ("Love Live! Sunshine!!", "Love Live!"),
+            ("Steins;Gate 0", "Steins;Gate"),
+            ("Sword Art Online Alternative: Gun Gale Online", "Sword Art Online"),
+            ("Frieren", "Sousou no Frieren"),
+        ] {
+            let score = score_keys(&title_key(disk), &title_key(entry));
+            assert!(score < CONFIDENT, "{disk} -> {entry}: {score}");
+        }
+        // The same name still matches itself, and an exact entry beats the partial one.
+        assert!(score_keys(&title_key("Steins;Gate 0"), &title_key("Steins;Gate 0")) >= CONFIDENT);
     }
 
     #[test]
