@@ -4,7 +4,6 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use tana_core::library::{Shelf, Show};
 use tana_kit::ui::id;
@@ -61,7 +60,7 @@ pub struct Section {
     pub shows: Vec<usize>,
 }
 
-type CacheKey = (usize, i64, String, String, Sort, usize);
+type CacheKey = (u64, String, String, Sort, usize);
 
 struct Cached {
     key: CacheKey,
@@ -194,7 +193,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
 
     let sort = st.settings.library_sort.get(&name).and_then(|k| Sort::from_key(k)).unwrap_or_default();
     let filter = st.filter.text().trim().to_string();
-    let key: CacheKey = (Arc::as_ptr(&shelf) as usize, shelf.built_at, name.clone(), filter.clone(), sort, st.libs[li].count);
+    let key: CacheKey = (st.shelf_gen, name.clone(), filter.clone(), sort, st.libs[li].count);
     let mut scroll = st.library.scroll.remove(&name).unwrap_or_default();
     let cache = match st.library.cache.take() {
         Some(c) if c.key == key => c,

@@ -65,6 +65,8 @@ pub struct AppState {
     pub sheet_gone: bool,
 
     pub shelf: Arc<Shelf>,
+    /// Bumped whenever `shelf` is replaced: what caches derived from it are keyed by.
+    pub shelf_gen: u64,
     pub settings: Settings,
     pub settings_loaded: bool,
     pub status: SyncStatus,
@@ -121,6 +123,7 @@ impl AppState {
             sheet_exit: None,
             sheet_gone: false,
             shelf,
+            shelf_gen: 0,
             settings,
             settings_loaded: loaded,
             status: SyncStatus::default(),
@@ -179,6 +182,7 @@ impl AppState {
             // a made-up show with episodes, for screenshots (headless has no engine)
             "show-demo" => {
                 self.shelf = Arc::new(show::demo_shelf(&self.shelf));
+                self.shelf_gen += 1;
                 self.rebuild();
                 if let Some(s) = self.shelf.shows.first() {
                     self.route = Route::Show(s.key.clone());
@@ -215,6 +219,33 @@ impl AppState {
             self.route = Route::Onboarding;
             self.close_sheet();
             self.finish_sheet_exit();
+        }
+    }
+
+    /// A show that was linked or unlinked changes key (`Folder(path)` <-> `Media(id)`) but keeps
+    /// its folder: follow it by that path so the page and the sheet stay where they are.
+    fn migrate_keys(&mut self, old: &Shelf) {
+        let new = Arc::clone(&self.shelf);
+        let fix = |k: &mut ShowKey| {
+            if let Some(n) = migrated_key(old, &new, k) {
+                *k = n;
+            }
+        };
+        if let Route::Show(k) = &mut self.route {
+            fix(k);
+        }
+        for r in &mut self.back {
+            if let Route::Show(k) = r {
+                fix(k);
+            }
+        }
+        for s in [&mut self.sheet, &mut self.sheet_exit].into_iter().flatten() {
+            if let Sheet::ShowSettings(k) = s {
+                fix(k);
+            }
+        }
+        if let Some((k, _)) = &mut self.pending_play {
+            fix(k);
         }
     }
 
@@ -290,8 +321,10 @@ impl AppState {
         }
         match ev {
             Event::Shelf(shelf) => {
-                self.shelf = shelf;
+                let old = std::mem::replace(&mut self.shelf, shelf);
+                self.shelf_gen += 1;
                 self.rebuild();
+                self.migrate_keys(&old);
                 if let Route::Show(k) = &self.route
                     && self.show(k).is_none()
                     && !self.shelf.provisional
@@ -339,5 +372,81 @@ impl AppState {
             || show.media.as_ref().is_some_and(|m| {
                 has(&m.title_romaji) || m.title_english.as_deref().is_some_and(has) || m.title_native.as_deref().is_some_and(has)
             })
+    }
+}
+
+/// Where the show `key` of `old` went in `new`: the same folder under another key. `None` when
+/// the key still exists, or the show is gone, or it never had a folder.
+fn migrated_key(old: &Shelf, new: &Shelf, key: &ShowKey) -> Option<ShowKey> {
+    if new.shows.iter().any(|s| &s.key == key) {
+        return None;
+    }
+    let path = &old.shows.iter().find(|s| &s.key == key)?.folder.as_ref()?.path;
+    new.shows.iter().find(|s| s.folder.as_ref().is_some_and(|f| &f.path == path)).map(|s| s.key.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tana_core::library::ProgressSource;
+    use tana_core::scan::FolderScan;
+
+    fn show(key: ShowKey, path: &str) -> Show {
+        Show {
+            key,
+            title: "T".into(),
+            media: None,
+            folder: Some(FolderScan { path: path.into(), name: "T".into(), files: Vec::new(), modified: 0, category: String::new() }),
+            list_status: None,
+            episodes: Vec::new(),
+            extras: Vec::new(),
+            offset: 0,
+            offset_manual: false,
+            progress: 0,
+            progress_source: ProgressSource::None,
+            next_episode: None,
+            unwatched_downloaded: 0,
+            total_episodes: None,
+            last_file_at: 0,
+            last_watched_at: 0,
+            poster: None,
+            banner: None,
+            category: String::new(),
+        }
+    }
+
+    fn shelf(shows: Vec<Show>) -> Arc<Shelf> {
+        Arc::new(Shelf { shows, ..Default::default() })
+    }
+
+    #[test]
+    fn linking_a_show_keeps_the_page_and_the_sheet() {
+        let folder = ShowKey::Folder("/lib/Unknown".into());
+        let mut st = AppState::new(None);
+        st.on_engine(Event::Shelf(shelf(vec![show(folder.clone(), "/lib/Unknown")])));
+        st.route = Route::Show(folder.clone());
+        st.sheet = Some(Sheet::ShowSettings(folder.clone()));
+
+        // linked: the same folder, now a media entry
+        st.on_engine(Event::Shelf(shelf(vec![show(ShowKey::Media(7), "/lib/Unknown")])));
+        assert_eq!(st.route, Route::Show(ShowKey::Media(7)));
+        assert_eq!(st.sheet, Some(Sheet::ShowSettings(ShowKey::Media(7))));
+
+        // unlinked again
+        st.on_engine(Event::Shelf(shelf(vec![show(folder.clone(), "/lib/Unknown")])));
+        assert_eq!(st.route, Route::Show(folder));
+
+        // a show that really left the shelf still sends you home
+        st.on_engine(Event::Shelf(shelf(Vec::new())));
+        assert_eq!(st.route, Route::Home);
+    }
+
+    #[test]
+    fn every_shelf_bumps_the_generation() {
+        let mut st = AppState::new(None);
+        let g = st.shelf_gen;
+        st.on_engine(Event::Shelf(shelf(Vec::new())));
+        st.on_engine(Event::Shelf(shelf(Vec::new())));
+        assert_eq!(st.shelf_gen, g + 2);
     }
 }
