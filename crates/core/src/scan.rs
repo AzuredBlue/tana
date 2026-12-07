@@ -180,16 +180,83 @@ fn film_scan(file: VideoFile) -> FolderScan {
     make_scan(path, name, vec![file])
 }
 
-/// Two or more videos with no episode numbers and different titles: unrelated films, not the
-/// episodes of one show.
-fn unrelated_films(direct: &[VideoFile]) -> bool {
-    if direct.len() < 2 || direct.iter().any(|f| f.parsed.episode.is_some() || f.parsed.extra) {
+fn is_extras_subdir(dir: &Path) -> bool {
+    let lower = name_of(dir).to_lowercase();
+    matches!(
+        lower.as_str(),
+        "extra"
+            | "extras"
+            | "special"
+            | "specials"
+            | "sp"
+            | "sps"
+            | "bonus"
+            | "menu"
+            | "menus"
+            | "ncop"
+            | "nced"
+            | "op"
+            | "ed"
+            | "pv"
+            | "pvs"
+            | "preview"
+            | "previews"
+            | "trailer"
+            | "trailers"
+            | "teaser"
+            | "teasers"
+            | "cm"
+            | "cms"
+            | "creditless"
+            | "featurettes"
+            | "cds"
+            | "scans"
+            | "ost"
+    )
+}
+
+fn dir_has_show_videos(dir: &Path, depth: usize) -> bool {
+    if is_extras_subdir(dir) {
         return false;
     }
-    let mut titles: Vec<String> = direct.iter().map(|f| crate::matcher::simplify(&f.parsed.title)).collect();
+    let mut direct = Vec::new();
+    collect_videos(dir, false, 0, false, &mut direct);
+    if direct.iter().any(|f| !f.parsed.extra && !crate::parse::is_promo_or_menu(&f.file_name)) {
+        return true;
+    }
+    depth < MAX_NEST && subdirs(dir).into_iter().any(|s| dir_has_show_videos(&s, depth + 1))
+}
+
+/// Direct videos that look like loose films rather than episodes of one show: multiple distinct
+/// titles (mostly unnumbered), or unnumbered film(s) next to subfolders holding their own shows.
+fn should_split_films(dir: &Path, direct: &[VideoFile], depth: usize) -> bool {
+    let features: Vec<&VideoFile> = direct
+        .iter()
+        .filter(|f| !f.parsed.extra && !crate::parse::is_promo_or_menu(&f.file_name))
+        .collect();
+    if features.is_empty() {
+        return false;
+    }
+    let unnumbered = features
+        .iter()
+        .filter(|f| f.parsed.episode.is_none() && f.parsed.range.is_none())
+        .count();
+    let mut titles: Vec<String> = features
+        .iter()
+        .map(|f| crate::matcher::simplify(&f.parsed.title))
+        .filter(|t| !t.is_empty())
+        .collect();
     titles.sort();
     titles.dedup();
-    titles.len() >= 2
+    if titles.len() >= 2
+        && unnumbered >= 1
+        && (unnumbered * 2 >= features.len() || titles.len() == features.len())
+    {
+        return true;
+    }
+    unnumbered == features.len()
+        && depth < MAX_NEST
+        && subdirs(dir).iter().any(|s| dir_has_show_videos(s, depth + 1))
 }
 
 fn scan_dir(dir: &Path, name: String, depth: usize, out: &mut Vec<FolderScan>) {
@@ -209,11 +276,17 @@ fn scan_dir(dir: &Path, name: String, depth: usize, out: &mut Vec<FolderScan>) {
         }
         return;
     }
-    if unrelated_films(&files) {
-        out.extend(files.into_iter().map(film_scan));
+    if should_split_films(dir, &files, depth) {
+        for file in files {
+            if !file.parsed.extra && !crate::parse::is_promo_or_menu(&file.file_name) {
+                out.push(film_scan(file));
+            }
+        }
         if depth < MAX_NEST {
             for sub in subdirs(dir) {
-                scan_dir(&sub, name_of(&sub), depth + 1, out);
+                if !is_extras_subdir(&sub) {
+                    scan_dir(&sub, name_of(&sub), depth + 1, out);
+                }
             }
         }
         return;
@@ -558,5 +631,41 @@ mod tests {
         for s in &scans {
             assert!(s.files.iter().all(|f| f.parsed.episode.is_some()), "{}", s.name);
         }
+    }
+
+    #[test]
+    fn movies_folder_splits_loose_films_and_subfolders() {
+        let dir = TempDir::new();
+        let movies = dir.0.join("Movies");
+        // Case 1: 1 loose film + subfolders holding their own shows.
+        touch(&movies.join("Your Name (2016) [1080p].mkv"), 1);
+        touch(&movies.join("Spirited Away").join("Spirited Away (2001).mkv"), 1);
+        touch(&movies.join("Madoka Magica").join("Madoka Magica Movie 3.mkv"), 1);
+        let scans = scan_library(std::slice::from_ref(&dir.0));
+        let names: Vec<_> = scans.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["Madoka Magica", "Spirited Away", "Your Name (2016) [1080p]"]);
+        assert!(scans.iter().all(|s| s.category == "Movies"));
+
+        // Case 2: multiple loose films including OVA, "(DTS-HD MA 5.1)", Evangelion 2.22, Movie 3.
+        let dir2 = TempDir::new();
+        let movies2 = dir2.0.join("Movies");
+        touch(&movies2.join("Madoka Magica Movie 3.mkv"), 1);
+        touch(&movies2.join("Evangelion 2.22 (DTS-HD MA 5.1).mkv"), 1);
+        touch(&movies2.join("Re:Zero - Memory Snow OVA.mkv"), 1);
+        let scans2 = scan_library(std::slice::from_ref(&dir2.0));
+        assert_eq!(scans2.len(), 3);
+        assert!(scans2.iter().all(|s| s.is_single_file()));
+
+        // Case 3: a single film folder with an Extras subfolder stays one show.
+        let dir3 = TempDir::new();
+        let film_dir = dir3.0.join("Your Name (2016)");
+        touch(&film_dir.join("Your Name (2016).mkv"), 1);
+        touch(&film_dir.join("Extras").join("Trailer.mkv"), 1);
+        let scans3 = scan_library(std::slice::from_ref(&dir3.0));
+        assert_eq!(scans3.len(), 1);
+        assert_eq!(scans3[0].path, film_dir);
+        assert_eq!(scans3[0].files.len(), 2);
+        assert_eq!(scans3[0].files.iter().filter(|f| f.in_subfolder).count(), 1);
+        assert_eq!(scans3[0].files.iter().filter(|f| !f.in_subfolder).count(), 1);
     }
 }
