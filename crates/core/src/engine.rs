@@ -845,7 +845,18 @@ impl Engine {
                     self.emit(Event::Playing { timed: false });
                     return;
                 };
-                self.toast(format!("Playing episode {ep}"));
+                // A film has no episode to speak of: name it instead.
+                let film = self
+                    .shelf
+                    .shows
+                    .iter()
+                    .find(|s| &s.key == key)
+                    .filter(|s| s.media.as_ref().is_some_and(|m| m.is_single_feature()))
+                    .map(|s| s.title.clone());
+                match film {
+                    Some(title) => self.toast(format!("Playing {title}")),
+                    None => self.toast(format!("Playing episode {ep}")),
+                }
                 let mut timed = false;
                 if let Some(waiter) = waiter {
                     // If tana quits first the send fails and nothing is recorded.
