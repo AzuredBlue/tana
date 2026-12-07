@@ -423,20 +423,6 @@ fn min_opt(a: Option<Duration>, b: Duration) -> Option<Duration> {
     Some(a.map_or(b, |a| a.min(b)))
 }
 
-fn display_path(path: &Path) -> PathBuf {
-    let Ok(canon) = std::fs::canonicalize(path) else {
-        return path.to_path_buf();
-    };
-    #[cfg(windows)]
-    if let Some(s) = canon.to_str()
-        && let Some(rest) = s.strip_prefix(r"\\?\")
-        && rest.as_bytes().get(1) == Some(&b':')
-    {
-        return PathBuf::from(rest);
-    }
-    canon
-}
-
 struct Engine {
     on_event: Box<dyn Fn(Event) + Send>,
     tx: Sender<Msg>,
@@ -1042,8 +1028,10 @@ impl Engine {
             .collect();
         for key in manual_external {
             let scanned = self.extra_scan_cache.entry(key.clone()).or_insert_with(|| {
-                let path = display_path(Path::new(&key));
-                scan::scan_folder(&path, library::display_name_for_path(&path).as_deref())
+                // Scan the linked path itself: canonicalising first would make the scan's path
+                // differ from the key, and a link through a symlink would be dropped.
+                let path = Path::new(&key);
+                scan::scan_folder(path, library::display_name_for_path(path).as_deref())
             });
             for scan in scanned.iter() {
                 if library::link_key(&scan.path) == key && seen_paths.insert(key.clone()) {
@@ -1909,6 +1897,31 @@ mod tests {
             user.links[&library::link_key(&folder)].clone()
         };
         assert!(link.manual && link.media_id.is_none());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_manual_link_through_a_symlink_survives_a_rescan() {
+        let fake = frieren_fake();
+        fake.state.lock().unwrap().media.insert(20, media(20, "Other Show"));
+        let h = Harness::start("", &[], fake);
+        // A show outside the library dirs, linked by a symlink the user picked.
+        let show = h._tmp.0.join("outside").join("Other Show");
+        std::fs::create_dir_all(&show).unwrap();
+        std::fs::write(show.join("[Group] Other Show - 01 [1080p].mkv"), b"abc").unwrap();
+        let link = h._tmp.0.join("linked show");
+        std::os::unix::fs::symlink(&show, &link).unwrap();
+
+        h.handle.send(Command::LinkMedia { folder: link.clone(), media_id: 20 });
+        fn linked(s: &Shelf, link: &Path) -> bool {
+            s.shows.iter().any(|show| {
+                show.key == ShowKey::Media(20)
+                    && show.folder.as_ref().is_some_and(|f| f.path == link)
+            })
+        }
+        h.wait_shelf(|s| linked(s, &link));
+        h.handle.send(Command::Rescan);
+        h.wait_shelf(|s| linked(s, &link));
     }
 
     #[test]
