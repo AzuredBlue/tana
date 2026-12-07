@@ -10,11 +10,18 @@ build = "build.rs"
 [dependencies]
 ab_glyph = "0.2.32"
 memmap2 = "0.9.5"
-softbuffer = "0.4.8"
+softbuffer = { version = "0.4.8", default-features = false, features = ["wayland", "wayland-dlopen"] }
 unicode-segmentation = "1.12"
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland"] }
 zune-core = "0.5.4"
 zune-jpeg = "0.5.15"
+
+[features]
+# Presenting on X11 sessions. Off by default: softbuffer's X11 backend loads libX11, libxcb, libXau,
+# libXdmcp and libX11-xcb in a constructor before `main`, even on Wayland (3 to 5 ms of every cold
+# launch, 2 ms warm). Wayland and Windows are unaffected. Build with `--features tana-kit/x11`
+# for an X11-only machine.
+x11 = ["softbuffer/x11", "softbuffer/x11-dlopen"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2.191"
