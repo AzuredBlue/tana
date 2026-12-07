@@ -228,6 +228,8 @@ impl TextField {
         let m = ev.mods;
         let sh = m.shift;
         let len = self.text.len();
+        let alt_gr = m.ctrl && m.alt;
+        let shortcut = m.ctrl && !m.alt;
         match ev.key {
             Key::Enter => return FieldAction::Submit,
             Key::Escape => return FieldAction::Escape,
@@ -263,29 +265,30 @@ impl TextField {
                     self.text.replace_range(self.caret..p, "");
                 }
             }
-            Key::Char('a') if m.ctrl => {
+            // Windows reports AltGr as Ctrl+Alt: that is a typed character, not a shortcut.
+            Key::Char('a') if shortcut => {
                 self.anchor = 0;
                 self.caret = len;
             }
-            Key::Char('c') if m.ctrl => {
+            Key::Char('c') if shortcut => {
                 if let Some((a, b)) = self.selection() {
                     clipboard::set(&self.text[a..b]);
                 }
                 return FieldAction::None;
             }
-            Key::Char('x') if m.ctrl => {
+            Key::Char('x') if shortcut => {
                 if let Some((a, b)) = self.selection() {
                     clipboard::set(&self.text[a..b]);
                     self.delete_selection();
                 }
             }
-            Key::Char('v') if m.ctrl => {
+            Key::Char('v') if shortcut => {
                 if let Some(s) = clipboard::get() {
                     self.insert(&s);
                 }
             }
             _ => {
-                if m.ctrl || m.alt || m.logo {
+                if (m.ctrl || m.alt) && !alt_gr || m.logo {
                     return FieldAction::None;
                 }
                 match &ev.text {
@@ -605,5 +608,21 @@ mod tests {
         assert_eq!(f.selection(), Some((0, 3)));
         f.key(&typed("x"));
         assert_eq!(f.text(), "x");
+    }
+
+    #[test]
+    fn alt_gr_types_a_character_and_is_no_shortcut() {
+        // Windows reports AltGr as Ctrl+Alt: AltGr+2 on a Spanish layout types "@"; AltGr+V is no paste.
+        const ALT_GR: Mods = Mods { shift: false, ctrl: true, alt: true, logo: false };
+        let mut f = TextField::new("");
+        let at = KeyEvent { key: Key::Char('2'), text: Some("@".into()), mods: ALT_GR, repeat: false };
+        assert_eq!(f.key(&at), FieldAction::Changed);
+        assert_eq!(f.text(), "@");
+        let v = KeyEvent { key: Key::Char('v'), text: None, mods: ALT_GR, repeat: false };
+        assert_eq!(f.key(&v), FieldAction::None);
+        // Plain Ctrl+letter with a control character as text still types nothing.
+        let ctrl_b = KeyEvent { key: Key::Char('b'), text: Some("\u{2}".into()), mods: CTRL, repeat: false };
+        assert_eq!(f.key(&ctrl_b), FieldAction::None);
+        assert_eq!(f.text(), "@");
     }
 }
