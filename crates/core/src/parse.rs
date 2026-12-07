@@ -37,37 +37,54 @@ pub struct ParsedName {
 
 /// Episode ranges, as in kisetsu's batch detection: groups 1 and 2 are the first and last number.
 /// A bare "1-2" is left out on purpose, since "Ranma 1-2 (2024)" is a title.
-static RANGES: LazyLock<[Regex; 7]> = LazyLock::new(|| {
+static RANGES: LazyLock<[Regex; 8]> = LazyLock::new(|| {
     [
         r"(?i)\bS\d{1,2}E(\d{1,4})\s*-\s*E?(\d{1,4})\b",
         r"(?i)[\[(]\s*(?:EP?\s*)?(\d{1,4})\s*[-~]\s*(?:EP?\s*)?(\d{1,4})\s*[\])]",
         r"\b(\d{1,4})\s*~\s*(\d{1,4})\b",
         r"(?i)(?:^|\s)EP?(\d{1,4})-(?:EP?)?(\d{1,4})(?:\s|$)",
-        r"(?:^|\s)(\d{2,4})-(\d{2,4})(?:\s|$)",
-        r"\s-\s+(\d{1,4})-(\d{1,4})(?:\s|$)",
+        r"(?i)(?:^|\s)(\d{2,4})-(\d{2,4})(?:v\d)?(?:\s|$)",
+        r"(?i)\s-\s+(\d{1,4})-(\d{1,4})(?:v\d)?(?:\s|$)",
         r"\s-\s+(\d{1,4})\s*[+&]\s*(\d{1,4})(?:[\s\[(]|$)",
+        // "S01E01E02": two episodes in one file, no separator.
+        r"(?i)\bS\d{1,2}E(\d{1,4})E(\d{1,4})\b",
     ]
     .map(|p| Regex::new(p).unwrap())
 });
 /// Which of `RANGES` is a range in brackets.
 const BRACKETED_RANGE: usize = 1;
+/// The " - 05-06" forms, where another number after the span means the span is part of the title
+/// ("Ranma - 1-2 - 05").
+const DASH_RANGES: [usize; 2] = [4, 5];
 
 static VERSION_TAG: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:E\d+|\b\d+)v(\d+)\b|[\[(]v(\d+)[\])]|\b(?:ver\.?|version)\s*(\d+)\b").unwrap()
-});
-static REPACK: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(?:REPACK|PROPER)(\d*)\b").unwrap());
-/// Audio layouts ("AAC2.0", "DDP5.1"), codecs ("H.264") and frame rates: digits that are no
-/// episode, removed before dots turn into spaces.
-static TECH_DIGITS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:ddp|dd|eac3|ac3|aac|flac|opus|dts)\s?\d\.\d\b|\b[xh]\.?26[45]\b|\b\d+(?:\.\d+)?\s?fps\b",
+        r"(?i)(?:E\d+|\b\d+)[ ._-]?v(\d+)\b|[\[(]v(\d+)[\])]|\b(?:ver\.?|version)\s*(\d+)\b",
     )
     .unwrap()
 });
-/// "- 12.5": a recap between episodes, not episode 12 or 5.
-static DECIMAL_EP: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\s-\s#?\d{1,4}\.\d\b").unwrap());
+static REPACK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:REPACK|PROPER)(\d*)\b").unwrap());
+/// Audio layouts ("AAC2.0", "DD+ 5.1", "DTS-HD MA 5.1") codecs ("H.264") and frame rates: digits
+/// that are no episode, removed before dots turn into spaces.
+static TECH_DIGITS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?ix)\b(?:
+            (?:ddp?|dd\+|eac3|ac3|aac|flac|opus|truehd|lpcm|pcm|dts(?:-hd)?(?:\s*ma)?)\s*\d\.\d
+          | [xh]\.?26[45]
+          | \d+(?:\.\d+)?\s?fps
+          | \d{1,2}\s?-?bits?
+        )\b",
+    )
+    .unwrap()
+});
+/// "12.5": a recap between episodes (one decimal), kept as 12 so the title is read normally and
+/// the file is marked an extra later. "2.22" (a film's numbering) has two decimals and is a title.
+static DECIMAL_RECAP: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(\d{1,4})\.(\d)(?:v\d+)?\b").unwrap());
+/// " - 1000 Years Later": a dash segment that opens a subtitle with a number.
+static NUMBERED_SUBTITLE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\s-\s\d{1,4}(?:v\d)?\s+[a-z]").unwrap());
 
 /// A range found in a name, and the name with the range cut down to its first number.
 fn find_range(name: &str) -> Option<((u32, u32), String)> {
@@ -82,6 +99,15 @@ fn find_range(name: &str) -> Option<((u32, u32), String)> {
                 continue;
             }
             let whole = caps.get(0).unwrap();
+            // "Ranma - 1-2 - 05": a number after the span is the episode, and "1-2" a title.
+            // Parenthesised tags hold digits too (" - 01-24 (BD 1080p)").
+            if DASH_RANGES.contains(&index) {
+                let after = BRACKETS.replace_all(&name[whole.end()..], " ");
+                let after = PARENS.replace_all(&after, " ");
+                if after.chars().any(|c| c.is_ascii_digit()) {
+                    continue;
+                }
+            }
             let rewritten = if index == BRACKETED_RANGE {
                 format!("{} - {} {}", &name[..whole.start()], a.as_str(), &name[whole.end()..])
             } else {
@@ -118,7 +144,7 @@ static NXNN: LazyLock<Regex> =
 static DASH_EP: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\s-\s#?(\d{1,4})(?:v(\d))?(?:\s|$)").unwrap());
 static WORD_EP: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:\b(?:episode|episodio|ep|e)\s?\.?\s?|#)(\d{1,4})(?:v(\d))?\b").unwrap()
+    Regex::new(r"(?i)\b(?:episode|episodio|ep|e)\s?\.?\s?(\d{1,4})(?:v(\d))?\b").unwrap()
 });
 static BARE_NUM: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(\d{1,4})(?:v(\d))?\b").unwrap());
@@ -156,9 +182,93 @@ pub fn is_promo_or_menu(name: &str) -> bool {
 }
 static ORDINAL_END: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b\d{1,2}(?:st|nd|rd|th)\s*$").unwrap());
-static SEASON_IN_TITLE:LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:S(\d{1,2})|season\s?(\d{1,2})|(\d{1,2})(?:st|nd|rd|th)\s+season)\b").unwrap()
+/// The season a show folder or file name names, on top of "S2" and "Season 2": "2nd - 3rd STAGE",
+/// "Part 2", "Cour 2", "Mushoku Tensei II".
+static SEASON_IN_TITLE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?ix)
+        \b(?:s|season\s?|temporada\s?|staffel\s?)(\d{1,2})\b
+      | \b(\d{1,2})(?:st|nd|rd|th)\s*(?:[-–&+]|and|to)\s*(\d{1,2})(?:st|nd|rd|th)\s+(?:season|stage|part|cour)s?\b
+      | \b(?:part|cour)\s*(\d{1,2})\b
+      | \b(\d{1,2})(?:st|nd|rd|th)\s+(?:season|stage|part|cour)\b
+      | \b(ii|iii|iv|v|vi)[\s\-]*$",
+    )
+    .unwrap()
 });
+/// A year in parentheses, which marks a film title and is kept there.
+static PAREN_YEAR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\(\s*(?:19|20)\d{2}\s*\)").unwrap());
+/// "OVA", "OAD", "ONA": a kind of release, not part of the show's name.
+static OVA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:ova|oad|ona)\b").unwrap());
+
+fn roman_num(s: &str) -> Option<u32> {
+    Some(match s.to_ascii_lowercase().as_str() {
+        "ii" | "second" => 2,
+        "iii" | "third" => 3,
+        "iv" | "fourth" => 4,
+        "v" | "fifth" => 5,
+        "vi" | "sixth" => 6,
+        _ => return None,
+    })
+}
+
+fn season_in(text: &str) -> Option<u32> {
+    let caps = SEASON_IN_TITLE.captures(text)?;
+    (1..=5)
+        .find_map(|i| caps.get(i).and_then(|m| m.as_str().parse().ok()))
+        .or_else(|| caps.get(6).and_then(|m| roman_num(m.as_str())))
+}
+
+/// " - 1000 Years Later": a dash segment that opens a subtitle with a number. When the part before
+/// it already names an episode ("Frieren 05 - 1000 Years Later"), the subtitle is cut off.
+fn cut_numbered_subtitle(name: &str) -> &str {
+    for m in NUMBERED_SUBTITLE.find_iter(name) {
+        if name[..m.start()].chars().any(|c| c.is_ascii_digit()) {
+            return &name[..m.start()];
+        }
+    }
+    name
+}
+
+/// Part of a decimal that is not a recap ("Evangelion 2.22", "Title 05.1080p").
+fn is_decimal_part(s: &str, start: usize, end: usize) -> bool {
+    let bytes = s.as_bytes();
+    let digits_at = |from: isize, step: isize| {
+        let mut n = 0;
+        let mut i = from;
+        while i >= 0 && (i as usize) < bytes.len() && bytes[i as usize].is_ascii_digit() {
+            n += 1;
+            i += step;
+        }
+        n
+    };
+    let fractional_before = start > 0 && bytes[start - 1] == b'.' && digits_at(start as isize - 2, -1) > 0;
+    let fractional_after =
+        end < bytes.len() && bytes[end] == b'.' && (1..=2).contains(&digits_at(end as isize + 1, 1));
+    fractional_before || fractional_after
+}
+
+/// "Episode 7", "Ep. 7", "E07": a word marker. "Class 3-E 05": the E belongs to "3-E".
+fn word_episode(name: &str) -> Option<(u32, u32, usize)> {
+    for caps in WORD_EP.captures_iter(name) {
+        let whole = caps.get(0).unwrap();
+        if whole.as_str().trim_start().starts_with(['e', 'E']) {
+            let before: Vec<char> = name[..whole.start()].chars().collect();
+            let glued = match before.as_slice() {
+                [.., prev] if prev.is_alphanumeric() => true,
+                [.., digit, dash] if digit.is_ascii_digit() && *dash == '-' => true,
+                _ => false,
+            };
+            if glued {
+                continue;
+            }
+        }
+        let value = caps[1].parse().ok()?;
+        let version = caps.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(1);
+        return Some((value, version, whole.start()));
+    }
+    None
+}
 
 /// Parses a file name (with or without extension) into title, season and episode.
 pub fn parse_file_name(name: &str) -> ParsedName {
@@ -183,56 +293,86 @@ pub fn parse_file_name(name: &str) -> ParsedName {
 
 fn parse_stem(stem: &str, version: u32) -> ParsedName {
     // Brackets hold the group, CRC and tags. Parentheses can hold a year that is part of the
-    // title ("Ranma 1/2 (2024)"), so only those are kept. Digits of audio layouts and codecs go
-    // first: once dots become spaces, "AAC2.0" and "H.264" would look like episode numbers.
-    let had_spaces = stem.contains(' ');
+    // title ("Ranma 1/2 (2024)"), so only those are kept. Digits of audio layouts, codecs and
+    // bit depths go first: once dots become spaces, "AAC2.0", "H.264" and "10-bit" would look
+    // like episode numbers.
+    let bare = BRACKETS.replace_all(stem, " ");
+    let had_spaces = bare.trim().contains(' ') && !bare.contains('_');
     let stem = TECH_DIGITS.replace_all(stem, " ");
+    // "12.5": a recap between episodes. Kept as 12 so the title is read normally, then marked an
+    // extra. "2.22" (a film's numbering) has two decimals and stays a title.
+    let recap = DECIMAL_RECAP.is_match(&stem);
+    let stem = DECIMAL_RECAP
+        .replace_all(&stem, |caps: &regex_lite::Captures| caps[1].to_string())
+        .into_owned();
     let mut text = BRACKETS.replace_all(&stem, " ").into_owned();
+    let mut paren_season = None;
     text = PARENS
         .replace_all(&text, |caps: &regex_lite::Captures| {
             let inner = caps[1].trim();
             if inner.len() == 4 && inner.chars().all(|c| c.is_ascii_digit()) {
                 format!(" ({inner}) ")
             } else {
+                paren_season = paren_season.or_else(|| season_in(inner));
                 " ".to_string()
             }
         })
         .into_owned();
 
-    // Scene names separate words with dots or underscores. Dashes are kept: " - 05" matters.
-    let spaced: String = if had_spaces && !text.contains('_') {
+    // Scene names separate words with dots or underscores. Spaces in the name itself keep the
+    // dots ("Kaiju No. 8", "Ranma 1-2 (2024)"), spaces that only a removed [group] tag carried
+    // do not ("[VARYG] Blue.Box.S02E05").
+    let spaced: String = if had_spaces {
         text.clone()
     } else {
         text.replace(['.', '_'], " ")
     };
     let spaced = collapse_spaces(&spaced);
+    let spaced = cut_numbered_subtitle(&spaced);
 
     let mut parsed = ParsedName::default();
 
     // Where the episode marker starts: everything before it is the title.
     let mut title_end: Option<usize> = None;
 
-    if let Some(caps) = SXXEYY.captures(&spaced) {
+    // The last " - 05": "Title - 2024 - 05" is episode 5, its year part of the title.
+    let mut dash: Option<(usize, u32, u32)> = None;
+    let mut from = 0;
+    while let Some(caps) = DASH_EP.captures(&spaced[from..]) {
+        let whole = caps.get(0).unwrap();
+        let at = from + whole.start();
+        let number = caps.get(1).unwrap().as_str();
+        let value = number.parse().unwrap_or(0);
+        if !(number.len() == 4 && (1900..=2199).contains(&value)) {
+            let version = caps.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(1);
+            dash = Some((at, value, version));
+        }
+        from = at + 1;
+    }
+
+    if let Some(caps) = SXXEYY.captures(spaced) {
         parsed.season = caps[1].parse().ok();
         parsed.episode = caps[2].parse().ok();
         parsed.version = caps.get(3).and_then(|m| m.as_str().parse().ok()).unwrap_or(1);
         title_end = Some(caps.get(0).unwrap().start());
-    } else if let Some(caps) = NXNN.captures(&spaced) {
+    } else if let Some(caps) = NXNN.captures(spaced) {
         parsed.season = caps[1].parse().ok();
         parsed.episode = caps[2].parse().ok();
         parsed.version = 1;
         title_end = Some(caps.get(0).unwrap().start());
-    } else if let Some(caps) = DASH_EP.captures(&spaced) {
-        parsed.episode = caps[1].parse().ok();
-        parsed.version = caps.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(1);
-        title_end = Some(caps.get(0).unwrap().start());
-    } else if let Some(caps) = WORD_EP.captures(&spaced) {
-        parsed.episode = caps[1].parse().ok();
-        parsed.version = caps.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(1);
-        title_end = Some(caps.get(0).unwrap().start());
+    } else if let Some((at, value, version)) = dash {
+        parsed.episode = Some(value);
+        parsed.version = version;
+        title_end = Some(at);
+    } else if let Some((value, version, at)) = word_episode(spaced) {
+        parsed.episode = Some(value);
+        parsed.version = version;
+        title_end = Some(at);
     } else {
-        // A bare number: the last one that is not a resolution, codec, year or season.
-        let cleaned = NOISE.replace_all(&spaced, |caps: &regex_lite::Captures| " ".repeat(caps[0].len()));
+        // A bare number: the last one that is not a resolution, codec, year, season or part of a
+        // numbered title ("Steins;Gate 0", "Yamato 2199").
+        let cleaned = NOISE.replace_all(spaced, |caps: &regex_lite::Captures| " ".repeat(caps[0].len()));
+        let year_at = PAREN_YEAR.find(spaced).map(|m| m.start());
         let mut best: Option<(usize, u32, u32)> = None;
         for caps in BARE_NUM.captures_iter(&cleaned) {
             let m = caps.get(1).unwrap();
@@ -249,23 +389,35 @@ fn parse_stem(stem: &str, version: u32) -> ParsedName {
                 .strip_suffix("season")
                 .is_some_and(|head| ORDINAL_END.is_match(head));
             if (lower.ends_with("season") && !after_ordinal_season)
-                || lower.ends_with("part")
-                || lower.ends_with("cour")
-                || lower.ends_with("vol")
-                || lower.ends_with("vol.")
-                || lower.ends_with("volume")
+                || ["part", "cour", "vol", "vol.", "volume", "movie", "film"]
+                    .iter()
+                    .any(|word| lower.ends_with(word))
             {
                 continue;
             }
-            // A title that is only a number ("86") with nothing before it is a title.
-            if before.trim().is_empty() {
+            // A file named only by its number ("01.mkv") holds an episode, not a show.
+            if before.trim().is_empty() && cleaned.trim() != m.as_str() {
                 continue;
             }
             let value: u32 = match m.as_str().parse() {
                 Ok(v) => v,
                 Err(_) => continue,
             };
-            if m.as_str().len() == 4 && (1950..=2100).contains(&value) {
+            // Episodes start at 1 ("Steins;Gate 0").
+            if value == 0 {
+                continue;
+            }
+            // A four-digit year is the show's ("Yamato 2199"), and "0079" a title number too.
+            if m.as_str().len() == 4
+                && (m.as_str().starts_with('0') || (1900..=2199).contains(&value))
+            {
+                continue;
+            }
+            if is_decimal_part(&cleaned, m.start(), m.end()) {
+                continue;
+            }
+            // "Mob Psycho 100 (2016)": the number before a film's year is its title.
+            if year_at.is_some_and(|at| m.start() < at) {
                 continue;
             }
             let version = caps.get(2).and_then(|v| v.as_str().parse().ok()).unwrap_or(1);
@@ -278,51 +430,53 @@ fn parse_stem(stem: &str, version: u32) -> ParsedName {
         }
     }
 
-    let raw_title = match title_end {
-        Some(end) => &spaced[..end],
-        None => spaced.as_str(),
-    };
-    let raw_title = NOISE.replace_all(raw_title, " ");
-    let mut title = collapse_spaces(raw_title.trim_matches(|c: char| c == '-' || c.is_whitespace()));
-
-    if parsed.season.is_none()
-        && let Some(caps) = SEASON_IN_TITLE.captures(&title)
-    {
-        parsed.season = caps
-            .get(1)
-            .or(caps.get(2))
-            .or(caps.get(3))
-            .and_then(|m| m.as_str().parse().ok());
-    }
-    // Drop a trailing " -" left behind.
-    while title.ends_with(" -") || title.ends_with('-') {
-        title.pop();
-        title = title.trim_end().to_string();
-    }
-    parsed.title = title;
-
-    // An extra names itself right before its number ("Title NCOP 1", "Title - OVA 2") or has no
+    // An extra names itself right before its number ("Title NCOP 1", "Title - Special 2") or has no
     // number at all ("Title NCED"). A title that merely contains such a word ("Happy Ending - 05")
     // stays an episode.
     let head = match title_end {
         Some(end) => &spaced[..end],
-        None => spaced.as_str(),
+        None => spaced,
     };
     let last_word = head
         .split(|c: char| c.is_whitespace() || c == '-')
         .rfind(|w| !w.is_empty())
         .unwrap_or("");
-    let named_extra = !SXXEYY.is_match(&spaced) && EXTRA.is_match(last_word) && head.trim() != last_word;
-    if named_extra || (parsed.episode.is_none() && EXTRA.is_match(&spaced)) {
+    let named_extra = !SXXEYY.is_match(spaced) && EXTRA.is_match(last_word) && head.trim() != last_word;
+    if named_extra
+        || (parsed.episode.is_none() && EXTRA.is_match(spaced))
+        || recap
+        || parsed.season == Some(0)
+    {
         parsed.extra = true;
         parsed.episode = None;
     }
-    // "- 12.5" is a recap, "S00E01" a special.
-    if DECIMAL_EP.is_match(&spaced) || parsed.season == Some(0) {
-        parsed.extra = true;
-        parsed.episode = None;
+
+    let raw_title = match title_end {
+        Some(end) => &spaced[..end],
+        None => spaced,
+    };
+    let raw_title = NOISE.replace_all(raw_title, " ");
+    let mut title = collapse_spaces(raw_title.trim_matches(|c: char| c == '-' || c.is_whitespace()));
+
+    if parsed.season.is_none() {
+        parsed.season = season_in(&title);
     }
-    if parsed.episode.is_some() {
+    parsed.season = parsed.season.or(paren_season);
+    // Markers name what the file is, not the show ("Title OVA - 01", "Title - NCOP2").
+    let marker = if parsed.extra { EXTRA.find(&title) } else { None };
+    if let Some(marker) = marker.or_else(|| OVA.find(&title)) {
+        title.truncate(marker.start());
+        title = title.trim_end().to_string();
+    }
+    // Drop a trailing " -" left behind.
+    while title.ends_with('-') || title.ends_with('#') {
+        title.pop();
+        title = title.trim_end().to_string();
+    }
+    parsed.title = title;
+
+    // Extras keep version 0 unless a "v2" tag names them; episodes always take the file's version.
+    if parsed.episode.is_some() || version > 1 {
         parsed.version = version;
     }
     parsed
@@ -455,6 +609,113 @@ mod tests {
         assert_eq!(ep("Title 05 1080p WEB-DL AAC2.0 H.264-GRP.mkv").1, Some(5));
         assert_eq!(ep("Title.05.1080p.WEB-DL.DDP5.1.H.264-GRP.mkv").1, Some(5));
         assert_eq!(ep("[Group] Title 05 [1080p 23.976fps].mkv").1, Some(5));
+        // Bit depths, audio layouts and codecs are no episodes even without a real number.
+        assert_eq!(ep("Show 05 10-bit x265.mkv"), (None, Some(5), "Show".into()));
+        for name in [
+            "Show - DTS-HD MA 5.1.mkv",
+            "Show - DD+ 5.1.mkv",
+            "Show - TrueHD 7.1.mkv",
+            "Show - LPCM 2.0.mkv",
+        ] {
+            assert_eq!(ep(name), (None, None, "Show".into()), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_numbered_subtitle_does_not_hide_the_episode() {
+        // "Frieren 05 - 1000 Years Later" is episode 5 of Frieren, not episode 1000.
+        assert_eq!(
+            ep("[Group] Frieren 05 - 1000 Years Later.mkv"),
+            (None, Some(5), "Frieren".into())
+        );
+    }
+
+    #[test]
+    fn markers_and_hyphenated_numbers_do_not_hide_the_episode() {
+        // "#1" and "3-E" are part of the title; the number after them is the episode.
+        assert_eq!(ep("Show #1 05.mkv"), (None, Some(5), "Show #1".into()));
+        assert_eq!(ep("Class 3-E 05.mkv"), (None, Some(5), "Class 3-E".into()));
+    }
+
+    #[test]
+    fn decimal_recaps_are_extras() {
+        for name in [
+            "Title 12.5.mkv",
+            "Title.12.5.1080p.mkv",
+            "Title Episode 12.5.mkv",
+            "Title.S01E12.5.1080p.mkv",
+            "[Group] Title - 12.5v2 [1080p].mkv",
+        ] {
+            let p = parse_file_name(name);
+            assert!(p.extra, "{name}");
+            assert_eq!(p.episode, None, "{name}");
+            assert_eq!(p.title, "Title", "{name}");
+        }
+        // Two decimals are a film's numbering, not a recap.
+        assert_eq!(ep("Evangelion 2.22.mkv").1, None);
+    }
+
+    #[test]
+    fn version_tags_are_versions() {
+        let p = parse_file_name("Show - 05 v2.mkv");
+        assert_eq!((p.episode, p.version), (Some(5), 2));
+        let p = parse_file_name("Title.S01E05.v2.mkv");
+        assert_eq!((p.season, p.episode, p.version), (Some(1), Some(5), 2));
+    }
+
+    #[test]
+    fn numbered_titles_stay_titles() {
+        for name in [
+            "Mob Psycho 100 (2016).mkv",
+            "Steins;Gate 0.mkv",
+            "Evangelion 2.22.mkv",
+            "Madoka Magica Movie 3.mkv",
+            "Gundam 0079.mkv",
+            "Yamato 2199.mkv",
+        ] {
+            let p = parse_file_name(name);
+            assert_eq!(p.episode, None, "{name}");
+            assert_eq!(p.title, name.trim_end_matches(".mkv"), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_leading_group_tag_does_not_keep_scene_dots() {
+        assert_eq!(
+            ep("[VARYG] Blue.Box.S02E05.1080p.mkv"),
+            (Some(2), Some(5), "Blue Box".into())
+        );
+    }
+
+    #[test]
+    fn parenthesised_seasons_are_seasons() {
+        assert_eq!(
+            ep("Show (Season 2) - 01.mkv"),
+            (Some(2), Some(1), "Show".into())
+        );
+    }
+
+    #[test]
+    fn the_last_dash_segment_is_the_episode() {
+        assert_eq!(
+            ep("Title - 2024 - 05.mkv"),
+            (None, Some(5), "Title - 2024".into())
+        );
+        assert_eq!(
+            ep("Ranma - 1-2 - 05.mkv"),
+            (None, Some(5), "Ranma - 1-2".into())
+        );
+    }
+
+    #[test]
+    fn ranges_keep_their_version_and_double_episodes_their_span() {
+        let p = parse_file_name("Show - 01-12v2.mkv");
+        assert_eq!((p.range, p.episode, p.version), (Some((1, 12)), None, 2));
+        let p = parse_file_name("Title.S01E01E02.1080p.mkv");
+        assert_eq!((p.range, p.episode), (Some((1, 2)), Some(1)));
+        // A parenthesised tag after the span holds digits but is not the episode.
+        let p = parse_file_name("[Group] Title - 01-24 (BD 1080p) [ABCD1234].mkv");
+        assert_eq!((p.range, p.episode, p.title.as_str()), (Some((1, 24)), None, "Title"));
     }
 
     #[test]

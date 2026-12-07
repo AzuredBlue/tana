@@ -36,54 +36,13 @@ const fn case(
     }
 }
 
-/// Names the parser still gets wrong, grouped by cause in the comments. They are reported, not
-/// asserted on.
+/// Names the parser still gets wrong. A numbered OVA/ONA file is read as an episode on purpose
+/// (see `parse::tests::extras`), while the corpus reads such a file as an extra.
 #[rustfmt::skip]
 const EXPECTED_FAILURES: &[&str] = &[
-    // Extras: the marker stays in the cleaned title ("Title - NCOP1" instead of "Title").
     "[Group] Title OVA - 01 [1080p].mkv",
     "[Group] Title OVA 02 (1080p).mkv",
-    "[Group] Title OAD - 03 [1080p].mkv",
-    "[Group] Title Special - 01 [1080p].mkv",
-    "[Group] Title SP01 [1080p].mkv",
-    "[Group] Title - SP 2 [1080p].mkv",
-    "[Group] Title - NCOP1 [1080p].mkv",
-    "[Group] Title NCED.mkv",
-    "[Group] Title - NCED2 [1080p].mkv",
-    "[Group] Title - NCOP 1 [1080p].mkv",
-    "[Group] Title - OP1 [1080p].mkv",
-    "[Group] Title - ED2 [1080p].mkv",
-    "[Group] Title - Creditless OP [1080p].mkv",
-    "[Group] Title - Creditless ED [1080p].mkv",
-    "[Group] Title Creditless Ending.mkv",
-    "[Group] Title - PV [1080p].mkv",
-    "[Group] Title - PV2 [1080p].mkv",
-    "[Group] Title Preview.mkv",
-    "[Group] Title - Preview 2 [1080p].mkv",
-    "[Group] Title - Menu [BD 1080p].mkv",
-    "[Group] Title Menu 01 [1080p].mkv",
-    "[Group] Title - Teaser [1080p].mkv",
-    "[Group] Title - Trailer [1080p].mkv",
-    "[Group] Title - CM01 [1080p].mkv",
-    // "Creditless" alone is not an extra marker at all, so the file reads as an unnumbered episode.
-    "[Group] Title - Creditless [BD 1080p].mkv",
-    // ONA is not an extra marker, so the file is read as episode 1.
     "[Group] Title ONA - 01 [1080p].mkv",
-    // Decimal recaps: the dashed number is cut from the title but " - 12." is left behind, and
-    // "S01E12.5" is read as episode 12; " - 12.5v2" even becomes episode 5.
-    "[Group] Title - 12.5 (1080p).mkv",
-    "[Group] Title - 5.5 [1080p].mkv",
-    "Title.S01E12.5.1080p.mkv",
-    "[Group] Title - 1024.5 [1080p].mkv",
-    "[Group] Title - 12.5v2 [1080p].mkv",
-    // Season markers the parser leaves in the title without filling `season` (title_key does).
-    "[Group] Attack on Titan Part 2 - 05 [1080p].mkv",
-    "[Group] Title Cour 2 - 05 [1080p].mkv",
-    "[Group] Mushoku Tensei II - 05 [1080p].mkv",
-    "[Group] Title 2nd - 3rd STAGE - 05 [1080p].mkv",
-    "Mob Psycho 100 II - 07 [1080p].mkv",
-    // A file named only by its number (common inside "Season 2" folders) is read as a title.
-    "01.mkv",
 ];
 
 #[rustfmt::skip]
