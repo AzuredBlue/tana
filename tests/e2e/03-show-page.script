@@ -18,9 +18,9 @@ expect_route show:Dandadan
 wait 500
 key Escape
 expect_route library:Seasonal
-# a card of the home page opens the same page
+# a card of the home page opens the same page (the first card is a film: films are playable)
 click 110 24
 click 122 246
-expect show Cowboy Bebop
+expect show Kimi no Na wa
 click 52 84
 expect_route home
