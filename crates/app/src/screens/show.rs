@@ -584,7 +584,14 @@ fn episodes(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, vi
     for (ri, ep) in rows.into_iter().enumerate() {
         let rect = Rect::new(GUTTER, y, w - 2.0 * GUTTER, ROW_H);
         if ui.visible(rect) {
-            episode_row(ui, out, pg, ep, rect, shape::connected(ri, count, 16.0, 4.0), st.show.expanded.contains(&ep.number), &mut toggled);
+            // an expanded row is followed by its other files, so its bottom corners are small
+            let open = st.show.expanded.contains(&ep.number) && ep.files.len() > 1;
+            let mut radii = shape::connected(ri, count, 16.0, 4.0);
+            if open {
+                radii[2] = 4.0;
+                radii[3] = 4.0;
+            }
+            episode_row(ui, out, pg, ep, rect, radii, st.show.expanded.contains(&ep.number), &mut toggled);
         }
         y += ROW_H + ROW_GAP;
         if st.show.expanded.contains(&ep.number) {
@@ -593,8 +600,11 @@ fn episodes(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, vi
                 if ui.visible(r) {
                     let rid = id("ep-alt", ep.number << 8 | i as u32);
                     let resp = ui.control(rid, r);
-                    ui.p.fill_rounded_rect(r, 4.0, SURFACE_CONTAINER_LOW);
-                    ui.state_layer(&resp, r, 4.0, TEXT);
+                    // the last file of the last episode closes the list with round corners
+                    let last = ri + 1 == count && i + 1 == ep.files.len();
+                    let radii = if last { [4.0, 4.0, 16.0, 16.0] } else { [4.0; 4] };
+                    ui.p.fill_rounded_rect4(r, radii, SURFACE_CONTAINER_LOW);
+                    ui.state_layer4(&resp, r, radii, TEXT);
                     ui.focus_ring_inset(rid, r, 4.0);
                     file_cells(ui, f, Rect::new(r.x + 108.0, r.y, r.w - 108.0 - 16.0, r.h), TEXT_3);
                     if resp.hovered {
