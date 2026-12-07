@@ -55,8 +55,29 @@ pub fn save_json<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<()> {
     file.write_all(&json)?;
     file.sync_all()?;
     drop(file);
-    std::fs::rename(&tmp, path)?;
+    replace_file(&tmp, path)?;
     Ok(())
+}
+
+/// `rename` that replaces an existing target. On Windows (MoveFileEx with replace) it fails with
+/// "access denied" or "sharing violation" while an antivirus scanner, the search indexer or a
+/// backup tool has the target open for a moment, so it is retried a few times.
+pub fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut tries = 0;
+    loop {
+        match std::fs::rename(from, to) {
+            Err(e) if cfg!(windows) && tries < 8 && is_transient(&e) => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(15 * tries));
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Windows codes: 5 access denied, 32 sharing violation, 33 lock violation.
+fn is_transient(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::PermissionDenied || matches!(e.raw_os_error(), Some(5 | 32 | 33))
 }
 
 pub fn load_user_from(path: &Path) -> UserData {

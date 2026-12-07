@@ -462,7 +462,7 @@ fn detect_platform() -> Vec<DetectedPlayer> {
         ("mpv.net", &["mpv.net\\mpvnet.exe"]),
         ("VLC", &["VideoLAN\\VLC\\vlc.exe"]),
         ("MPC-HC", &["MPC-HC\\mpc-hc64.exe", "MPC-HC\\mpc-hc.exe"]),
-        ("PotPlayer", &["DAUM\\PotPlayer\\PotPlayerMini64.exe"]),
+        ("PotPlayer", &["DAUM\\PotPlayer\\PotPlayerMini64.exe", "DAUM\\PotPlayer\\PotPlayerMini.exe"]),
     ];
     let mut players = Vec::new();
     let add = |name: &str, path: PathBuf, players: &mut Vec<DetectedPlayer>| {
@@ -478,7 +478,11 @@ fn detect_platform() -> Vec<DetectedPlayer> {
             add(name, path, &mut players);
         }
     }
-    if let Some(path) = bases.iter().map(|b| b.join("MPC-BE x64\\mpc-be64.exe")).find(|p| p.is_file()) {
+    if let Some(path) = bases
+        .iter()
+        .flat_map(|b| ["MPC-BE x64\\mpc-be64.exe", "MPC-BE\\mpc-be.exe"].map(|r| b.join(r)))
+        .find(|p| p.is_file())
+    {
         add("MPC-BE", path, &mut players);
     }
     // Scoop installs mpv under the user profile.
