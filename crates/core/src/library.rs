@@ -441,7 +441,7 @@ impl Show {
 
     /// The show as saved for the boot shelf: what a card draws, without the file lists and the
     /// long texts.
-    pub(crate) fn for_boot(&self) -> Show {
+    pub fn for_boot(&self) -> Show {
         let mut show = self.clone();
         show.episodes = Vec::new();
         show.extras = Vec::new();

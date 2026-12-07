@@ -83,6 +83,19 @@ struct Live {
 
 thread_local! {
     static LIVE: Cell<Option<Live>> = const { Cell::new(None) };
+    /// The colour the window was last cleared to (see `ground`).
+    static CLEARED: Cell<Color> = const { Cell::new(BG) };
+}
+
+/// The colour to clear the window to at the start of a frame: the surface of the scheme shown
+/// last frame, so the full-window fill is one pass (`apply` only fills when the scheme moved
+/// during this frame).
+pub fn ground() -> Color {
+    let live = LIVE.take();
+    let c = live.as_ref().map_or(BG, |l| l.shown.surface);
+    LIVE.set(live);
+    CLEARED.set(c);
+    c
 }
 
 /// Sets this frame's scheme from `seed`: on a change the whole scheme crossfades from the one
@@ -106,7 +119,7 @@ pub fn apply(ui: &mut Ui, seed: u32) {
         live.shown = live.from.lerp(&live.to, t);
     }
     ui.pal = live.shown;
-    if live.shown.surface != BG {
+    if live.shown.surface != CLEARED.get() {
         let (w, h) = ui.size;
         ui.p.fill_rect(Rect::new(0.0, 0.0, w, h), live.shown.surface);
     }

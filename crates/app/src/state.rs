@@ -11,7 +11,7 @@ use tana_core::images::poster_width_for_card;
 use tana_core::library::{Shelf, Show, ShowKey};
 use tana_core::model::{Media, Settings};
 use tana_core::players::DetectedPlayer;
-use tana_kit::{Color, ImageCache, Rect, TextField};
+use tana_kit::{Color, ImageCache, Rect, Source, TextField};
 
 use crate::engine_link::Link;
 use crate::libraries::{self, HomeRow, Library};
@@ -259,6 +259,31 @@ impl AppState {
         (w, (w as f32 * 1.5).round() as u32)
     }
 
+    /// Starts decoding the posters of the first screen (home, a window of `size` logical px) with
+    /// the scale in `self.scale`, before the window exists, so the decode threads overlap the
+    /// window setup and the posters are ready for the first frame. Whatever is not done by then
+    /// pops in as usual: the first frame never waits. `waker` is called from the decode threads.
+    pub fn prefetch_posters(&mut self, waker: Arc<dyn Fn() + Send + Sync>, size: (f64, f64)) {
+        if self.route != Route::Home || self.shelf.shows.is_empty() {
+            return;
+        }
+        let (pw, ph) = self.poster_px();
+        // Cards across (the last one partly visible) and rows down (below the title bar; a row
+        // is the heading plus a card plus the gap).
+        let cols = (((size.0 as f32 - theme::GUTTER) / (theme::CARD_W + theme::CARD_GAP)).ceil() as usize).max(1);
+        let rows = (((size.1 as f32 - 48.0) / (theme::CARD_TOTAL_H + 80.0)).ceil() as usize).max(1);
+        let mut cache = ImageCache::new(8 << 20, waker);
+        for row in self.rows.iter().take(rows) {
+            for &i in row.shows.iter().take(cols) {
+                let show = &self.shelf.shows[i];
+                if let (Some(key), Some(path)) = (card::poster_key(show), &show.poster) {
+                    cache.request(key, Source::File(path.clone()), pw, ph);
+                }
+            }
+        }
+        self.images = Some(cache);
+    }
+
     pub fn set_scale(&mut self, scale: f32) {
         if (scale - self.scale).abs() < 0.001 {
             return;
@@ -319,9 +344,14 @@ impl AppState {
             Event::Settings(s) if self.settings_loaded && self.settings == s => return false,
             _ => {}
         }
+        let mut redraw = true;
         match ev {
             Event::Shelf(shelf) => {
                 let old = std::mem::replace(&mut self.shelf, shelf);
+                let route_before = self.route.clone();
+                // Derived state is always rebuilt below; only the repaint can be skipped, and
+                // only when a card page cannot look different (see `same_cards`).
+                let same = self.overlay_free() && same_cards(&old, &self.shelf);
                 self.shelf_gen += 1;
                 self.rebuild();
                 self.migrate_keys(&old);
@@ -335,6 +365,9 @@ impl AppState {
                     && let Some((key, episode)) = self.pending_play.take()
                 {
                     self.link.send(Command::Play { key, episode });
+                }
+                if same && self.route == route_before {
+                    redraw = false;
                 }
             }
             Event::Status(s) => self.status = s,
@@ -359,7 +392,17 @@ impl AppState {
             }
             Event::Playing { .. } | Event::PlayerClosed => {}
         }
-        true
+        redraw
+    }
+
+    /// Nothing is open over a card page that reads more of a show than a card draws: the route is
+    /// home or a library, and there is no sheet (also while one slides out), card menu or
+    /// filter hit list to keep in sync.
+    fn overlay_free(&self) -> bool {
+        matches!(self.route, Route::Home | Route::Library(_))
+            && self.sheet.is_none()
+            && self.sheet_exit.is_none()
+            && self.card_menu.is_none()
     }
 
     /// Whether `show` matches the filter text (case-insensitive substring of either title or
@@ -373,6 +416,19 @@ impl AppState {
                 has(&m.title_romaji) || m.title_english.as_deref().is_some_and(has) || m.title_native.as_deref().is_some_and(has)
             })
     }
+}
+
+/// Whether `new` draws the same cards as `old`: the same shows in the same order with equal
+/// card data, i.e. everything the boot file keeps (`Show::for_boot`, so a field added to `Show`
+/// is compared too), and the same folder lists. The file lists and long texts differ between the
+/// boot shelf and the first scan but only the show page reads them. When in doubt: `false`.
+fn same_cards(old: &Shelf, new: &Shelf) -> bool {
+    old.shows.len() == new.shows.len()
+        && old.unlinked_folders == new.unlinked_folders
+        && old.missing_dirs == new.missing_dirs
+        // an empty shelf draws a skeleton while provisional
+        && (old.provisional == new.provisional || !new.shows.is_empty())
+        && old.shows.iter().zip(&new.shows).all(|(a, b)| a.key == b.key && a.title == b.title && a.for_boot() == b.for_boot())
 }
 
 /// Where the show `key` of `old` went in `new`: the same folder under another key. `None` when
@@ -448,5 +504,31 @@ mod tests {
         st.on_engine(Event::Shelf(shelf(Vec::new())));
         st.on_engine(Event::Shelf(shelf(Vec::new())));
         assert_eq!(st.shelf_gen, g + 2);
+    }
+
+    #[test]
+    fn a_shelf_that_draws_the_same_cards_skips_the_repaint_but_rebuilds() {
+        let k = ShowKey::Media(7);
+        let mut st = AppState::new(None);
+        assert!(st.on_engine(Event::Shelf(shelf(vec![show(k.clone(), "/lib/A")]))));
+        let g = st.shelf_gen;
+
+        // the same card data (the file lists and texts are not drawn on a card page)
+        let mut same = show(k.clone(), "/lib/A");
+        same.episodes = Vec::new();
+        assert!(!st.on_engine(Event::Shelf(shelf(vec![same]))));
+        assert_eq!(st.shelf_gen, g + 1, "derived state is rebuilt anyway");
+
+        // a visible change repaints
+        let mut changed = show(k.clone(), "/lib/A");
+        changed.progress = 3;
+        assert!(st.on_engine(Event::Shelf(shelf(vec![changed.clone()]))));
+
+        // an open sheet or page reads more of the show: always repaint
+        st.sheet = Some(Sheet::AppSettings);
+        assert!(st.on_engine(Event::Shelf(shelf(vec![changed.clone()]))));
+        st.sheet = None;
+        st.route = Route::Show(k);
+        assert!(st.on_engine(Event::Shelf(shelf(vec![changed]))));
     }
 }

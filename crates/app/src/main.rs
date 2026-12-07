@@ -13,6 +13,8 @@ mod screens;
 mod state;
 mod theme;
 
+use std::sync::{Arc, OnceLock};
+
 use tana_core::engine::{self, Event as EngineEvent};
 use tana_core::images::poster_width_for_card;
 use tana_core::model::AfterPlay;
@@ -32,16 +34,37 @@ struct Tana {
     start_sent: bool,
     /// The focused widget at the end of the last frame (for `TANA_SCRIPT` checks).
     focus: Option<tana_kit::widgets::Id>,
+    /// The first frame polled the image cache.
+    polled: bool,
+    /// Where the display scale is remembered (None in scripted and headless runs).
+    scale_file: Option<std::path::PathBuf>,
 }
 
 impl App for Tana {
     type Msg = Msg;
 
     fn init(&mut self, cx: &mut Cx<Msg>) {
+        let guessed = self.st.scale;
         self.st.scale = cx.scale();
         self.st.size = cx.size();
         self.st.maximized = cx.is_maximized();
-        self.st.images = Some(ImageCache::new(8 << 20, cx.proxy().waker()));
+        let waker = cx.proxy().waker();
+        let _ = WAKER.set(waker.clone());
+        if (guessed - cx.scale()).abs() > 0.001 {
+            // The posters decoding since before the window were sized for another scale: drop
+            // them (the old cache's workers stop with it) and remember this scale for next time.
+            self.st.images = None;
+            if let Some(f) = &self.scale_file {
+                let _ = std::fs::write(f, cx.scale().to_string());
+            }
+        }
+        match &mut self.st.images {
+            // Posters decoded while the window was being made are in the first frame.
+            Some(cache) => {
+                cache.poll();
+            }
+            None => self.st.images = Some(ImageCache::new(8 << 20, waker)),
+        }
         self.st.apply_boot_env();
     }
 
@@ -117,7 +140,14 @@ impl App for Tana {
     }
 
     fn paint(&mut self, cx: &mut Cx<Msg>, p: &mut Painter) {
-        p.clear(theme::BG);
+        if !self.polled {
+            // Whatever the decode threads finished since `init`; the rest arrives by `Wake`.
+            self.polled = true;
+            if let Some(c) = &mut self.st.images {
+                c.poll();
+            }
+        }
+        p.clear(theme::ground());
         let (st, actions) = (&mut self.st, &mut self.actions);
         let focus = &mut self.focus;
         self.ui.reduce_motion = st.settings.reduce_motion;
@@ -230,8 +260,30 @@ impl Tana {
     }
 }
 
+/// The kit's waker, known once the window exists. The poster decode threads started in `main`
+/// call it; before it is set `init` collects their results itself.
+static WAKER: OnceLock<Arc<dyn Fn() + Send + Sync>> = OnceLock::new();
+
 fn main() {
-    let boot = engine::load_boot(&engine_link::dirs());
-    let app = Tana { st: AppState::new(boot), ui: UiState::new(theme::palette()), actions: Vec::new(), start_sent: false, focus: None };
+    let dirs = engine_link::dirs();
+    let boot = engine::load_boot(&dirs);
+    let mut st = AppState::new(boot);
+    // The display scale is only known with the window; the last one seen is the best guess for
+    // sizing the first posters (a wrong guess costs one discarded decode, see `init`).
+    let scale_file = dirs.boot_file.with_file_name("last-scale");
+    // Scripted and headless runs stay deterministic: their posters load on demand as before.
+    let plain = std::env::var_os("TANA_SCRIPT").is_none() && std::env::var_os("TANA_SCREENSHOT").is_none();
+    if plain {
+        if let Some(s) = std::fs::read_to_string(&scale_file).ok().and_then(|t| t.trim().parse::<f32>().ok()) {
+            st.scale = s.clamp(0.5, 4.0);
+        }
+        let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {
+            if let Some(w) = WAKER.get() {
+                w();
+            }
+        });
+        st.prefetch_posters(waker, WindowOpts::default().size);
+    }
+    let app = Tana { st, ui: UiState::new(theme::palette()), actions: Vec::new(), start_sent: false, focus: None, polled: false, scale_file: plain.then_some(scale_file) };
     tana_kit::run(app, WindowOpts::default());
 }
