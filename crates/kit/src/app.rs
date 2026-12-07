@@ -470,6 +470,8 @@ struct State<M: Send + 'static> {
     release_pending: bool,
     /// The shm pages were dropped since the last frame.
     released: bool,
+    /// Frames still to paint into a buffer whose pages were released (see `populate_pages`).
+    cold: u8,
 }
 
 /// Internal timer token (apps use small ones): drop the shm pages after this long without a frame.
@@ -491,6 +493,27 @@ fn release_pages((ptr, len): (usize, usize)) {
 }
 #[cfg(not(target_os = "linux"))]
 fn release_pages(_: (usize, usize)) {}
+
+/// Maps back the pages `release_pages` dropped, in one call: `MADV_POPULATE_WRITE` (Linux 5.14)
+/// skips the trap of every first-touch fault, which made the first frame after a release 13 to
+/// 15 ms at 1080p and 1440p. Where the kernel lacks it the call fails and the faults happen as
+/// before.
+#[cfg(target_os = "linux")]
+fn populate_pages(buf: &mut [u32]) {
+    const PAGE: usize = 4096;
+    const MADV_POPULATE_WRITE: libc::c_int = 23;
+    let (ptr, len) = (buf.as_mut_ptr() as usize, buf.len() * 4);
+    let start = (ptr + PAGE - 1) & !(PAGE - 1);
+    let end = (ptr + len) & !(PAGE - 1);
+    if end > start {
+        // SAFETY: the range lies inside `buf`, which is mapped and writable.
+        unsafe {
+            libc::madvise(start as *mut libc::c_void, end - start, MADV_POPULATE_WRITE);
+        }
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn populate_pages(_: &mut [u32]) {}
 
 #[cfg(target_os = "linux")]
 fn release_code() {
@@ -666,6 +689,10 @@ impl<A: App> Runner<A> {
         if first {
             trace("buffer mapped");
         }
+        if st.cold > 0 {
+            st.cold -= 1;
+            populate_pages(&mut buf);
+        }
         let paint_start = timed.then(Instant::now);
         {
             let mut p = Painter::new(&mut buf, size.width as usize, size.height as usize, st.cx.scale);
@@ -702,13 +729,15 @@ impl<A: App> Runner<A> {
             st.other_buf = st.prev_buf;
             st.prev_buf = Some(cur);
         }
-        if !st.interacted {
+        if !st.interacted && cur.1 <= RELEASE_MAX_BUF {
             // Startup, before the first input: nobody can feel a refault, and this keeps the
-            // launch peak (two buffers plus the engine starting) low.
+            // launch peak (two buffers plus the engine starting) low. Not for the buffers of a
+            // window above 1080p: their first frame after the input would stall.
             release_pages(cur);
             if let Some(other) = st.other_buf {
                 release_pages(other);
             }
+            st.cold = 2;
         }
         st.last_frame = Instant::now();
         st.released = false;
@@ -815,6 +844,7 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
             interacted: false,
             release_pending: false,
             released: false,
+            cold: 0,
         });
         self.flush(el);
     }
@@ -838,6 +868,7 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
                     for b in [st.prev_buf, st.other_buf].into_iter().flatten() {
                         if b.1 <= RELEASE_MAX_BUF {
                             release_pages(b);
+                            st.cold = 2;
                         }
                     }
                 }
