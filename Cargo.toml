@@ -1,6 +1,5 @@
 [workspace]
 resolver = "3"
-# legacy/gpui-app is the old GPUI front end, kept only for reference until the new one has parity.
 members = ["crates/core", "crates/kit", "crates/app"]
 
 [workspace.package]
