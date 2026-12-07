@@ -42,6 +42,13 @@ pub fn folder_name_keys(folder: &FolderScan) -> Vec<TitleKey> {
         .take(2);
     for file in from_files {
         let mut key = title_key(&file.parsed.title);
+        // "Title.S02E05": the file says the season even when its title does not.
+        if key.season.is_none()
+            && season.is_none()
+            && let Some(file_season) = file.parsed.season
+        {
+            key = key.with_season(file_season);
+        }
         if key.season.is_none() {
             key.season = season;
             key.part = key.part.or(part);
@@ -53,6 +60,9 @@ pub fn folder_name_keys(folder: &FolderScan) -> Vec<TitleKey> {
             keys.push(key);
         }
     }
+    // "Overlord 2" may be the second season of "Overlord".
+    let numbered: Vec<TitleKey> = keys.iter().filter_map(TitleKey::trailing_number_as_season).collect();
+    keys.extend(numbered);
     keys
 }
 

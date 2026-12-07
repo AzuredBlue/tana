@@ -20,6 +20,9 @@ pub struct TitleKey {
     /// The split cour / part when a season is also named ("Season 2 Part 2").
     pub part: Option<u32>,
     pub year: Option<i32>,
+    /// The name as written, lower case with single spaces: told apart from titles that differ only
+    /// in punctuation ("Love is War" and "Love is War?", "K-ON!" and "K-ON!!").
+    exact: String,
     /// True when the only marker was a bare "Part N" / "Cour N" (stored in `season` so
     /// standalone "Part 2" entries match both "Season 2" and "Season 1 Part 2").
     bare_part: bool,
@@ -36,11 +39,21 @@ static RELEASE_NOISE: LazyLock<Regex> = LazyLock::new(|| {
             web(?:[ .-]?dl|[ .-]?rip)? | bd(?:rip)? | blu[ .-]?ray | uhd | dvd(?:rip)? | hdtv | remux |
             aac | ddp | flac | opus | ac3 | eac3 | dts(?:-hd)? | truehd | lpcm |
             dual(?:[ .-]audio)? | multi[ .-]?subs? | msubs | uncensored | uncut | batch | complete |
-            repack\d* | proper\d*
+            repack\d* | proper\d* | nf | amzn | dsnp | hidive | adn | cr | jpn
         )\b",
     )
     .unwrap()
 });
+/// The scene group that closes a dotted release name ("x264-GROUP", "WEB-DL-GROUP").
+static SCENE_GROUP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b([xh]\.?26[45]|hevc|avc|av1|web[ .-]?dl|webrip|blu[ .-]?ray|bdrip|remux|aac|flac|ddp?)-[a-z0-9]+\s*$")
+        .unwrap()
+});
+/// "(01-12)", "(S01-S03)", "(1~24)": the episodes or seasons a batch folder holds.
+static BATCH_SPAN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\(\s*(?:s|e|ep|season\s*)?\d{1,4}\s*[-~–]\s*(?:s|e|ep|season\s*)?\d{1,4}\s*\)").unwrap()
+});
+static EMPTY_PARENS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\(\s*\)").unwrap());
 static YEAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\((\d{4})\)|\b((?:19|20)\d{2})\b").unwrap());
 static PART: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:part|cour)\s*(\d{1,2})\b|\b(\d{1,2})(?:st|nd|rd|th)\s+(?:part|cour)\b")
@@ -54,7 +67,8 @@ static SEASON: LazyLock<Regex> = LazyLock::new(|| {
       | \bstage\s*(\d{1,2})\b
       | \bs(\d{1,2})\b
       | \b(ii|iii|iv|v|vi)[\s\-]*$
-      | \b(second|third|fourth|fifth)\s+season\b",
+      | \b(second|third|fourth|fifth)\s+season\b
+      | 第\s*(\d{1,2})\s*(?:期|シーズン|季)",
     )
     .unwrap()
 });
@@ -78,6 +92,21 @@ fn roman(s: &str) -> Option<u32> {
     })
 }
 
+/// The plain letter of an accented Latin one ("Pokémon" is "Pokemon", "Ōoku" is "Ooku").
+fn fold_accent(c: char) -> char {
+    match c {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' => 'a',
+        'ç' => 'c',
+        'è' | 'é' | 'ê' | 'ë' | 'ē' => 'e',
+        'ì' | 'í' | 'î' | 'ï' | 'ī' => 'i',
+        'ñ' => 'n',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ō' => 'o',
+        'ù' | 'ú' | 'û' | 'ü' | 'ū' => 'u',
+        'ý' | 'ÿ' => 'y',
+        c => c,
+    }
+}
+
 /// Lower case, letters and digits only, words separated by single spaces.
 pub fn simplify(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -85,9 +114,16 @@ pub fn simplify(s: &str) -> String {
     for c in s.chars() {
         // "Ranma½" and "Ranma 1/2" should meet.
         let c = if c == '½' { ' ' } else { c };
-        if c.is_alphanumeric() {
+        if c == '×' {
+            // "SPY×FAMILY" is "Spy x Family".
+            if !space {
+                out.push(' ');
+            }
+            out.push_str("x ");
+            space = true;
+        } else if c.is_alphanumeric() {
             for lower in c.to_lowercase() {
-                out.push(lower);
+                out.push(fold_accent(lower));
             }
             space = false;
         } else if c == '\'' || c == '\u{2019}' {
@@ -109,14 +145,36 @@ struct Stripped {
     season_end: Option<u32>,
     part: Option<u32>,
     year: Option<i32>,
+    exact: String,
     bare_part: bool,
 }
 
 fn strip_title(title: &str) -> Stripped {
+    let stripped = strip_title_with(title, true);
+    // "[Oshi no Ko] 2nd Season": the brackets are the show's name, not a group tag.
+    if stripped.base.is_empty() && title.contains(['[', '{']) {
+        let unwrapped = strip_title_with(title, false);
+        if !unwrapped.base.is_empty() {
+            return unwrapped;
+        }
+    }
+    stripped
+}
+
+fn strip_title_with(title: &str, drop_brackets: bool) -> Stripped {
     // Groups, release tags and resolution noise are no part of the show's name, and must go before
     // the season is read: "Mob Psycho 100 II [BD 1080p]" is season 2, "[Judas] Nana" is "Nana".
-    let without_brackets = BRACKETS.replace_all(title, " ");
-    let cleaned = RELEASE_NOISE.replace_all(&without_brackets, " ");
+    let without_brackets = if drop_brackets {
+        BRACKETS.replace_all(title, " ")
+    } else {
+        title.replace(['[', ']', '{', '}'], " ").into()
+    };
+    let without_group = SCENE_GROUP.replace(&without_brackets, "$1");
+    let without_span = BATCH_SPAN.replace_all(&without_group, " ");
+    let cleaned = RELEASE_NOISE.replace_all(&without_span, " ");
+    // "(1080p)" leaves "()" behind, which would hide a roman numeral at the end.
+    let cleaned = EMPTY_PARENS.replace_all(&cleaned, " ");
+    let exact = exact_form(&cleaned);
 
     let mut year = None;
     let without_year = YEAR
@@ -158,7 +216,8 @@ fn strip_title(title: &str) -> Stripped {
     let mut season = None;
     let without_season = SEASON
         .replace_all(&without_part, |caps: &regex_lite::Captures| {
-            let found = (1..=4)
+            let found = [1, 2, 3, 4, 7]
+                .into_iter()
                 .find_map(|i| caps.get(i).and_then(|m| m.as_str().parse().ok()))
                 .or_else(|| caps.get(5).and_then(|m| roman(m.as_str())))
                 .or_else(|| caps.get(6).and_then(|m| roman(m.as_str())));
@@ -177,15 +236,37 @@ fn strip_title(title: &str) -> Stripped {
             (s, p) => (s, None, p, false),
         },
     };
-    Stripped { base: simplify(&without_season), season, season_end, part, year, bare_part }
+    Stripped { base: simplify(&without_season), season, season_end, part, year, exact, bare_part }
 }
 
 pub fn title_key(title: &str) -> TitleKey {
-    let Stripped { mut base, season, season_end, part, year, bare_part } = strip_title(title);
+    let Stripped { mut base, season, season_end, part, year, exact, bare_part } = strip_title(title);
     if base.is_empty() {
         base = simplify(title);
     }
-    TitleKey { base, season, season_end, part, year, bare_part }
+    TitleKey { base, season, season_end, part, year, exact, bare_part }
+}
+
+impl TitleKey {
+    /// "Overlord 2": a sequel number written as a plain digit, read as season 2 of "Overlord".
+    /// Only a last word of 2 to 9 after at least one more word; the key as written stays the
+    /// primary reading, since "Kaiju No. 8" and "Steins;Gate 0" really end in a number.
+    pub fn trailing_number_as_season(&self) -> Option<TitleKey> {
+        if self.season.is_some() || self.part.is_some() {
+            return None;
+        }
+        let (head, last) = self.base.rsplit_once(' ')?;
+        let n: u32 = last.parse().ok().filter(|n| (2..=9).contains(n))?;
+        Some(TitleKey { base: head.to_string(), season: Some(n), exact: String::new(), ..self.clone() })
+    }
+
+    /// The same name for a file marked "S02E05": its season, when the name itself has none.
+    pub fn with_season(mut self, season: u32) -> TitleKey {
+        if self.season.is_none() && season >= 1 {
+            self.season = Some(season);
+        }
+        self
+    }
 }
 
 /// Whether `title` carries no show name of its own once season and year markers are removed
@@ -208,6 +289,23 @@ fn similarity(a: &str, b: &str) -> f64 {
     strsim::sorensen_dice(&a, &b)
 }
 
+/// The name with only the punctuation that can tell two titles apart left in ("?" and "!"), as
+/// "Love is War?" and "K-ON!!" show; colons and dashes may be lost to a file system.
+fn exact_form(s: &str) -> String {
+    let marked: String = s
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '?' || c == '!' { c } else { ' ' })
+        .collect();
+    marked.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// Whether two titles have the same words except for some that are numbers on both sides.
+fn differs_only_in_numbers(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<&str>, Vec<&str>) = (a.split_whitespace().collect(), b.split_whitespace().collect());
+    let number = |w: &str| w.chars().all(|c| c.is_ascii_digit());
+    a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| x == y || (number(x) && number(y)))
+}
+
 /// The seasons a key covers; no marker means the first.
 fn span_of(key: &TitleKey) -> (u32, u32) {
     let first = key.season.unwrap_or(1);
@@ -227,6 +325,10 @@ fn contained_words(short: &str, long: &str) -> bool {
 /// How well a name found on disk fits one AniList title, from 0 to about 1.1.
 pub fn score_keys(disk: &TitleKey, title: &TitleKey) -> f64 {
     let mut score = similarity(&disk.base, &title.base);
+    // "Title 2" and "Title 3" are close in letters, and different shows.
+    if disk.base != title.base && differs_only_in_numbers(&disk.base, &title.base) {
+        score = score.min(0.7);
+    }
     // A name that is only part of the other ("Frieren" in "Sousou no Frieren", "Love Live!" in
     // "Love Live! Sunshine!!", "Steins;Gate" in "Steins;Gate 0") cannot say which entry it is: it
     // stays below CONFIDENT, so a spinoff is never linked on its own and the user picks in search.
@@ -272,6 +374,9 @@ pub fn score_keys(disk: &TitleKey, title: &TitleKey) -> f64 {
             score += 0.03;
         }
     }
+    if !disk.exact.is_empty() && disk.exact == title.exact {
+        score += 0.03;
+    }
     match (disk.year, title.year) {
         (Some(a), Some(b)) if a == b => score += 0.05,
         (Some(_), Some(_)) => score -= 0.15,
@@ -285,6 +390,9 @@ pub fn media_titles(media: &Media) -> Vec<&str> {
     let mut titles: Vec<&str> = Vec::with_capacity(4 + media.synonyms.len());
     titles.push(&media.title_romaji);
     if let Some(t) = &media.title_english {
+        titles.push(t);
+    }
+    if let Some(t) = &media.title_native {
         titles.push(t);
     }
     titles.extend(media.synonyms.iter().map(String::as_str));
