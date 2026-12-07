@@ -1869,6 +1869,40 @@ mod tests {
         stop(handle, rx);
     }
 
+    /// The request budget of an ordinary day: the first launch reads the list once, and a launch
+    /// or a return to the window soon after asks AniList nothing at all.
+    #[test]
+    fn a_relaunch_with_a_fresh_cache_asks_nothing() {
+        let tmp = TempDir::new();
+        let lib = tmp.0.join("lib");
+        for (folder, file) in [FRIEREN, UNKNOWN] {
+            std::fs::create_dir_all(lib.join(folder)).unwrap();
+            std::fs::write(lib.join(folder).join(file), b"abc").unwrap();
+        }
+        let dirs = Dirs::under(&tmp.0);
+        let mut data = UserData::default();
+        data.settings.library_dirs = vec![lib.clone()];
+        data.settings.anilist_user = "me".into();
+        std::fs::create_dir_all(dirs.user_file.parent().unwrap()).unwrap();
+        store::save_user_to(&dirs.user_file, &data).unwrap();
+
+        let fake = frieren_fake();
+        let (handle, rx) = start_on(&dirs, &fake);
+        settle(&rx, &fake);
+        let first = requests(&fake);
+        assert!(first.list_full + first.list_light == 1 && first.search == 0, "first launch: {first:?}");
+        stop(handle, rx);
+
+        let (handle, rx) = start_on(&dirs, &fake);
+        settle(&rx, &fake);
+        for command in [Command::SetFocused(false), Command::SetFocused(true), Command::Rescan] {
+            handle.send(command);
+        }
+        settle(&rx, &fake);
+        assert_eq!(requests(&fake), first, "a relaunch and a refocus soon after");
+        stop(handle, rx);
+    }
+
     #[test]
     fn with_a_username_nothing_is_searched_automatically_but_manual_search_works() {
         let h = Harness::start("me", &[FRIEREN, UNKNOWN], frieren_fake());
