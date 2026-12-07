@@ -13,23 +13,47 @@ use crate::model::Media;
 #[derive(Debug, Clone, PartialEq)]
 pub struct TitleKey {
     pub base: String,
-    /// The season (or stage, part, cour) named; for a span ("2nd - 3rd STAGE") its first number.
+    /// The season (or stage) named; for a span ("2nd - 3rd STAGE") its first number.
     pub season: Option<u32>,
     /// The last number of a span of seasons ("2nd & 3rd STAGE" is 2 to 3).
     pub season_end: Option<u32>,
+    /// The split cour / part when a season is also named ("Season 2 Part 2").
+    pub part: Option<u32>,
     pub year: Option<i32>,
+    /// True when the only marker was a bare "Part N" / "Cour N" (stored in `season` so
+    /// standalone "Part 2" entries match both "Season 2" and "Season 1 Part 2").
+    bare_part: bool,
 }
 
+static BRACKETS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[[^\]]*\]|\{[^}]*\}").unwrap());
+static RELEASE_NOISE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?ix)
+        \b(?:ddp?|dd|eac3|ac3|aac|flac|opus|dts(?:-hd)?(?:\s*ma)?)\s*\d\.\d\b
+      | \b(?:
+            \d{3,4}p | 4k | \d{3,4}x\d{3,4} | [xh]\.?26[45] | hevc | avc | av1 |
+            hi10p? | 10\s?bits? | 8\s?bits? |
+            web(?:[ .-]?dl|[ .-]?rip)? | bd(?:rip)? | blu[ .-]?ray | uhd | dvd(?:rip)? | hdtv | remux |
+            aac | ddp | flac | opus | ac3 | eac3 | dts(?:-hd)? | truehd | lpcm |
+            dual(?:[ .-]audio)? | multi[ .-]?subs? | msubs | uncensored | uncut | batch | complete |
+            repack\d* | proper\d*
+        )\b",
+    )
+    .unwrap()
+});
 static YEAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\((\d{4})\)|\b((?:19|20)\d{2})\b").unwrap());
+static PART: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:part|cour)\s*(\d{1,2})\b|\b(\d{1,2})(?:st|nd|rd|th)\s+(?:part|cour)\b")
+        .unwrap()
+});
 static SEASON: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?ix)
         \b(?:season|saison|temporada|staffel)\s*(\d{1,2})\b
-      | \b(\d{1,2})(?:st|nd|rd|th)\s+(?:season|stage|part|cour)\b
+      | \b(\d{1,2})(?:st|nd|rd|th)\s+(?:season|stage)\b
       | \bstage\s*(\d{1,2})\b
       | \bs(\d{1,2})\b
-      | \b(?:part|cour)\s*(\d{1,2})\b
-      | \b(ii|iii|iv|v|vi)\s*$
+      | \b(ii|iii|iv|v|vi)[\s\-]*$
       | \b(second|third|fourth|fifth)\s+season\b",
     )
     .unwrap()
@@ -83,13 +107,20 @@ struct Stripped {
     base: String,
     season: Option<u32>,
     season_end: Option<u32>,
+    part: Option<u32>,
     year: Option<i32>,
+    bare_part: bool,
 }
 
 fn strip_title(title: &str) -> Stripped {
+    // Groups, release tags and resolution noise are no part of the show's name, and must go before
+    // the season is read: "Mob Psycho 100 II [BD 1080p]" is season 2, "[Judas] Nana" is "Nana".
+    let without_brackets = BRACKETS.replace_all(title, " ");
+    let cleaned = RELEASE_NOISE.replace_all(&without_brackets, " ");
+
     let mut year = None;
     let without_year = YEAR
-        .replace_all(title, |caps: &regex_lite::Captures| {
+        .replace_all(&cleaned, |caps: &regex_lite::Captures| {
             year = caps
                 .get(1)
                 .or(caps.get(2))
@@ -112,13 +143,25 @@ fn strip_title(title: &str) -> Stripped {
             " "
         })
         .into_owned();
+
+    let mut part: Option<u32> = None;
+    let without_part = PART
+        .replace_all(&without_range, |caps: &regex_lite::Captures| {
+            let found = (1..=2).find_map(|i| caps.get(i).and_then(|m| m.as_str().parse().ok()));
+            if part.is_none() {
+                part = found;
+            }
+            " "
+        })
+        .into_owned();
+
     let mut season = None;
     let without_season = SEASON
-        .replace_all(&without_range, |caps: &regex_lite::Captures| {
-            let found = (1..=5)
+        .replace_all(&without_part, |caps: &regex_lite::Captures| {
+            let found = (1..=4)
                 .find_map(|i| caps.get(i).and_then(|m| m.as_str().parse().ok()))
-                .or_else(|| caps.get(6).and_then(|m| roman(m.as_str())))
-                .or_else(|| caps.get(7).and_then(|m| roman(m.as_str())));
+                .or_else(|| caps.get(5).and_then(|m| roman(m.as_str())))
+                .or_else(|| caps.get(6).and_then(|m| roman(m.as_str())));
             if season.is_none() {
                 season = found;
             }
@@ -126,19 +169,23 @@ fn strip_title(title: &str) -> Stripped {
         })
         .into_owned();
 
-    let (season, season_end) = match span {
-        Some((a, b)) => (Some(a), Some(b)),
-        None => (season.filter(|&s| s > 0), None),
+    let part = part.filter(|&p| p > 0);
+    let (season, season_end, part, bare_part) = match span {
+        Some((a, b)) => (Some(a), Some(b), part, false),
+        None => match (season.filter(|&s| s > 0), part) {
+            (None, Some(p)) => (Some(p), None, None, true),
+            (s, p) => (s, None, p, false),
+        },
     };
-    Stripped { base: simplify(&without_season), season, season_end, year }
+    Stripped { base: simplify(&without_season), season, season_end, part, year, bare_part }
 }
 
 pub fn title_key(title: &str) -> TitleKey {
-    let Stripped { mut base, season, season_end, year } = strip_title(title);
+    let Stripped { mut base, season, season_end, part, year, bare_part } = strip_title(title);
     if base.is_empty() {
         base = simplify(title);
     }
-    TitleKey { base, season, season_end, year }
+    TitleKey { base, season, season_end, part, year, bare_part }
 }
 
 /// Whether `title` carries no show name of its own once season and year markers are removed
@@ -182,16 +229,35 @@ pub fn score_keys(disk: &TitleKey, title: &TitleKey) -> f64 {
         }
     }
     // Sequel markers tell titles apart: "2nd - 3rd STAGE" is not "1st STAGE", an exact span wins.
-    let (disk_span, title_span) = (span_of(disk), span_of(title));
-    if disk_span == title_span {
-        if disk.season.is_some() && title.season.is_some() {
-            score += 0.05;
-        }
-    } else if disk_span.0 <= title_span.1 && title_span.0 <= disk_span.1 {
-        // "Stage 2" against "2nd & 3rd Stage": a part of it, not the same entry.
-        score -= 0.12;
+    let part_matches_bare_season = (disk.season == Some(1)
+        && disk.part.is_some()
+        && title.bare_part
+        && title.season == disk.part)
+        || (title.season == Some(1)
+            && title.part.is_some()
+            && disk.bare_part
+            && disk.season == title.part);
+    if part_matches_bare_season {
+        score += 0.05;
     } else {
-        score -= 0.35;
+        let (disk_span, title_span) = (span_of(disk), span_of(title));
+        if disk_span == title_span {
+            if disk.season.is_some() && title.season.is_some() {
+                score += 0.05;
+            }
+        } else if disk_span.0 <= title_span.1 && title_span.0 <= disk_span.1 {
+            // "Stage 2" against "2nd & 3rd Stage": a part of it, not the same entry.
+            score -= 0.12;
+        } else {
+            score -= 0.35;
+        }
+        let disk_part = disk.part.unwrap_or(1);
+        let title_part = title.part.unwrap_or(1);
+        if disk_part != title_part {
+            score -= 0.25;
+        } else if disk.part.is_some() && title.part.is_some() {
+            score += 0.03;
+        }
     }
     match (disk.year, title.year) {
         (Some(a), Some(b)) if a == b => score += 0.05,
@@ -321,5 +387,51 @@ mod tests {
         assert!(score_keys(&disk, &title_key("Aoashi")) < 0.72);
         let disk = title_key("Frieren");
         assert!(score_keys(&disk, &title_key("Sousou no Frieren")) >= 0.86);
+    }
+
+    #[test]
+    fn split_cour_does_not_collide_with_plain_season() {
+        let s2 = title_key("Mushoku Tensei Season 2");
+        let s2p2 = title_key("Mushoku Tensei Season 2 Part 2");
+        assert_eq!((s2.season, s2.part), (Some(2), None));
+        assert_eq!((s2p2.season, s2p2.part), (Some(2), Some(2)));
+        assert!(score_keys(&s2, &s2) >= CONFIDENT);
+        assert!(score_keys(&s2, &s2p2) < CONFIDENT);
+        assert!(score_keys(&s2p2, &s2p2) >= CONFIDENT);
+        assert!(score_keys(&s2p2, &s2) < CONFIDENT);
+
+        let spyx_s1p2 = title_key("Spy x Family Season 1 Part 2");
+        let spyx_p1 = title_key("SPY×FAMILY");
+        let spyx_p2 = title_key("SPY×FAMILY Part 2");
+        assert_eq!((spyx_s1p2.season, spyx_s1p2.part), (Some(1), Some(2)));
+        assert!(score_keys(&spyx_s1p2, &spyx_p1) < CONFIDENT);
+        assert!(score_keys(&spyx_s1p2, &spyx_p2) >= CONFIDENT);
+        // The entry spelled "Part 2" alone knows no season: it is the second part of season 1.
+        assert!(score_keys(&spyx_p2, &spyx_s1p2) >= CONFIDENT);
+    }
+
+    #[test]
+    fn release_tags_are_stripped_before_season_and_short_titles_match() {
+        let mob = title_key("Mob Psycho 100 II [BD 1080p]");
+        assert_eq!((mob.base.as_str(), mob.season), ("mob psycho 100", Some(2)));
+        assert!(score_keys(&mob, &title_key("Mob Psycho 100 II")) >= CONFIDENT);
+
+        let nana = title_key("[Judas] Nana [BD 1080p]");
+        assert_eq!(nana.base, "nana");
+        assert!(score_keys(&nana, &title_key("Nana")) >= CONFIDENT);
+
+        let kon = title_key("K-On! [1080p]");
+        assert_eq!(kon.base, "k on");
+        assert!(score_keys(&kon, &title_key("K-ON!")) >= CONFIDENT);
+    }
+
+    #[test]
+    fn numbers_inside_titles_stay_titles() {
+        for title in ["86", "Mob Psycho 100", "Kaiju No. 8", "Zom 100"] {
+            let key = title_key(title);
+            assert_eq!(key.season, None, "{title}");
+            assert_eq!(key.base, simplify(title), "{title}");
+        }
+        assert_eq!(title_key("86 Eighty Six").base, "86 eighty six");
     }
 }

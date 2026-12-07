@@ -33,7 +33,7 @@ fn key_for(path: &str, windows: bool) -> String {
 /// "Sousou no Frieren - 01" is season 2, not season 1).
 pub fn folder_name_keys(folder: &FolderScan) -> Vec<TitleKey> {
     let folder_key = title_key(&folder.name);
-    let (season, year) = (folder_key.season, folder_key.year);
+    let (season, part, year) = (folder_key.season, folder_key.part, folder_key.year);
     let mut keys = vec![folder_key];
     let from_files = folder
         .files
@@ -42,7 +42,12 @@ pub fn folder_name_keys(folder: &FolderScan) -> Vec<TitleKey> {
         .take(2);
     for file in from_files {
         let mut key = title_key(&file.parsed.title);
-        key.season = key.season.or(season);
+        if key.season.is_none() {
+            key.season = season;
+            key.part = key.part.or(part);
+        } else if key.season == season {
+            key.part = key.part.or(part);
+        }
         key.year = key.year.or(year);
         if !keys.contains(&key) {
             keys.push(key);
@@ -1037,6 +1042,30 @@ mod tests {
         let f = folder("Blue Box Season 2", &[("Blue.Box.S02E05.Its.Back.1080p.mkv", 1)]);
         let keys = folder_name_keys(&f);
         assert!(keys.iter().any(|k| k.base == "blue box"));
+    }
+
+    #[test]
+    fn a_split_cour_folder_is_not_its_plain_season() {
+        // The file names only the season ("Mushoku Tensei S2"); the folder's "Part 2" rides along.
+        let files = [("[SubsPlease] Mushoku Tensei S2 - 01 (1080p) [AAAAAAAA].mkv", 1)];
+        let part2 = folder("Mushoku Tensei: Jobless Reincarnation Season 2 Part 2", &files);
+        let keys = folder_name_keys(&part2);
+        assert!(keys.iter().all(|k| (k.season, k.part) == (Some(2), Some(2))), "{keys:?}");
+
+        let plain = folder("Mushoku Tensei: Jobless Reincarnation Season 2", &files);
+        let list = vec![
+            media(1, "Mushoku Tensei II: Isekai Ittara Honki Dasu", Some("Mushoku Tensei: Jobless Reincarnation Season 2")),
+            media(
+                2,
+                "Mushoku Tensei II: Isekai Ittara Honki Dasu Part 2",
+                Some("Mushoku Tensei: Jobless Reincarnation Season 2 Part 2"),
+            ),
+        ];
+        let cache = list_cache(list, "me");
+        let mut user = user_with_list("me");
+        match_locally(&[plain.clone(), part2.clone()], &cache, &mut user);
+        assert_eq!(linked(&user, &plain), Some(1));
+        assert_eq!(linked(&user, &part2), Some(2));
     }
 
     // ---- offset ----
