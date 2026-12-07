@@ -201,12 +201,13 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
 
         // ---- colour
         y = forms::section(ui, x, y, w, "Colour", Some("Every colour in tana follows the one you pick."));
-        if let Some(seed) = swatches(ui, Rect::new(x, y, w, SWATCH + 24.0), settings.theme_seed) {
+        let swatch_h = swatches_height(w);
+        if let Some(seed) = swatches(ui, Rect::new(x, y, w, swatch_h), settings.theme_seed) {
             let mut s = settings.clone();
             s.theme_seed = seed;
             out.push(Action::SetSettings(Box::new(s)));
         }
-        y += SWATCH + 24.0 + 28.0;
+        y += swatch_h + 28.0;
 
         // ---- motion
         y = forms::section(ui, x, y, w, "Motion", None);
@@ -273,6 +274,20 @@ fn libraries_section(ui: &mut Ui, st: &AppState, out: &mut Vec<Action>, settings
 /// A colour swatch's size and the gap between swatches.
 const SWATCH: f32 = 40.0;
 const SWATCH_GAP: f32 = 4.0;
+const SWATCH_PAD: f32 = 12.0;
+
+/// Swatches per row for a container `w` wide: all of them when they fit with a gap, else the
+/// seeds are split over two rows.
+fn swatch_cols(w: f32) -> usize {
+    let n = SEEDS.len();
+    let need = n as f32 * SWATCH + (n - 1) as f32 * SWATCH_GAP + 2.0 * SWATCH_PAD;
+    if need <= w { n } else { n.div_ceil(2) }
+}
+
+fn swatches_height(w: f32) -> f32 {
+    let rows = SEEDS.len().div_ceil(swatch_cols(w));
+    rows as f32 * SWATCH + (rows - 1) as f32 * SWATCH_GAP + 2.0 * SWATCH_PAD
+}
 
 /// The primary, secondary and tertiary of each offered seed (worked out once).
 fn swatch_colours() -> [[tana_kit::Color; 3]; SEEDS.len()] {
@@ -298,10 +313,11 @@ fn swatches(ui: &mut Ui, area: Rect, current: u32) -> Option<u32> {
     let mut chosen = None;
     // one connected-row container, the swatches spread evenly inside it
     ui.p.fill_rounded_rect(area, 20.0, surface_container());
-    let n = SEEDS.len() as f32;
-    let step = ((area.w - 24.0 - SWATCH) / (n - 1.0)).max(SWATCH + SWATCH_GAP);
+    let cols = swatch_cols(area.w);
+    let step = if cols > 1 { (area.w - 2.0 * SWATCH_PAD - SWATCH) / (cols - 1) as f32 } else { 0.0 };
     for (i, &(name, seed)) in SEEDS.iter().enumerate() {
-        let r = Rect::new(area.x + 12.0 + i as f32 * step, area.y + 12.0, SWATCH, SWATCH);
+        let (col, row) = (i % cols, i / cols);
+        let r = Rect::new(area.x + SWATCH_PAD + col as f32 * step, area.y + SWATCH_PAD + row as f32 * (SWATCH + SWATCH_GAP), SWATCH, SWATCH);
         let sid = id("sa-seed", i as u32);
         let resp = ui.control(sid, r);
         if resp.hovered {
