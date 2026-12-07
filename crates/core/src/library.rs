@@ -595,16 +595,31 @@ fn goanime_order(a: &Show, b: &Show) -> Ordering {
 }
 
 /// The offset that makes a folder's episode numbers AniList's: when the show's length is known and
-/// every number is above it, the files count on from an earlier season ("- 25" for episode 1).
+/// the numbers count on from an earlier season ("- 25" for episode 1).
 fn auto_offset(numbers: &[u32], media: Option<&Media>) -> i32 {
-    let (Some(total), Some(&min), Some(&max)) =
-        (media.and_then(|m| m.episodes), numbers.iter().min(), numbers.iter().max())
+    let (Some(total), Some(&min), Some(&max)) = (media.and_then(|m| m.episodes), numbers.iter().min(), numbers.iter().max())
     else {
         return 0;
     };
-    // Every number is past the end, or some are but the whole run fits ("S06E04" to "S06E12" of
-    // an 11 episode entry whose first three Netflix numbers belong to the entry before it).
-    if min > total || (max > total && max - min < total) { 1 - min as i32 } else { 0 }
+    if total == 0 || max <= total {
+        return 0;
+    }
+    let span = max - min + 1;
+    // A run as long as the season is the whole season, counted on from the earlier ones
+    // ("S03E49..E72" of a 24 episode third season is 1..24).
+    if span >= total {
+        return 1 - min as i32;
+    }
+    // Every number is past the end: land on a season boundary (49..51 of 24 is 1..3, 15..24 of
+    // 12 is 3..12), never on episode 1 of a season the run is only the tail of.
+    if min > total {
+        return -(((min - 1) / total * total) as i32);
+    }
+    // The run starts inside the season and spills past its end: the numbering of a franchise split
+    // into stages ("S06E04".."E12" of an 11 episode entry, the first three numbers being the
+    // earlier stage). A season that fits except for a file or two past the end ("10".."13" of 12,
+    // where 13 is an OVA) keeps its numbers.
+    if span * 2 > total { 1 - min as i32 } else { 0 }
 }
 
 /// The episode numbers of a folder's direct, non-extra files.
@@ -1104,6 +1119,41 @@ mod tests {
         m.episodes = Some(12);
         let cache = all_listed(vec![m]);
         assert_eq!(build_shelf(&[f], &cache, &user, 0).shows[0].offset, 0);
+    }
+
+    #[test]
+    fn a_partial_season_keeps_its_own_numbers() {
+        let shelf_of = |numbers: std::ops::RangeInclusive<u32>, total: u32| {
+            let names: Vec<(String, i64)> = numbers
+                .map(|n| (format!("[Group] Show - {n:02} [1080p].mkv"), n as i64))
+                .collect();
+            let refs: Vec<(&str, i64)> = names.iter().map(|(n, at)| (n.as_str(), *at)).collect();
+            let f = folder("Show", &refs);
+            let mut m = media(7, "Show", None);
+            m.episodes = Some(total);
+            let cache = all_listed(vec![m]);
+            let mut user = UserData::default();
+            user.links.insert(link_key(&f.path), FolderLink { media_id: Some(7), ..Default::default() });
+            build_shelf(&[f], &cache, &user, 0).shows.remove(0)
+        };
+        let numbers = |show: &Show| -> Vec<u32> {
+            show.episodes.iter().filter(|e| !e.files.is_empty()).map(|e| e.number).collect()
+        };
+
+        // 15..24 count on from earlier seasons of 12: they are this season's 3..12, not 1..10.
+        let show = shelf_of(15..=24, 12);
+        assert_eq!(show.offset, -12);
+        assert_eq!(numbers(&show), (3..=12).collect::<Vec<_>>());
+
+        // A whole season's worth of numbers is that season, whatever its length.
+        let show = shelf_of(15..=26, 12);
+        assert_eq!(show.offset, -14);
+        assert_eq!(numbers(&show), (1..=12).collect::<Vec<_>>());
+
+        // 10..13 of a 12 episode show: only 13 is past the end (an OVA), so nothing is renumbered.
+        let show = shelf_of(10..=13, 12);
+        assert_eq!(show.offset, 0);
+        assert_eq!(numbers(&show), vec![10, 11, 12, 13]);
     }
 
     // ---- shelf and progress ----
