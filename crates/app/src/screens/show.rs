@@ -278,7 +278,7 @@ pub fn human_size(bytes: u64) -> String {
 }
 
 /// `~` for the home folder.
-fn tidy_path(p: &std::path::Path) -> String {
+pub fn tidy_path(p: &std::path::Path) -> String {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).filter(|h| !h.is_empty());
     match home.as_deref().map(std::path::Path::new).and_then(|h| p.strip_prefix(h).ok()) {
         Some(rest) if rest.as_os_str().is_empty() => "~".into(),

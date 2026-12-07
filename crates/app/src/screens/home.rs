@@ -39,7 +39,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         if shelf.provisional || st.status.syncing {
             card::skeleton_rows(ui, view, 2);
         } else {
-            ui.text(view, "Nothing here yet.", &BODY.s, on_surface_variant(), Align::Center);
+            empty_state(ui, st, out, view);
         }
         return;
     }
@@ -76,6 +76,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             return y + card::grid(ui, st, out, &shelf, &hits, 0, (y, w)) + 32.0 - y0;
         }
 
+        y = missing_notice(ui, st, out, y, w);
         if let Some(idx) = hero {
             hero_slot(ui, st, out, &shelf, idx, Rect::new(GUTTER, y, w - 2.0 * GUTTER, HERO_H));
             y += HERO_H + 32.0;
@@ -146,6 +147,45 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     st.rows = all_rows;
     st.home.scroll = scroll;
     st.home.rows = hs;
+}
+
+/// Home with no shows at all: say why and what to do. Either the library folders are not there
+/// (an unplugged drive), or they hold nothing tana reads as a show.
+fn empty_state(ui: &mut Ui, st: &AppState, out: &mut Vec<Action>, view: Rect) {
+    let dirs = &st.settings.library_dirs;
+    let all_missing = !dirs.is_empty() && dirs.iter().all(|d| st.shelf.missing_dirs.contains(d));
+    let (title, body) = if all_missing {
+        let first = dirs.first().map(|d| super::show::tidy_path(d)).unwrap_or_default();
+        ("Your anime folder isn't there", format!("{first} can't be found. Connect the drive it is on, or choose another folder in Settings."))
+    } else {
+        ("No shows found yet", "tana reads one folder per show inside your library folders. Add the folder your anime is saved in, or check the one you chose.".to_string())
+    };
+    let w = 520.0_f32.min(view.w - 2.0 * GUTTER);
+    let x = view.x + (view.w - w) / 2.0;
+    let mut y = view.y + view.h * 0.3;
+    ui.text(Rect::new(x, y, w, PAGE_TITLE.lh), title, &PAGE_TITLE.s, on_surface(), Align::Left);
+    y += PAGE_TITLE.lh + 12.0;
+    let lines = ui.text_wrapped(Rect::new(x, y, w, 0.0), 4, BODY.lh, &body, &BODY.s, on_surface_variant());
+    y += lines.max(1) as f32 * BODY.lh + 24.0;
+    let open = Button::new(id("empty-settings", 0), "Open settings").icon(Icon::Gear).variant(ButtonVariant::Filled).size(ButtonSize::S);
+    if open.show_at(ui, x, y).clicked {
+        out.push(Action::OpenSheet(crate::state::Sheet::AppSettings));
+    }
+}
+
+/// A line over the rows while a library folder is missing (its shows are not listed).
+fn missing_notice(ui: &mut Ui, st: &AppState, out: &mut Vec<Action>, y: f32, w: f32) -> f32 {
+    let Some(dir) = st.shelf.missing_dirs.first() else { return y };
+    let more = st.shelf.missing_dirs.len() - 1;
+    let path = super::show::tidy_path(dir);
+    let text = if more == 0 { format!("{path} can't be found, so its shows are not listed.") } else { format!("{path} and {more} more can't be found, so their shows are not listed.") };
+    let bw = 140.0;
+    let tw = ui.tx.draw_ellipsis(ui.p, &text, GUTTER, ui.tx.baseline_in(y, 32.0, &BODY.s), (w - 2.0 * GUTTER - bw).max(80.0), &BODY.s, tertiary());
+    let b = Button::new(id("missing-settings", 0), "Open settings").variant(ButtonVariant::Text).size(ButtonSize::XS);
+    if b.show_at(ui, GUTTER + tw + 8.0, y).clicked {
+        out.push(Action::OpenSheet(crate::state::Sheet::AppSettings));
+    }
+    y + 32.0 + 16.0
 }
 
 /// "5 hours ago", "yesterday", "3 weeks ago".
