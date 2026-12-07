@@ -88,6 +88,9 @@ pub enum Source {
     Bytes(Vec<u8>),
 }
 
+/// Decode threads: a first screen of posters decodes in about half the time on two.
+const WORKERS: usize = 2;
+
 struct Job {
     key: u64,
     src: Source,
@@ -156,17 +159,21 @@ impl ImageCache {
         if self.tx.is_none() {
             let (tx, rx) = channel::<Job>();
             self.tx = Some(tx);
-            self.spawn_worker(rx);
+            let rx = Arc::new(Mutex::new(rx));
+            for _ in 0..WORKERS {
+                self.spawn_worker(rx.clone());
+            }
         }
         self.pending.insert(key);
-        let _ = self.tx.as_ref().unwrap().send(Job { key, src, w, h });
+        let _ =self.tx.as_ref().unwrap().send(Job { key, src, w, h });
     }
 
-    fn spawn_worker(&self, rx: Receiver<Job>) {
+    fn spawn_worker(&self, rx: Arc<Mutex<Receiver<Job>>>) {
         let done = self.done.clone();
         let wake = self.wake.clone();
         let r = std::thread::Builder::new().name("kit-image".into()).stack_size(256 * 1024).spawn(move || {
-            while let Ok(job) = rx.recv() {
+            loop {
+                let Ok(job) = rx.lock().unwrap().recv() else { break };
                 let data = match job.src {
                     Source::File(p) => std::fs::read(p).ok(),
                     Source::Bytes(b) => Some(b),
