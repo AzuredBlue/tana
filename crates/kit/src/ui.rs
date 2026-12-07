@@ -491,7 +491,7 @@ pub enum ButtonStyle {
     Ghost,
 }
 
-/// M3 button variants. Square shape family only (never a pill).
+/// M3 button variants. Round at rest; pressed buttons and checked toggles use the square shape.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ButtonVariant {
     Filled,

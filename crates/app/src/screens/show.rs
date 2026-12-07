@@ -602,7 +602,6 @@ fn episodes(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, vi
                     }
                     if resp.clicked {
                         out.push(Action::Engine(Command::PlayFile { key: key.clone(), path: f.path.clone(), episode: Some(ep.number) }));
-                        out.push(Action::Toast(format!("Playing episode {}", ep.number), ToastKind::Info));
                     }
                 }
                 y += 48.0 + ROW_GAP;

@@ -1,7 +1,8 @@
 //! Material 3 Expressive components built on `Ui`: icon buttons, button groups, tabs, search
 //! bar, chips, progress and loading indicators, snackbar, side sheet and dialog. Values come
-//! from the M3 Expressive tokens; colours are palette roles. Shapes stay in the square family (no
-//! pills): where the spec says "full" a rounded square is used.
+//! from the M3 Expressive tokens; colours are palette roles. Controls are round (the Expressive default)
+//! and morph to a square shape when pressed or checked; connected groups and lists use 20 px or
+//! round outer corners and small inner ones.
 
 use crate::app::{Cursor, Key};
 use crate::icons::Icon;
