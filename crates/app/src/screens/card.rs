@@ -213,7 +213,10 @@ pub fn card(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shelf
     if resp.hovered {
         ui.set_cursor(Cursor::Pointer);
     }
-    let hover = st.force_hover == Some(idx) || ui.hover_any(&[cid, gid, pid, lid]) || ui.is_focused(cid);
+    // keyboard focus on the card or one of its controls counts as hover, so Tab can walk from
+    // the card to its gear and Play without them vanishing under the focus
+    let focused = [cid, gid, pid, lid].iter().any(|&i| ui.is_focused(i));
+    let hover = st.force_hover == Some(idx) || ui.hover_any(&[cid, gid, pid, lid]) || focused;
     if resp.clicked {
         out.push(Action::Open(Route::Show(show.key.clone())));
         st.flight = Some(crate::state::Flight::new(show.key.clone(), poster, POSTER_RADIUS, false));
