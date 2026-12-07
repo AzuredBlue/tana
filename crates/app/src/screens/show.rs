@@ -268,10 +268,11 @@ pub fn human_size(bytes: u64) -> String {
 
 /// `~` for the home folder.
 fn tidy_path(p: &std::path::Path) -> String {
-    let s = p.to_string_lossy().into_owned();
-    match std::env::var("HOME") {
-        Ok(h) if !h.is_empty() && s.starts_with(&h) => format!("~{}", &s[h.len()..]),
-        _ => s,
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).filter(|h| !h.is_empty());
+    match home.as_deref().map(std::path::Path::new).and_then(|h| p.strip_prefix(h).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Some(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.to_string_lossy()),
+        None => p.to_string_lossy().into_owned(),
     }
 }
 

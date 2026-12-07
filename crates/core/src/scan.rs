@@ -69,7 +69,8 @@ impl FolderScan {
 }
 
 fn is_hidden(name: &str) -> bool {
-    name.starts_with('.')
+    // The recycle bin and volume folders sit at the top of a drive that is used as a search root.
+    name.starts_with('.') || name == "$RECYCLE.BIN" || name.eq_ignore_ascii_case("System Volume Information")
 }
 
 fn name_of(path: &Path) -> String {
@@ -310,13 +311,42 @@ pub struct CandidateDir {
 /// Normalized key for comparing directory paths (case- and slash-insensitive on Windows,
 /// without trailing separators except drive/filesystem roots).
 pub(crate) fn dir_key(path: &Path) -> String {
-    let s = path.to_string_lossy();
-    let mut key = if cfg!(windows) { s.replace('/', "\\").to_lowercase() } else { s.into_owned() };
-    let min_len = if cfg!(windows) && key.as_bytes().get(1) == Some(&b':') { 3 } else { 1 };
+    dir_key_for(&path.to_string_lossy(), cfg!(windows))
+}
+
+fn dir_key_for(s: &str, windows: bool) -> String {
+    let mut key = if windows { strip_verbatim(s).replace('/', "\\").to_lowercase() } else { s.to_owned() };
+    let min_len = if windows && key.as_bytes().get(1) == Some(&b':') { 3 } else { 1 };
     while key.len() > min_len && (key.ends_with('\\') || key.ends_with('/')) {
         key.pop();
     }
     key
+}
+
+/// `\\?\C:\Anime` (what `canonicalize` returns on Windows) as `C:\Anime`, and `\\?\UNC\srv\share`
+/// as `\\srv\share`. Anything else is returned as is.
+pub fn strip_verbatim(s: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}").into();
+    }
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.into(),
+        _ => s.into(),
+    }
+}
+
+/// Whether `path` is `root` or inside it, comparing like the platform's file system does
+/// (case-insensitive on Windows).
+pub fn path_within(path: &Path, root: &Path) -> bool {
+    within_for(&path.to_string_lossy(), &root.to_string_lossy(), cfg!(windows))
+}
+
+fn within_for(path: &str, root: &str, windows: bool) -> bool {
+    let (p, r) = (dir_key_for(path, windows), dir_key_for(root, windows));
+    if !windows {
+        return Path::new(&p).starts_with(Path::new(&r));
+    }
+    p == r || p.strip_prefix(&r).is_some_and(|rest| r.ends_with('\\') || rest.starts_with('\\'))
 }
 
 /// Walks `roots` by directory name only, up to `MAX_NEST` levels deep, skipping hidden folders
@@ -383,6 +413,23 @@ mod tests {
     fn touch(path: &Path, bytes: usize) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, vec![0u8; bytes]).unwrap();
+    }
+
+    #[test]
+    fn windows_paths_compare_without_case_slashes_or_verbatim_prefix() {
+        assert_eq!(strip_verbatim(r"\\?\C:\Anime"), r"C:\Anime");
+        assert_eq!(strip_verbatim(r"\\?\UNC\nas\anime"), r"\\nas\anime");
+        assert_eq!(strip_verbatim("/home/a"), "/home/a");
+        assert_eq!(dir_key_for(r"\\?\D:/Anime\", true), r"d:\anime");
+        assert_eq!(dir_key_for(r"D:\", true), r"d:\");
+        assert!(within_for(r"D:\Anime\Show", r"d:\anime", true));
+        assert!(within_for(r"D:\Anime", r"d:\ANIME\", true));
+        assert!(within_for(r"D:\Anime", "d:\\", true));
+        assert!(!within_for(r"D:\Anime2", r"D:\Anime", true));
+        assert!(!within_for(r"E:\Anime", r"D:\Anime", true));
+        assert!(!within_for("/a/Show", "/a/show", false));
+        assert!(within_for("/a/show/x", "/a/show", false));
+        assert!(!within_for("/a/showx", "/a/show", false));
     }
 
     #[test]

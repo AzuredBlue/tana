@@ -124,7 +124,11 @@ fn run_dialog(target: &Target) -> Outcome {
 #[cfg(windows)]
 fn run_dialog(target: &Target) -> Outcome {
     let dialog = rfd::FileDialog::new();
-    let picked = if target.is_folder() { dialog.pick_folder() } else { dialog.pick_file() };
+    let picked = if target.is_folder() {
+        dialog.pick_folder()
+    } else {
+        dialog.add_filter("Programs", &["exe", "bat", "cmd"]).pick_file()
+    };
     picked.map(Outcome::Chosen).unwrap_or(Outcome::Cancelled)
 }
 
@@ -167,7 +171,7 @@ pub fn clean_typed(text: &str) -> Option<PathBuf> {
     {
         return Some(PathBuf::from(home).join(rest.trim_start_matches(['/', '\\'])));
     }
-    Some(PathBuf::from(t))
+    Some(PathBuf::from(tana_core::scan::strip_verbatim(t).into_owned()))
 }
 
 #[cfg(test)]
@@ -205,5 +209,6 @@ mod tests {
         assert_eq!(clean_typed("  \"/mnt/anime\" "), Some(PathBuf::from("/mnt/anime")));
         assert_eq!(clean_typed("   "), None);
         assert_eq!(clean_typed("'D:\\Anime'"), Some(PathBuf::from("D:\\Anime")));
+        assert_eq!(clean_typed(r"\\?\D:\Anime"), Some(PathBuf::from(r"D:\Anime")));
     }
 }

@@ -112,13 +112,14 @@ impl AppState {
 /// The library folders with `new` added, or why not. Subfolders of a library are categories by
 /// themselves, so a folder inside an existing one adds nothing; a parent replaces its children.
 pub fn add_library_dir(dirs: &[PathBuf], new: PathBuf) -> Result<Vec<PathBuf>, &'static str> {
-    if dirs.contains(&new) {
+    use tana_core::scan::path_within;
+    if dirs.iter().any(|d| path_within(d, &new) && path_within(&new, d)) {
         return Err("That folder is already added.");
     }
-    if dirs.iter().any(|d| new.starts_with(d)) {
+    if dirs.iter().any(|d| path_within(&new, d)) {
         return Err("That folder is already inside one you added.");
     }
-    let mut out: Vec<PathBuf> = dirs.iter().filter(|d| !d.starts_with(&new)).cloned().collect();
+    let mut out: Vec<PathBuf> = dirs.iter().filter(|d| !path_within(d, &new)).cloned().collect();
     out.push(new);
     Ok(out)
 }
