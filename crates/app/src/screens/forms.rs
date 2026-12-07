@@ -219,7 +219,8 @@ pub fn choice(ui: &mut Ui, key: Id, r: Rect, label: &str, selected: bool, (i, n)
 /// A folder in a connected list (leading folder icon, path, trailing remove button). A missing
 /// folder says "Folder not found" as supporting text. Returns true when remove was pressed.
 pub fn folder_row(ui: &mut Ui, n: u32, count: usize, r: Rect, path: &Path, missing: bool) -> bool {
-    let text = path.to_string_lossy();
+    // `~` for the home folder leaves room for the part that tells folders apart
+    let text = super::show::tidy_path(path);
     let mut it = ListItem::new(id("folder-row", n), &text).leading(Icon::Folder).middle_ellipsis().action(Icon::Close, "Remove folder").connected(n as usize, count);
     if missing {
         it = it.supporting("Folder not found").supporting_color(tertiary()).leading_color(tertiary());
