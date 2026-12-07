@@ -16,6 +16,7 @@ pub mod image;
 pub mod m3;
 pub mod paint;
 pub mod png;
+mod readahead;
 pub mod text;
 pub mod tokens;
 pub mod ui;
