@@ -1,13 +1,18 @@
-//! Home: horizontal rows under the bar, or the filter's results grid.
+//! Home, built around its purpose: the show to continue first, as a hero
+//! with one obvious Play, then rows to switch to another show. Or the filter's results grid.
 
 use std::collections::HashMap;
 
+use tana_core::library::{Shelf, Show};
+use tana_core::model::now;
+use tana_kit::hct::{Accents, tinted, tonal_spot_dark};
 use tana_kit::ui::id;
-use tana_kit::{Align, Button, ButtonSize, ButtonVariant, HScroll, Rect, Scroll, Ui};
+use tana_kit::{Align, Button, ButtonSize, ButtonVariant, Color, Cursor, HScroll, Icon, IconButton, IconVariant, Palette, Rect, Scroll, Source, Ui};
 
 use super::card;
 use crate::action::Action;
-use crate::state::{AppState, Route};
+use crate::libraries::CONTINUE;
+use crate::state::{AppState, CardMenu, Route};
 use crate::theme::*;
 
 #[derive(Default)]
@@ -18,6 +23,8 @@ pub struct State {
 }
 
 const STEP: f32 = CARD_W + CARD_GAP;
+/// The continue hero: poster 270 plus 16 above and below.
+const HERO_H: f32 = 302.0;
 
 #[inline(never)]
 pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
@@ -32,13 +39,15 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         }
         return;
     }
-    let rows = std::mem::take(&mut st.rows);
+    let all_rows = std::mem::take(&mut st.rows);
+    let hero = all_rows.iter().find(|r| r.key == CONTINUE).and_then(|r| r.shows.first().copied());
+    let rows: Vec<&crate::libraries::HomeRow> = all_rows.iter().filter(|r| r.key != CONTINUE).collect();
     let mut scroll = std::mem::take(&mut st.home.scroll);
     let mut hs = std::mem::take(&mut st.home.rows);
     let page = ((view.w - 2.0 * GUTTER) / STEP).floor().max(1.0) * STEP;
     let cols = (view.w / STEP).ceil() as usize + 2;
     let rows_in_view = (view.h / (CARD_TOTAL_H + 44.0)).ceil() as usize + 1;
-    card::set_budget(st, cols * rows_in_view);
+    card::set_budget(st, cols * rows_in_view + 1);
 
     ui.vscroll(id("home-scroll", 0), view, &mut scroll, |ui, y0| {
         let w = view.w;
@@ -63,7 +72,10 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             return y + card::grid(ui, st, out, &shelf, &hits, 0, (y, w)) + 32.0 - y0;
         }
 
-        if !rows.iter().any(|r| r.key == 1 || r.key == 2) {
+        if let Some(idx) = hero {
+            hero_slot(ui, st, out, &shelf, idx, Rect::new(GUTTER, y, w - 2.0 * GUTTER, HERO_H));
+            y += HERO_H + 32.0;
+        } else if !rows.iter().any(|r| r.key == 1 || r.key == 2) {
             ui.text(Rect::new(GUTTER, y, w - 64.0, 24.0), "You're all caught up.", &BODY.s, on_surface_variant(), Align::Left);
             y += 24.0 + 32.0;
         }
@@ -127,7 +139,150 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         y - y0
     });
 
-    st.rows = rows;
+    st.rows = all_rows;
     st.home.scroll = scroll;
     st.home.rows = hs;
+}
+
+/// "5 hours ago", "yesterday", "3 weeks ago".
+pub fn ago(secs: i64) -> String {
+    let plural = |n: i64, unit: &str| format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" });
+    match secs.max(0) {
+        0..=59 => "just now".into(),
+        s @ 60..=3599 => plural(s / 60, "minute"),
+        s @ 3600..=86_399 => plural(s / 3600, "hour"),
+        86_400..=172_799 => "yesterday".into(),
+        s @ 172_800..=1_209_599 => plural(s / 86_400, "day"),
+        s @ 1_209_600..=5_183_999 => plural(s / 604_800, "week"),
+        s => plural(s / 2_592_000, "month"),
+    }
+}
+
+/// The hero's colours: a dark container tinted with the show's hue, the text roles over it, and
+/// the scheme its buttons draw with (the show's accents over the app scheme).
+#[derive(Clone, Copy)]
+struct HeroColours {
+    ground: Color,
+    on: Color,
+    variant: Color,
+    pal: Palette,
+}
+
+fn hero_colours(seed: Option<u32>, base: &Palette) -> HeroColours {
+    thread_local! {
+        static LAST: std::cell::Cell<Option<(u32, HeroColours)>> = const { std::cell::Cell::new(None) };
+    }
+    let accents = seed.and_then(|s| Accents::tonal_spot(Color::rgb(s)).map(|a| (s, a)));
+    let Some((seed, accents)) = accents else {
+        return HeroColours { ground: base.surface_container_high, on: base.on_surface, variant: base.on_surface_variant, pal: *base };
+    };
+    if let Some((s, c)) = LAST.get()
+        && s == seed
+    {
+        return c;
+    }
+    let scheme = tonal_spot_dark(Color::rgb(seed));
+    let c = HeroColours {
+        ground: tinted(Color::rgb(seed), 12.0, 15.0),
+        on: scheme.on_surface,
+        variant: scheme.on_surface_variant,
+        pal: Palette { secondary_container: tinted(Color::rgb(seed), 16.0, 26.0), ..accents.blend_into(base, 1.0) },
+    };
+    LAST.set(Some((seed, c)));
+    c
+}
+
+/// The continue slot: the show's poster and title, where the user is, and Play for the next
+/// episode as the one big action, on a container in the show's own colour.
+fn hero_slot(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shelf, idx: usize, r: Rect) {
+    let show: &Show = &shelf.shows[idx];
+    let Some(ep) = show.next_episode else { return };
+    let base = ui.pal;
+    let hc = hero_colours(card::show_seed(show), &base);
+    ui.p.fill_rounded_rect(r, 28.0, hc.ground);
+
+    // the poster (the card's decoded image: nothing extra is held for the hero)
+    let poster = Rect::new(r.x + 16.0, r.y + 16.0, CARD_W, CARD_H);
+    let (pw, ph) = st.poster_px();
+    let image = match (card::poster_key(show), &show.poster, st.images.as_mut()) {
+        (Some(k), Some(path), Some(cache)) => {
+            cache.request(k, Source::File(path.clone()), pw, ph);
+            cache.get(k)
+        }
+        _ => None,
+    };
+    match &image {
+        Some(img) => ui.p.draw_image(img, poster, 16.0, 1.0, false),
+        None => ui.p.fill_rounded_rect(poster, 16.0, surface_container_low()),
+    }
+    ui.p.stroke_rounded_rect(poster, 16.0, edge());
+    // poster and title open the show
+    let tx = poster.right() + 32.0;
+    let tw = (r.right() - 32.0 - tx).max(80.0);
+    let title_r = Rect::new(tx, r.y + 52.0, tw, HERO_TITLE.lh);
+    for (k, hit) in [poster, title_r].into_iter().enumerate() {
+        let resp = ui.interact(id("hero-open", k as u32 + 1), hit);
+        if resp.hovered {
+            ui.set_cursor(Cursor::Pointer);
+        }
+        if resp.clicked {
+            out.push(Action::Open(Route::Show(show.key.clone())));
+        }
+    }
+
+    // where the user is
+    let when = if show.last_watched_at > 0 { format!("Watched {}", ago(now() - show.last_watched_at)) } else { String::new() };
+    let b = ui.tx.baseline_in(r.y + 32.0, 20.0, &LABEL_LARGE.s);
+    ui.tx.draw_ellipsis(ui.p, &when, tx, b, tw, &LABEL_LARGE.s, hc.pal.primary);
+    let b = ui.tx.baseline_in(title_r.y, HERO_TITLE.lh, &HERO_TITLE.s);
+    ui.tx.draw_ellipsis(ui.p, &show.title, tx, b, tw, &HERO_TITLE.s, hc.on);
+    let b = ui.tx.baseline_in(r.y + 104.0, 24.0, &SHOW_ALT_TITLE.s);
+    ui.tx.draw_ellipsis(ui.p, &card::meta_left(show, now()), tx, b, tw, &SHOW_ALT_TITLE.s, hc.variant);
+    // progress: a line of text over an M3 linear progress indicator (track and indicator 4 px,
+    // 4 px apart)
+    if let Some(total) = show.total_episodes.filter(|&t| t > 1) {
+        let b = ui.tx.baseline_in(r.y + 150.0, 20.0, &UI.s);
+        ui.tx.draw(ui.p, &format!("{} of {total} watched", show.progress), tx, b, &UI.s, hc.variant);
+        let track = Rect::new(tx, r.y + 178.0, tw.min(320.0), 4.0);
+        let done = (show.progress as f32 / total as f32).clamp(0.0, 1.0);
+        let iw = ((track.w - 4.0) * done).max(4.0);
+        ui.p.fill_rounded_rect(Rect::new(track.x, track.y, iw, 4.0), 2.0, hc.pal.primary);
+        ui.p.fill_rounded_rect(Rect::new(track.x + iw + 4.0, track.y, (track.w - iw - 4.0).max(0.0), 4.0), 2.0, hc.pal.secondary_container);
+    }
+
+    // actions: Play (filled, 56), Show details (tonal), more (tonal icon button)
+    ui.pal = hc.pal;
+    let by = r.bottom() - 16.0 - 8.0 - 56.0;
+    let label = if card::is_movie(show) { "Play movie".to_string() } else { format!("Play episode {ep}") };
+    let play = Button::new(id("hero-play", 0), &label).icon(Icon::Play).variant(ButtonVariant::Filled).size(ButtonSize::M);
+    let pw = play.width(ui);
+    if play.show(ui, Rect::new(tx, by, pw, 56.0)).clicked {
+        out.push(Action::Play { key: show.key.clone(), episode: ep });
+    }
+    let details = Button::new(id("hero-details", 0), "Show details").variant(ButtonVariant::Tonal).size(ButtonSize::M);
+    let dw = details.width(ui);
+    if details.show(ui, Rect::new(tx + pw + 8.0, by, dw, 56.0)).clicked {
+        out.push(Action::Open(Route::Show(show.key.clone())));
+    }
+    let more_r = Rect::new(tx + pw + 8.0 + dw + 8.0, by, 56.0, 56.0);
+    if IconButton::new(id("hero-more", 0), Icon::More).variant(IconVariant::Tonal).size(ButtonSize::M).show(ui, more_r).clicked {
+        out.push(Action::CardMenu(Some(CardMenu { key: show.key.clone(), anchor: more_r })));
+    }
+    ui.pal = base;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ago;
+
+    #[test]
+    fn ago_reads_naturally() {
+        assert_eq!(ago(10), "just now");
+        assert_eq!(ago(60), "1 minute ago");
+        assert_eq!(ago(5 * 3600 + 20), "5 hours ago");
+        assert_eq!(ago(90_000), "yesterday");
+        assert_eq!(ago(3 * 86_400), "3 days ago");
+        assert_eq!(ago(15 * 86_400), "2 weeks ago");
+        assert_eq!(ago(70 * 86_400), "2 months ago");
+    }
 }

@@ -232,6 +232,14 @@ impl Accents {
     }
 }
 
+/// `seed`'s hue at another `chroma` and `tone` (e.g. a dark container tinted by a show).
+pub fn tinted(seed: Color, chroma: f64, tone: f64) -> Color {
+    let px = seed.0;
+    let v = View::new();
+    let (hue, _) = v.hue_chroma([(px >> 16) as u8, (px >> 8) as u8, px as u8]);
+    v.solve(hue, chroma, tone)
+}
+
 /// The whole Tonal Spot dark scheme of `seed` (material-color-utilities SchemeTonalSpot, 2021
 /// spec, contrast 0): primary (hue, 36), secondary (hue, 16), tertiary (hue + 60, 24), neutral
 /// (hue, 6) and neutral variant (hue, 8) tonal palettes; error roles are the fixed M3 ones.

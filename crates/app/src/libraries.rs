@@ -94,7 +94,18 @@ fn parent_name(p: &Path) -> String {
     p.parent().map(root_name).unwrap_or_default()
 }
 
-/// Next up, Ready to start, Recently added per library, On your list not downloaded.
+/// The row key of the continue slot (one show, drawn as the hero).
+pub const CONTINUE: u32 = 10;
+
+/// Home is built around what someone opening it wants: to go on with the show they were
+/// watching, or to switch to another one. So, in order:
+/// 1. Continue (`CONTINUE`): the most recently watched show (the newer of tana's own progress
+///    time and AniList's `updatedAt`, see `Show::last_watched_at`) whose next episode is on disk.
+///    A caught-up show never takes it: the slot goes to the next show that has something to play.
+/// 2. Keep watching: the other started shows with their next episode on disk, same order.
+/// 3. Waiting for episodes: started shows with nothing to play yet, because the next episode
+///    has not aired or is not downloaded (finished shows are not waiting for anything).
+/// 4. Ready to start, Recently added per library, On your list not downloaded.
 pub fn home_rows(shelf: &Shelf, libs: &[Library], assign: &[Option<usize>]) -> Vec<HomeRow> {
     let shows = &shelf.shows;
     // shows of a hidden library are off the home page (greyed ones belong to none)
@@ -105,11 +116,30 @@ pub fn home_rows(shelf: &Shelf, libs: &[Library], assign: &[Option<usize>]) -> V
         v
     };
     let mut rows = Vec::new();
+    let recent = |v: &mut Vec<usize>| v.sort_by_key(|&i| std::cmp::Reverse(shows[i].last_watched_at));
 
     let mut next: Vec<usize> =
         (0..shows.len()).filter(|&i| with_folder(i) && shows[i].progress > 0 && shows[i].next_episode.is_some()).collect();
-    next.sort_by_key(|&i| std::cmp::Reverse(shows[i].last_watched_at));
-    rows.push(HomeRow { key: 1, title: "Next up".into(), shows: cap(next), see_all: None });
+    recent(&mut next);
+    if !next.is_empty() {
+        let first = next.remove(0);
+        rows.push(HomeRow { key: CONTINUE, title: "Continue watching".into(), shows: vec![first], see_all: None });
+    }
+    rows.push(HomeRow { key: 1, title: "Keep watching".into(), shows: cap(next), see_all: None });
+
+    let mut waiting: Vec<usize> = (0..shows.len())
+        .filter(|&i| {
+            let s = &shows[i];
+            let airing = s.media.as_ref().is_some_and(|m| m.next_airing.is_some());
+            with_folder(i)
+                && s.progress > 0
+                && s.next_episode.is_none()
+                && (s.is_behind() || airing)
+                && !matches!(s.list_status, Some(ListStatus::Completed | ListStatus::Dropped))
+        })
+        .collect();
+    recent(&mut waiting);
+    rows.push(HomeRow { key: 4, title: "Waiting for episodes".into(), shows: cap(waiting), see_all: None });
 
     let mut ready: Vec<usize> = (0..shows.len())
         .filter(|&i| {
@@ -197,6 +227,25 @@ mod tests {
         assert_eq!(rows[0].title, "Ready to start");
         assert_eq!(rows.len(), 1 + 4);
         assert_eq!(rows[4].title, "Recently added in movies");
+    }
+
+    #[test]
+    fn a_caught_up_show_never_takes_the_continue_slot() {
+        let settings = Settings { library_dirs: vec!["/a/Anime".into()], ..Default::default() };
+        let mut caught_up = show("/a/Anime", "", "Caught up", false);
+        caught_up.media = Some(Media { next_airing: Some((4, 9_999)), ..Default::default() });
+        (caught_up.progress, caught_up.next_episode, caught_up.unwatched_downloaded, caught_up.last_watched_at) = (3, None, 0, 300);
+        let mut older = show("/a/Anime", "", "Older", false);
+        (older.progress, older.next_episode, older.last_watched_at) = (1, Some(2), 200);
+        let mut oldest = show("/a/Anime", "", "Oldest", false);
+        (oldest.progress, oldest.next_episode, oldest.last_watched_at) = (2, Some(3), 100);
+        let shelf = Shelf { shows: vec![oldest, caught_up, older], ..Default::default() };
+        let (libs, assign) = libraries(&shelf, &settings);
+        let rows = home_rows(&shelf, &libs, &assign);
+        let row = |k: u32| rows.iter().find(|r| r.key == k).map(|r| r.shows.clone()).unwrap_or_default();
+        assert_eq!(row(CONTINUE), [2], "the newest show with a next episode on disk");
+        assert_eq!(row(1), [0]);
+        assert_eq!(row(4), [1], "the caught-up show waits for its next episode");
     }
 
     #[test]

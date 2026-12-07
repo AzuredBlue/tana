@@ -15,7 +15,7 @@ pub fn poster_key(show: &Show) -> Option<u64> {
     show.media.as_ref().map(|m| m.id as u64)
 }
 
-fn is_movie(show: &Show) -> bool {
+pub fn is_movie(show: &Show) -> bool {
     show.media.as_ref().is_some_and(|m| m.format.as_deref() == Some("MOVIE"))
 }
 
@@ -109,6 +109,12 @@ pub fn title_tint(show: &Show) -> Color {
         c *= 0.92;
     }
     NO_TINT
+}
+
+/// The colour a show's own accents are generated from: AniList's cover colour, `0xRRGGBB`.
+pub fn show_seed(show: &Show) -> Option<u32> {
+    let hex = show.media.as_ref()?.cover_color.as_deref()?;
+    u32::from_str_radix(hex.trim_start_matches('#'), 16).ok()
 }
 
 /// No colour of the show's own: transparent, drawn as the scheme's `primary`.
