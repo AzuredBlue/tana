@@ -36,6 +36,9 @@ pub fn meta_left(show: &Show, now: i64) -> String {
             n => format!("Episode {ep} next, {n} ready"),
         };
     }
+    if show.total_episodes.is_some_and(|t| t > 0 && show.progress >= t) {
+        return "All watched".into();
+    }
     if let Some(ep) = show.next_missing() {
         return format!("Episode {ep} not downloaded");
     }
@@ -466,6 +469,9 @@ mod tests {
         s.next_episode = None;
         s.unwatched_downloaded = 0;
         assert_eq!(meta_left(&s, 0), "Up to date");
+        s.total_episodes = Some(12);
+        s.progress = 12;
+        assert_eq!(meta_left(&s, 0), "All watched");
     }
 
     #[test]

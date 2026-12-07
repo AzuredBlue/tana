@@ -133,7 +133,7 @@ pub fn facts(show: &Show) -> Vec<(&'static str, String)> {
         if let Some(a) = aired {
             f.push(("Aired", a));
         }
-        if let Some(e) = m.episodes {
+        if let Some(e) = m.episodes.filter(|_| !is_movie(show)) {
             f.push(("Episodes", e.to_string()));
         }
         if let Some(s) = m.average_score {
@@ -453,7 +453,10 @@ fn draw(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, view: 
         None => {
             ui.p.fill_rounded_rect(poster, COVER_RADIUS, surface_container());
             if media.is_none() {
-                ui.text_wrapped(Rect::new(poster.x + 14.0, poster.y + 14.0, CARD_W - 28.0, 0.0), 6, POSTER_NAME.lh, &show.title, &POSTER_NAME.s, on_surface());
+                // the folder name at the bottom left, as on its card
+                let lines = ui.tx.wrap(&show.title, CARD_W - 28.0, 6, &POSTER_NAME.s).len();
+                let top = poster.bottom() - 14.0 - lines as f32 * POSTER_NAME.lh;
+                ui.text_wrapped(Rect::new(poster.x + 14.0, top, CARD_W - 28.0, 0.0), 6, POSTER_NAME.lh, &show.title, &POSTER_NAME.s, on_surface());
             }
         }
     }
@@ -462,9 +465,23 @@ fn draw(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, view: 
     // title, facts and actions rise a little as the page comes in
     let ty = y0 + pg.lift;
     let text_w = (w - TEXT_X - GUTTER).max(100.0);
-    ui.text(Rect::new(TEXT_X, ty + 164.0, text_w, SHOW_TITLE.lh), &show.title, &SHOW_TITLE.s, on_surface(), Align::Left);
+    // a long title wraps to three lines, growing upwards over the banner so nothing below moves
+    let lines = ui.tx.wrap(&show.title, text_w, 3, &SHOW_TITLE.s).len().max(1);
+    let title_top = ty + 164.0 - (lines - 1) as f32 * SHOW_TITLE.lh;
+    ui.text_wrapped(Rect::new(TEXT_X, title_top, text_w, 0.0), 3, SHOW_TITLE.lh, &show.title, &SHOW_TITLE.s, on_surface());
     if let Some(alt) = alt_title(show) {
         ui.text(Rect::new(TEXT_X, ty + 212.0, text_w, SHOW_ALT_TITLE.lh), &alt, &SHOW_ALT_TITLE.s, on_surface_variant(), Align::Left);
+    }
+    // a folder with no AniList entry says so where the facts would be, with the way to fix it
+    if media.is_none() && show.folder.is_some() {
+        let note = "Not matched with an AniList entry.";
+        let nw = ui.text(Rect::new(TEXT_X, ty + 252.0, text_w, 24.0), note, &BODY.s, on_surface_variant(), Align::Left);
+        let accent = std::mem::replace(&mut ui.pal, pg.base);
+        let b = Button::new(id("show-match", 0), "Find a match").variant(ButtonVariant::Text).size(ButtonSize::XS);
+        if b.show_at(ui, TEXT_X + nw + 4.0, ty + 248.0).clicked {
+            out.push(Action::OpenSheet(Sheet::ShowSettings(key.clone())));
+        }
+        ui.pal = accent;
     }
     // the facts sit in one `surface-container-high` card, no separators
     let facts = facts(show);
@@ -532,7 +549,9 @@ fn draw(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, view: 
             Primary::None => {}
         }
     }
-    if let Some(t) = watched_text(show) {
+    // "All watched" already says it
+    let all = show.total_episodes.is_some_and(|t| t > 0 && show.progress >= t);
+    if let Some(t) = watched_text(show).filter(|_| !all) {
         ui.text(Rect::new(ax, ay, (w - ax - GUTTER).max(0.0), 48.0), &t, &UI.s, on_surface_variant(), Align::Left);
     }
 
@@ -584,10 +603,12 @@ fn episodes(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, vi
     };
 
     // header: heading and count, then the folder path, Open folder and the progress menu
-    let rows: Vec<&Episode> = listed(show).collect();
+    // a film lists its files, not the parts AniList may count for it
+    let movie = is_movie(show);
+    let rows: Vec<&Episode> = listed(show).filter(|e| !movie || !e.files.is_empty()).collect();
     let b = ui.tx.baseline_in(y, 40.0, &ROW_HEADING.s);
-    let tw = ui.tx.draw(ui.p, "Episodes", GUTTER, b, &ROW_HEADING.s, ui.pal.primary);
-    if !pg.provisional {
+    let tw = ui.tx.draw(ui.p, if movie { "Files" } else { "Episodes" }, GUTTER, b, &ROW_HEADING.s, ui.pal.primary);
+    if !pg.provisional && !movie {
         ui.tx.draw(ui.p, &rows.len().to_string(), GUTTER + tw + 10.0, b, &ROW_COUNT.s, on_surface_variant());
     }
     let open = Button::new(id("open-folder", 0), "Open folder").icon(Icon::Folder).variant(ButtonVariant::Tonal).size(ButtonSize::S);
@@ -751,7 +772,7 @@ fn episode_row(ui: &mut Ui, out: &mut Vec<Action>, pg: &Page, ep: &Episode, r: R
         }
         right -= bw + 8.0;
     }
-    if kind == RowKind::UpNext {
+    if kind == RowKind::UpNext && !is_movie(show) {
         let uw = ui.text(Rect::new(right - 80.0, r.y, 80.0, r.h), "Up next", &LABEL_MEDIUM.semibold().s, pal.on_secondary_container, Align::Right);
         right -= uw + 12.0;
     }
