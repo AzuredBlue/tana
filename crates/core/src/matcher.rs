@@ -13,7 +13,10 @@ use crate::model::Media;
 #[derive(Debug, Clone, PartialEq)]
 pub struct TitleKey {
     pub base: String,
+    /// The season (or stage, part, cour) named; for a span ("2nd - 3rd STAGE") its first number.
     pub season: Option<u32>,
+    /// The last number of a span of seasons ("2nd & 3rd STAGE" is 2 to 3).
+    pub season_end: Option<u32>,
     pub year: Option<i32>,
 }
 
@@ -22,7 +25,8 @@ static SEASON: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?ix)
         \b(?:season|saison|temporada|staffel)\s*(\d{1,2})\b
-      | \b(\d{1,2})(?:st|nd|rd|th)\s+(?:season|stage)\b
+      | \b(\d{1,2})(?:st|nd|rd|th)\s+(?:season|stage|part|cour)\b
+      | \bstage\s*(\d{1,2})\b
       | \bs(\d{1,2})\b
       | \b(?:part|cour)\s*(\d{1,2})\b
       | \b(ii|iii|iv|v|vi)\s*$
@@ -31,9 +35,12 @@ static SEASON: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-/// "2nd - 3rd STAGE": a range of parts a folder covers, not a season of the title.
+/// "2nd - 3rd STAGE", "2nd & 3rd Stage": the seasons a title (or a folder) covers.
 static SEASON_RANGE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b\d{1,2}(?:st|nd|rd|th)\s*[-–]\s*\d{1,2}(?:st|nd|rd|th)\s+(?:season|stage)s?\b").unwrap()
+    Regex::new(
+        r"(?i)\b(\d{1,2})(?:st|nd|rd|th)\s*(?:[-–&+]|and|to)\s*(\d{1,2})(?:st|nd|rd|th)\s+(?:season|stage|part|cour)s?\b",
+    )
+    .unwrap()
 });
 
 fn roman(s: &str) -> Option<u32> {
@@ -72,7 +79,14 @@ pub fn simplify(s: &str) -> String {
     out
 }
 
-fn strip_title(title: &str) -> (String, Option<u32>, Option<i32>) {
+struct Stripped {
+    base: String,
+    season: Option<u32>,
+    season_end: Option<u32>,
+    year: Option<i32>,
+}
+
+fn strip_title(title: &str) -> Stripped {
     let mut year = None;
     let without_year = YEAR
         .replace_all(title, |caps: &regex_lite::Captures| {
@@ -84,14 +98,27 @@ fn strip_title(title: &str) -> (String, Option<u32>, Option<i32>) {
         })
         .into_owned();
 
-    let without_year = SEASON_RANGE.replace_all(&without_year, " ").into_owned();
+    let mut span: Option<(u32, u32)> = None;
+    let without_range = SEASON_RANGE
+        .replace_all(&without_year, |caps: &regex_lite::Captures| {
+            let n = |i: usize| caps.get(i).and_then(|m| m.as_str().parse::<u32>().ok());
+            if span.is_none()
+                && let (Some(a), Some(b)) = (n(1), n(2))
+                && a >= 1
+                && b > a
+            {
+                span = Some((a, b));
+            }
+            " "
+        })
+        .into_owned();
     let mut season = None;
     let without_season = SEASON
-        .replace_all(&without_year, |caps: &regex_lite::Captures| {
-            let found = (1..=4)
+        .replace_all(&without_range, |caps: &regex_lite::Captures| {
+            let found = (1..=5)
                 .find_map(|i| caps.get(i).and_then(|m| m.as_str().parse().ok()))
-                .or_else(|| caps.get(5).and_then(|m| roman(m.as_str())))
-                .or_else(|| caps.get(6).and_then(|m| roman(m.as_str())));
+                .or_else(|| caps.get(6).and_then(|m| roman(m.as_str())))
+                .or_else(|| caps.get(7).and_then(|m| roman(m.as_str())));
             if season.is_none() {
                 season = found;
             }
@@ -99,22 +126,26 @@ fn strip_title(title: &str) -> (String, Option<u32>, Option<i32>) {
         })
         .into_owned();
 
-    (simplify(&without_season), season.filter(|&s| s > 0), year)
+    let (season, season_end) = match span {
+        Some((a, b)) => (Some(a), Some(b)),
+        None => (season.filter(|&s| s > 0), None),
+    };
+    Stripped { base: simplify(&without_season), season, season_end, year }
 }
 
 pub fn title_key(title: &str) -> TitleKey {
-    let (mut base, season, year) = strip_title(title);
+    let Stripped { mut base, season, season_end, year } = strip_title(title);
     if base.is_empty() {
         base = simplify(title);
     }
-    TitleKey { base, season, year }
+    TitleKey { base, season, season_end, year }
 }
 
 /// Whether `title` carries no show name of its own once season and year markers are removed
 /// (for example `"Season 2"`, `"2nd Season"`, `"Part 2"`).
 pub fn is_season_only(title: &str) -> bool {
-    let (base, season, _) = strip_title(title);
-    base.is_empty() && season.is_some()
+    let s = strip_title(title);
+    s.base.is_empty() && s.season.is_some()
 }
 
 /// Sørensen–Dice over character bigrams, ignoring spaces; 1.0 for identical strings.
@@ -128,6 +159,12 @@ fn similarity(a: &str, b: &str) -> f64 {
         return 0.99;
     }
     strsim::sorensen_dice(&a, &b)
+}
+
+/// The seasons a key covers; no marker means the first.
+fn span_of(key: &TitleKey) -> (u32, u32) {
+    let first = key.season.unwrap_or(1);
+    (first, key.season_end.unwrap_or(first).max(first))
 }
 
 /// How well a name found on disk fits one AniList title, from 0 to about 1.1.
@@ -144,12 +181,15 @@ pub fn score_keys(disk: &TitleKey, title: &TitleKey) -> f64 {
             score = score.max(0.86);
         }
     }
-    let disk_season = disk.season.unwrap_or(1);
-    let title_season = title.season.unwrap_or(1);
-    if disk_season == title_season {
+    // Sequel markers tell titles apart: "2nd - 3rd STAGE" is not "1st STAGE", an exact span wins.
+    let (disk_span, title_span) = (span_of(disk), span_of(title));
+    if disk_span == title_span {
         if disk.season.is_some() && title.season.is_some() {
             score += 0.05;
         }
+    } else if disk_span.0 <= title_span.1 && title_span.0 <= disk_span.1 {
+        // "Stage 2" against "2nd & 3rd Stage": a part of it, not the same entry.
+        score -= 0.12;
     } else {
         score -= 0.35;
     }
@@ -203,24 +243,43 @@ pub fn best_match<'a>(
     candidates: impl IntoIterator<Item = &'a Media>,
     threshold: f64,
 ) -> Option<(&'a Media, f64)> {
-    let mut scored: Vec<(&Media, f64)> = candidates
+    best_match_with(disk_names, candidates, threshold, |_| true)
+}
+
+/// What an implausible candidate loses: enough to break a tie, never enough to beat a better name.
+pub const IMPLAUSIBLE_PENALTY: f64 = 0.03;
+
+/// [`best_match`] with a tie-breaker: `plausible` says whether the folder's contents can be that
+/// media (for example its episode numbers fit the media's episode count). An implausible media
+/// loses [`IMPLAUSIBLE_PENALTY`], so it only loses ties and near ties.
+pub fn best_match_with<'a>(
+    disk_names: &[TitleKey],
+    candidates: impl IntoIterator<Item = &'a Media>,
+    threshold: f64,
+    plausible: impl Fn(&Media) -> bool,
+) -> Option<(&'a Media, f64)> {
+    // (media, raw score, score used for ranking)
+    let mut scored: Vec<(&Media, f64, f64)> = candidates
         .into_iter()
-        .map(|m| (m, score_media(disk_names, m)))
+        .map(|m| {
+            let raw = score_media(disk_names, m);
+            (m, raw, if plausible(m) { raw } else { raw - IMPLAUSIBLE_PENALTY })
+        })
         .collect();
-    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let (best, score) = *scored.first()?;
-    if score < threshold {
+    scored.sort_by(|a, b| b.2.total_cmp(&a.2));
+    let &(best, raw, ranked) = scored.first()?;
+    if raw < threshold {
         return None;
     }
-    // Two different shows that fit equally well: let the user decide.
-    if let Some(&(second, second_score)) = scored.get(1)
+    // Two different shows that fit equally well: let the user decide. (An exact tie is a tie too:
+    // taking the first one in list order is how a sequel got linked to its first season.)
+    if let Some(&(second, _, second_ranked)) = scored.get(1)
         && second.id != best.id
-        && score - second_score < 0.02
-        && score < 1.0
+        && ranked - second_ranked < 0.02
     {
         return None;
     }
-    Some((best, score))
+    Some((best, raw))
 }
 
 #[cfg(test)]
@@ -242,7 +301,15 @@ mod tests {
         let k = title_key("Overlord II");
         assert_eq!((k.base.as_str(), k.season), ("overlord", Some(2)));
         let k = title_key("STEEL BALL RUN JoJo's Bizarre Adventure 2nd - 3rd STAGE");
-        assert_eq!((k.base.as_str(), k.season), ("steel ball run jojos bizarre adventure", None));
+        assert_eq!((k.base.as_str(), k.season, k.season_end), ("steel ball run jojos bizarre adventure", Some(2), Some(3)));
+        let k = title_key("JoJo no Kimyou na Bouken: Steel Ball Run - 2nd & 3rd STAGE");
+        assert_eq!((k.season, k.season_end), (Some(2), Some(3)));
+        let k = title_key("STEEL BALL RUN JoJo's Bizarre Adventure 1st STAGE");
+        assert_eq!((k.season, k.season_end), (Some(1), None));
+        let k = title_key("Mushoku Tensei Part 2");
+        assert_eq!((k.base.as_str(), k.season), ("mushoku tensei", Some(2)));
+        let k = title_key("Title 2nd Cour");
+        assert_eq!((k.base.as_str(), k.season), ("title", Some(2)));
         let k = title_key("JoJo's Bizarre Adventure 3rd Stage");
         assert_eq!((k.base.as_str(), k.season), ("jojos bizarre adventure", Some(3)));
     }

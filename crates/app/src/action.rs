@@ -107,8 +107,8 @@ fn apply_action(st: &mut AppState, cx: &mut Cx<Msg>, a: Action) {
                 st.pending_play = Some((key, episode));
                 st.toast("Playing as soon as your folders are scanned", ToastKind::Info);
             } else {
+                // The engine toasts the outcome ("Playing episode N", or why it failed).
                 st.link.send(Command::Play { key, episode });
-                st.toast(format!("Playing episode {episode}"), ToastKind::Info);
             }
         }
         Action::MarkWatched { key, episode } => {

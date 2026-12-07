@@ -37,6 +37,8 @@ const MEDIA_REFRESH_EVERY: i64 = 3600;
 /// How long a walk of the search roots is reused: a download makes the watcher rescan every
 /// couple of seconds, and the walk can cover thousands of folders.
 const SEARCH_WALK_TTL: Duration = Duration::from_secs(600);
+/// A second Play of the same file within this is a double click or a key repeat: ignored.
+const PLAY_DEBOUNCE: Duration = Duration::from_millis(1500);
 
 // ---------------------------------------------------------------------------------------------
 // Public API
@@ -429,6 +431,8 @@ struct Engine {
     cache: Cache,
     library_scans: Vec<FolderScan>,
     scans: Vec<FolderScan>,
+    /// The last file launched, and when: see `PLAY_DEBOUNCE`.
+    last_play: Option<(PathBuf, Instant)>,
     /// The last walk of the search roots, and when it was made.
     search_dirs_cache: Option<(Instant, Vec<scan::CandidateDir>)>,
     extra_scan_cache: HashMap<String, Vec<FolderScan>>,
@@ -509,6 +513,7 @@ impl Engine {
             cache,
             library_scans: Vec::new(),
             scans: Vec::new(),
+            last_play: None,
             search_dirs_cache: None,
             extra_scan_cache: HashMap::new(),
             watcher: None,
@@ -792,6 +797,14 @@ impl Engine {
     }
 
     fn play(&mut self, key: &ShowKey, path: &Path, episode: Option<u32>) {
+        // A double click, a key repeat, or `p` plus a click: one launch.
+        if let Some((last, at)) = &self.last_play
+            && last == path
+            && at.elapsed() < PLAY_DEBOUNCE
+        {
+            return;
+        }
+        self.last_play = Some((path.to_path_buf(), Instant::now()));
         match (self.launcher)(&self.user.settings.player, path) {
             Ok(waiter) => {
                 let Some(ep) = episode else {
@@ -815,7 +828,11 @@ impl Engine {
                 }
                 self.emit(Event::Playing { timed });
             }
-            Err(e) => self.toast(format!("{e:#}")),
+            Err(e) => {
+                // A failed launch must not block the retry.
+                self.last_play = None;
+                self.toast(format!("{e:#}"));
+            }
         }
     }
 
@@ -1797,7 +1814,8 @@ mod tests {
         h.handle.send(Command::Play { key: ShowKey::Media(20), episode: 1 });
         h.wait(|e| matches!(e, Event::Toast(t) if t == "Playing episode 1").then_some(()));
         h.wait(|e| matches!(e, Event::Playing { timed: false }).then_some(()));
-        // A file with no episode number is announced too.
+        // A file with no episode number is announced too (after the repeat-play debounce).
+        std::thread::sleep(PLAY_DEBOUNCE + Duration::from_millis(100));
         let path = folder.join(UNKNOWN.1);
         h.handle.send(Command::PlayFile { key: ShowKey::Media(20), path, episode: None });
         h.wait(|e| matches!(e, Event::Playing { timed: false }).then_some(()));
@@ -1872,6 +1890,25 @@ mod tests {
         let shelf = h.wait_shelf(|_| true);
         let progress = shelf.shows.iter().find(|s| s.key == ShowKey::Media(10)).unwrap().progress;
         (marked, progress)
+    }
+
+    #[test]
+    fn a_repeated_play_launches_the_player_once() {
+        let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = launches.clone();
+        let launcher: Launcher = Arc::new(move |_, _| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(None)
+        });
+        let h = Harness::start_with("me", &[FRIEREN_EP3], frieren_fake(), launcher);
+        h.wait_shelf(|s| s.shows.iter().any(|s| s.key == ShowKey::Media(10) && s.folder.is_some()));
+        // A double click, or Enter held down: the same command several times in a row.
+        for _ in 0..3 {
+            h.handle.send(Command::Play { key: ShowKey::Media(10), episode: 3 });
+        }
+        h.wait(|e| matches!(e, Event::Playing { .. }).then_some(()));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

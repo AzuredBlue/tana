@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::matcher::{CONFIDENT, TitleKey,best_match, is_season_only, score_media, title_key};
+use crate::matcher::{CONFIDENT, IMPLAUSIBLE_PENALTY, TitleKey, best_match, best_match_with, is_season_only, score_media, title_key};
 use crate::model::{Cache, FolderLink, ListEntry, ListStatus, LocalProgress, Media, Settings, UserData};
 use crate::scan::{CandidateDir, FolderScan, VideoFile, dir_key};
 
@@ -90,12 +90,18 @@ pub fn match_locally(scans: &[FolderScan], cache: &Cache, user: &mut UserData) {
             continue;
         }
         let names = folder_name_keys(scan);
-        let from_list = best_match(&names, list_media.iter().copied(), CONFIDENT)
+        let numbers = episode_numbers(scan);
+        let plausible = |m: &Media| episodes_fit(&numbers, m);
+        let from_list = best_match_with(&names, list_media.iter().copied(), CONFIDENT, plausible)
             .map(|(m, score)| (m.id, score));
         // Judged by the list alone: an earlier link (an old config, an older matcher) is no evidence.
+        // An earlier automatic link is scored like a candidate, so a better one replaces it at
+        // the next scan (no request: the list is already in the cache).
         let existing = link.and_then(|l| l.media_id).filter(|_| !from_list_only).map(|id| {
             // A media not in the cache cannot be scored; keep it unless something beats it.
-            let score = cache.media.get(&id).map_or(1.0, |m| score_media(&names, m));
+            let score = cache.media.get(&id).map_or(1.0, |m| {
+                score_media(&names, m) - if plausible(m) { 0.0 } else { IMPLAUSIBLE_PENALTY }
+            });
             (id, score)
         });
         let chosen = match (from_list, existing) {
@@ -282,7 +288,8 @@ pub fn accept_scanned_search_match(
             continue;
         }
         let names = folder_name_keys(scan);
-        let Some((media, _)) = best_match(&names, missing_media.iter().copied(), CONFIDENT) else {
+        let numbers = episode_numbers(scan);
+        let Some((media, _)) = best_match_with(&names, missing_media.iter().copied(), CONFIDENT, |m| episodes_fit(&numbers, m)) else {
             continue;
         };
         if taken.contains(&media.id) || !local_taken.insert(media.id) {
@@ -541,10 +548,35 @@ fn goanime_order(a: &Show, b: &Show) -> Ordering {
 /// The offset that makes a folder's episode numbers AniList's: when the show's length is known and
 /// every number is above it, the files count on from an earlier season ("- 25" for episode 1).
 fn auto_offset(numbers: &[u32], media: Option<&Media>) -> i32 {
-    let (Some(total), Some(&min)) = (media.and_then(|m| m.episodes), numbers.iter().min()) else {
+    let (Some(total), Some(&min), Some(&max)) =
+        (media.and_then(|m| m.episodes), numbers.iter().min(), numbers.iter().max())
+    else {
         return 0;
     };
-    if numbers.iter().all(|&n| n > total) { 1 - min as i32 } else { 0 }
+    // Every number is past the end, or some are but the whole run fits ("S06E04" to "S06E12" of
+    // an 11 episode entry whose first three Netflix numbers belong to the entry before it).
+    if min > total || (max > total && max - min < total) { 1 - min as i32 } else { 0 }
+}
+
+/// The episode numbers of a folder's direct, non-extra files.
+fn episode_numbers(scan: &FolderScan) -> Vec<u32> {
+    scan.files
+        .iter()
+        .filter(|v| !v.in_subfolder && !v.parsed.extra)
+        .filter_map(|v| v.parsed.episode)
+        .collect()
+}
+
+/// Whether a folder with these episode numbers can be this media: they fit its length, as they
+/// are or shifted by an offset. An unknown length, or no numbers, never rules a media out.
+fn episodes_fit(numbers: &[u32], media: &Media) -> bool {
+    let Some(total) = media.episodes else { return true };
+    let (Some(&min), Some(&max)) = (numbers.iter().min(), numbers.iter().max()) else { return true };
+    // A film or one-episode entry holds one file whatever its number says.
+    if media.is_single_feature() && numbers.len() == 1 {
+        return true;
+    }
+    max <= total || max - min < total
 }
 
 /// Joins the scan, the AniList cache and the user's data into the shelf.
@@ -1262,7 +1294,9 @@ mod tests {
             titled(29, "Ranma 1/2 (2024) 2nd Season", "Ranma1/2 (2024) Season 2", 2025),
             titled(30, "Ranma 1/2 (2024) 3rd Season", "Ranma1/2 (2024) Season 3", 2026),
             titled(40, "Seitokai ni mo Ana wa Aru!", "Even the Student Council Has Its Holes!", 2026),
-            titled(50, "JoJo no Kimyou na Bouken: Steel Ball Run", "JoJo's Bizarre Adventure: Steel Ball Run", 2026),
+            // Listed before its sequel on purpose: list order must not decide.
+            Media { episodes: Some(1), ..titled(52, "JoJo no Kimyou na Bouken: Steel Ball Run - 1st STAGE", "STEEL BALL RUN JoJo's Bizarre Adventure 1st STAGE", 2026) },
+            Media { episodes: Some(11), ..titled(50, "JoJo no Kimyou na Bouken: Steel Ball Run - 2nd & 3rd STAGE", "STEEL BALL RUN JoJo's Bizarre Adventure 2nd - 3rd STAGE", 2026) },
             titled(51, "JoJo no Kimyou na Bouken: Stone Ocean", "JoJo's Bizarre Adventure: Stone Ocean", 2021),
             titled(60, "Kusuriya no Hitorigoto", "The Apothecary Diaries", 2023),
             titled(61, "Kusuriya no Hitorigoto 3rd Season", "The Apothecary Diaries Season 3", 2026),
@@ -1322,6 +1356,84 @@ mod tests {
         for (scan, (name, _, id)) in scans.iter().zip(REAL_FOLDERS) {
             assert_eq!(linked(&user, scan), Some(id), "{name}");
         }
+    }
+
+    const SBR_FOLDER: &str = "STEEL BALL RUN JoJo's Bizarre Adventure 2nd - 3rd STAGE";
+
+    fn sbr_files() -> Vec<(&'static str, i64)> {
+        vec![
+            ("JoJos.Bizarre.Adventure.S06E04.The.Devils.Palm.1080p.NF.WEB-DL.DUAL.AAC2.0.H.264-VARYG.mkv", 1),
+            ("JoJos.Bizarre.Adventure.S06E05.The.Terrorist.from.a.Faraway.Country.1080p.NF.WEB-DL.DUAL.AAC2.0.H.264-VARYG.mkv", 2),
+            ("JoJos.Bizarre.Adventure.S06E08.Tusk.Part.2.1080p.NF.WEB-DL.DUAL.AAC2.0.H.264-VARYG.mkv", 3),
+            ("JoJos.Bizarre.Adventure.S06E12.Third.Stage.Finish.Line.Canon.City.1080p.NF.WEB-DL.DUAL.AAC2.0.H.264-VARYG.mkv", 4),
+        ]
+    }
+
+    #[test]
+    fn a_sequel_folder_beats_its_first_season_whatever_the_list_order() {
+        let scan = folder(SBR_FOLDER, &sbr_files());
+        for reversed in [false, true] {
+            let mut list = real_list();
+            if reversed {
+                list.reverse();
+            }
+            let mut user = user_with_list("me");
+            match_locally(std::slice::from_ref(&scan), &list_cache(list, "me"), &mut user);
+            assert_eq!(linked(&user, &scan), Some(50), "reversed: {reversed}");
+        }
+    }
+
+    #[test]
+    fn a_wrong_automatic_link_is_replaced_but_a_manual_one_stays() {
+        let scan = folder(SBR_FOLDER, &sbr_files());
+        let key = link_key(&scan.path);
+        // The user has no username set, so the old link counts as evidence: it still loses.
+        let mut cache = list_cache(real_list(), "");
+        cache.list_user = String::new();
+        let mut user = UserData::default();
+        user.links.insert(key.clone(), FolderLink { media_id: Some(52), manual: false, offset: None });
+        match_locally(std::slice::from_ref(&scan), &cache, &mut user);
+        assert_eq!(linked(&user, &scan), Some(50));
+        // With a username too.
+        let cache = list_cache(real_list(), "me");
+        let mut user = user_with_list("me");
+        user.links.insert(key.clone(), FolderLink { media_id: Some(52), manual: false, offset: None });
+        match_locally(std::slice::from_ref(&scan), &cache, &mut user);
+        assert_eq!(linked(&user, &scan), Some(50));
+        // A manual link is never touched.
+        user.links.insert(key, FolderLink { media_id: Some(52), manual: true, offset: None });
+        match_locally(std::slice::from_ref(&scan), &cache, &mut user);
+        assert_eq!(linked(&user, &scan), Some(52));
+    }
+
+    #[test]
+    fn episode_count_breaks_a_tie_between_two_look_alikes() {
+        // The same title twice (a recap entry and the series): files 4..12 only fit the long one.
+        let mut short = media(1, "Steel Ball Run", None);
+        short.episodes = Some(1);
+        let mut long = media(2, "Steel Ball Run", None);
+        long.episodes = Some(11);
+        let scan = folder("Steel Ball Run", &sbr_files());
+        for list in [vec![short.clone(), long.clone()], vec![long, short]] {
+            let mut user = user_with_list("me");
+            match_locally(std::slice::from_ref(&scan), &list_cache(list, "me"), &mut user);
+            assert_eq!(linked(&user, &scan), Some(2));
+        }
+    }
+
+    #[test]
+    fn netflix_season_numbering_gets_its_offset() {
+        // S06E04..S06E12 are episodes 1..9 of the 11 episode entry: the first three numbers
+        // belong to the 1st STAGE.
+        let scan = folder(SBR_FOLDER, &sbr_files());
+        let cache = list_cache(real_list(), "me");
+        let mut user = user_with_list("me");
+        match_locally(std::slice::from_ref(&scan), &cache, &mut user);
+        let shelf = build_shelf(&[scan], &cache, &user, 0);
+        let show = &shelf.shows[0];
+        assert_eq!(show.key, ShowKey::Media(50));
+        assert_eq!(show.offset, -3);
+        assert_eq!(show.episodes.iter().filter(|e| !e.files.is_empty()).map(|e| e.number).collect::<Vec<_>>(), [1, 2, 5, 9]);
     }
 
     #[test]
