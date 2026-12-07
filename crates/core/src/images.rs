@@ -285,6 +285,20 @@ fn decode(bytes: &[u8]) -> Result<Rgb> {
     }
 }
 
+/// Reads the colours of a cached poster or banner file ([`crate::palette`]); `None` when the
+/// file cannot be decoded or the image has no colour. The second value is whether the file was
+/// read at all, so a failure can be tried again later.
+pub fn file_hues(path: &Path, poster: bool) -> (bool, Option<crate::palette::Hues>) {
+    let Ok(bytes) = std::fs::read(path) else { return (false, None) };
+    let Ok(img) = decode(&bytes) else { return (false, None) };
+    drop(bytes);
+    let (w, h) = (img.w as usize, img.h as usize);
+    let mut rgb = img.data;
+    rgb.truncate(w * h * 3);
+    let fade = if poster { crate::palette::COVER_FADE } else { crate::palette::BANNER_FADE };
+    (true, crate::palette::hues_of(crate::palette::Raster { width: w, height: h, rgb }, fade))
+}
+
 /// For each of `dst` output pixels, the source pixels it covers (`first`) and their weights in
 /// 16.16 fixed point, summing to 65536: exact area averaging of `src` input pixels.
 fn area_weights(src: u32, dst: u32) -> Vec<(u32, Vec<u32>)> {

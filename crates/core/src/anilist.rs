@@ -426,6 +426,7 @@ fn parse_media(v: &Value) -> Option<Media> {
         },
         site_url: text(&v["siteUrl"]),
         fetched_at: now(),
+        palette: Default::default(),
     })
 }
 

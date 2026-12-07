@@ -41,6 +41,10 @@ pub struct Media {
     /// When this was fetched, epoch seconds.
     #[serde(default)]
     pub fetched_at: i64,
+    /// Colours read from the downloaded poster and banner (see `palette`). Kept across AniList
+    /// refreshes; old caches load without it.
+    #[serde(default)]
+    pub palette: crate::palette::Palette,
 }
 
 impl Media {

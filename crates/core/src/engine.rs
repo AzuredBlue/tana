@@ -24,6 +24,7 @@ use crate::scan::{self, FolderScan};
 use crate::store;
 use crate::watch::LibraryWatcher;
 use crate::paths;
+use crate::palette::Hues;
 
 /// Least time between two `Shelf` events.
 const EMIT_GAP: Duration = Duration::from_millis(250);
@@ -288,7 +289,9 @@ pub fn spawn_with(config: Config, on_event: impl Fn(Event) + Send + 'static) -> 
 
 enum Msg {
     Cmd(Command),
-    ImageDone { media_id: i32, kind: ImageKind, path: Option<PathBuf> },
+    /// `read` is `Some` when the image file was read for its colours (inside, `None` when it has
+    /// none).
+    ImageDone { media_id: i32, kind: ImageKind, path: Option<PathBuf>, read: Option<Option<Hues>> },
 }
 
 struct ImageJob {
@@ -296,6 +299,9 @@ struct ImageJob {
     media: Media,
     kind: ImageKind,
     width: u32,
+    /// Download (or reshape) the image; `false` when it is already in place and only its colours
+    /// are missing.
+    fetch: bool,
 }
 
 #[derive(Default)]
@@ -360,14 +366,24 @@ impl ImagePool {
                 ImageKind::Poster => posters,
                 ImageKind::Banner => banners,
             };
-            let path = match fetch(&job.media, job.kind, dir, job.width) {
-                Ok(p) => p,
-                Err(e) => {
-                    log::warn!("image for {} failed: {e:#}", job.media.id);
-                    None
+            let (path, on_disk) = if job.fetch {
+                match fetch(&job.media, job.kind, dir, job.width) {
+                    Ok(p) => (p.clone(), p),
+                    Err(e) => {
+                        log::warn!("image for {} failed: {e:#}", job.media.id);
+                        (None, None)
+                    }
                 }
+            } else {
+                (None, Some(dir.join(format!("{}.jpg", job.media.id))))
             };
-            if tx.send(Msg::ImageDone { media_id: job.media.id, kind: job.kind, path }).is_err() {
+            // The colours are read once, from the image as it was just written (or found).
+            let read = on_disk.and_then(|p| {
+                let (read, hues) = images::file_hues(&p, job.kind == ImageKind::Poster);
+                read.then_some(hues)
+            });
+            let done = Msg::ImageDone { media_id: job.media.id, kind: job.kind, path, read };
+            if tx.send(done).is_err() {
                 break;
             }
         }
@@ -677,7 +693,18 @@ impl Engine {
     /// Returns true to stop the loop.
     fn handle(&mut self, msg: Msg) -> bool {
         match msg {
-            Msg::ImageDone { media_id, kind, path } => {
+            Msg::ImageDone { media_id, kind, path, read } => {
+                if let Some(hues) = read
+                    && let Some(media) = self.cache.media.get_mut(&media_id)
+                {
+                    let palette = &mut media.palette;
+                    match kind {
+                        ImageKind::Poster => (palette.poster, palette.poster_read) = (hues, true),
+                        ImageKind::Banner => (palette.banner, palette.banner_read) = (hues, true),
+                    }
+                    self.mark_cache();
+                    self.shelf_dirty = true;
+                }
                 if let Some(path) = path {
                     if kind == ImageKind::Poster {
                         self.poster_ok.insert(media_id);
@@ -1283,6 +1310,10 @@ impl Engine {
             if m.fetched_at == 0 {
                 m.fetched_at = now_s;
             }
+            // A refresh from AniList knows nothing of the downloaded images' colours.
+            if let Some(old) = self.cache.media.get(&m.id) {
+                m.palette = old.palette;
+            }
             self.cache.media.insert(m.id, m);
         }
         self.mark_cache();
@@ -1344,14 +1375,20 @@ impl Engine {
             ImageKind::Poster => images::poster_source(media, self.poster_width),
             ImageKind::Banner => media.banner_url.as_deref(),
         };
-        if url.is_none() {
-            return;
-        }
         let done = match kind {
             ImageKind::Poster => self.poster_fit(media.id) == Some(images::PosterFit::Fine),
             ImageKind::Banner => self.image_path(media.id, kind).is_some(),
         };
-        if !done && self.image_tried.insert((media.id, kind)) {
+        let read = match kind {
+            ImageKind::Poster => media.palette.poster_read,
+            ImageKind::Banner => media.palette.banner_read,
+        };
+        // An image in place whose colours were never read (a cache from before) gets a job that
+        // only reads them, once.
+        if (url.is_none() && !done) || (done && read) {
+            return;
+        }
+        if self.image_tried.insert((media.id, kind)) {
             // The job needs the id and the URLs, not the description and genres.
             let slim = Media {
                 id: media.id,
@@ -1360,7 +1397,7 @@ impl Engine {
                 banner_url: media.banner_url.clone(),
                 ..Media::default()
             };
-            self.image_pool.push(ImageJob { media: slim, kind, width: self.poster_width });
+            self.image_pool.push(ImageJob { media: slim, kind, width: self.poster_width, fetch: !done });
         }
     }
 
@@ -1380,6 +1417,10 @@ impl Engine {
     fn want_banner(&mut self, media_id: i32) {
         if let Some(path) = self.image_path(media_id, ImageKind::Banner) {
             self.emit(Event::ImageReady { media_id, kind: ImageKind::Banner, path });
+            // A banner from before colours were read: read them now, once.
+            if let Some(media) = self.cache.media.get(&media_id).filter(|m| !m.palette.banner_read).cloned() {
+                self.queue_image(&media, ImageKind::Banner);
+            }
         } else if let Some(media) = self.cache.media.get(&media_id).cloned() {
             self.queue_image(&media, ImageKind::Banner);
         }
@@ -1681,6 +1722,74 @@ mod tests {
         wait_for(200);
         handle.send(Command::Shutdown);
         drop(rx);
+    }
+
+    /// A 360x540 JPEG: blue above, a red band at the foot.
+    fn colourful_poster() -> Vec<u8> {
+        let (w, h) = (360usize, 540usize);
+        let mut px = Vec::with_capacity(w * h * 3);
+        for y in 0..h {
+            px.extend((0..w).flat_map(|_| if y < 400 { [30u8, 60, 220] } else { [220, 40, 40] }));
+        }
+        let mut out = Vec::new();
+        jpeg_encoder::Encoder::new(&mut out, 90).encode(&px, w as u16, h as u16, jpeg_encoder::ColorType::Rgb).unwrap();
+        out
+    }
+
+    #[test]
+    fn the_colours_of_a_new_poster_are_read_once_and_kept_in_the_cache() {
+        let tmp = TempDir::new();
+        let lib = tmp.0.join("lib").join("Frieren");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(lib.join(FRIEREN.1), b"abc").unwrap();
+        let dirs = Dirs::under(&tmp.0);
+        let mut data = UserData::default();
+        data.settings.library_dirs = vec![tmp.0.join("lib")];
+        data.settings.anilist_user = "me".into();
+        store::save_user_to(&dirs.user_file, &data).unwrap();
+        let fake = frieren_fake();
+        fake.state.lock().unwrap().media.get_mut(&10).unwrap().cover_url = Some("https://example.invalid/c.jpg".into());
+        let downloads = Arc::new(Mutex::new(0u32));
+        let start = |dirs: &Dirs| {
+            let (tx, rx) = mpsc::channel();
+            let mut config = Config::new(dirs.clone(), Box::new(fake.clone()));
+            config.watch = false;
+            let counted = Arc::clone(&downloads);
+            config.fetch_image = Arc::new(move |media, _, dir, _| {
+                *counted.lock().unwrap() += 1;
+                std::fs::create_dir_all(dir)?;
+                let path = dir.join(format!("{}.jpg", media.id));
+                std::fs::write(&path, colourful_poster())?;
+                Ok(Some(path))
+            });
+            (spawn_with(config, move |e| drop(tx.send(e))), rx)
+        };
+        let (handle, rx) = start(&dirs);
+        let end = Instant::now() + Duration::from_secs(10);
+        let hues = loop {
+            let left = end.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left).expect("no colours arrived") {
+                Event::Shelf(s) => {
+                    if let Some(h) = s.shows.iter().find_map(|s| s.media.as_ref()?.palette.poster) {
+                        let show = &s.shows[0];
+                        assert!(show.accent_seed().is_some() && show.tint_seed().is_some());
+                        break h;
+                    }
+                }
+                _ => {}
+            }
+        };
+        assert!(hues.accent_hue.abs_diff(227) < 10, "{hues:?}");
+        stop(handle, rx);
+        let saved = store::load_cache_from(&dirs.cache_file);
+        assert_eq!(saved.media[&10].palette.poster, Some(hues));
+        assert!(saved.media[&10].palette.poster_read);
+        // A second launch finds the image and its colours: nothing is downloaded or read again.
+        let before = *downloads.lock().unwrap();
+        let (handle, rx) = start(&dirs);
+        settle(&rx, &fake);
+        stop(handle, rx);
+        assert_eq!(*downloads.lock().unwrap(), before);
     }
 
     #[test]

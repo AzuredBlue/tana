@@ -428,6 +428,17 @@ pub struct Show {
 }
 
 impl Show {
+    /// RGB seed for this show's colour scheme: the colours extracted from its banner or poster,
+    /// else AniList's `cover_color`, else `None` (use the app seed).
+    pub fn accent_seed(&self) -> Option<[u8; 3]> {
+        self.media.as_ref()?.accent_seed()
+    }
+
+    /// RGB tint for the banner fade, from the extracted colours; `None` until they are read.
+    pub fn tint_seed(&self) -> Option<[u8; 3]> {
+        self.media.as_ref()?.tint_seed()
+    }
+
     /// The show as saved for the boot shelf: what a card draws, without the file lists and the
     /// long texts.
     pub(crate) fn for_boot(&self) -> Show {
