@@ -13,7 +13,7 @@ pub mod show;
 pub mod titlebar;
 
 use tana_kit::ui::id;
-use tana_kit::{Align, Button, Icon, Key, Rect, SnackTone, Ui};
+use tana_kit::{Align, Button, Icon, Key, Motion, Rect, SnackTone, Ui};
 
 use crate::action::Action;
 use crate::state::{AppState, Route, Sheet, ToastKind};
@@ -35,6 +35,7 @@ pub fn root(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         Route::Show(_) => show::ui(ui, st, out),
         Route::Onboarding => onboarding::ui(ui, st, out),
     }
+    transitions(ui, st);
     ui.block_wheel(false);
     ui.focus_layer(0);
     titlebar::ui(ui, st, out);
@@ -56,6 +57,50 @@ pub fn root(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     card::menu_overlay(ui, st, out);
     toasts(ui, st);
     global_keys(ui, st, out);
+}
+
+/// Page changes, over the page just drawn. A tab, a library or the way back from a show fades
+/// in through the page ground (M3 fade through, fast effects); the show page has its own enter.
+/// A poster moving between a card and the show page is drawn last, on top (container
+/// transform, spatial spring). Nothing blocks input, and with reduced motion both are instant.
+#[inline(never)]
+fn transitions(ui: &mut Ui, st: &mut AppState) {
+    let view = st.content;
+    // the first page of a launch is not faded in: the first frame shows it whole
+    if st.route_gen != 0 && !matches!(st.route, Route::Show(_)) {
+        let a = ui.animate_from(id("route-fade", st.route_gen), 1.0, 0.0, Motion::EFFECTS_FAST);
+        if a > 0.004 {
+            ui.p.fill_rect(view, surface().fade(a));
+        }
+    }
+    let Some(f) = &mut st.flight else { return };
+    let (Some(at), Some(to)) = (f.at_route, f.to.take()) else {
+        // the page has not drawn the poster's place (scrolled away, or another page): no flight
+        if f.at_route.is_some() {
+            st.flight = None;
+        }
+        return;
+    };
+    let m = if f.back { Motion::SPATIAL_FAST } else { Motion::SPATIAL_DEFAULT };
+    let t = ui.animate_from(id("flight", at), 0.0, 1.0, m);
+    let lerp = |a: f32, b: f32| a + (b - a) * t;
+    let r = Rect::new(lerp(f.from.x, to.x), lerp(f.from.y, to.y), lerp(f.from.w, to.w), lerp(f.from.h, to.h));
+    let radius = lerp(f.from_radius, f.to_radius).max(0.0);
+    let show = st.shelf.shows.iter().find(|s| s.key == f.key);
+    let greyed = show.is_some_and(|s| s.folder.is_none());
+    let img = show.and_then(card::poster_key).and_then(|k| st.images.as_mut()?.get(k));
+    ui.p.push_clip(view);
+    match img {
+        Some(img) => ui.p.draw_image(&img, r, radius, if greyed { 0.45 } else { 1.0 }, greyed),
+        None => ui.p.fill_rounded_rect(r, radius, surface_container_low()),
+    }
+    ui.p.stroke_rounded_rect(r, radius, edge());
+    ui.p.pop_clip();
+    if t >= 1.0 {
+        // landed: one more frame lets the page draw the poster itself (badge, name, greying)
+        st.flight = None;
+        ui.request_redraw();
+    }
 }
 
 /// Keys no widget took.

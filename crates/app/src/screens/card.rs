@@ -216,6 +216,7 @@ pub fn card(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shelf
     let hover = st.force_hover == Some(idx) || ui.hover_any(&[cid, gid, pid, lid]) || ui.is_focused(cid);
     if resp.clicked {
         out.push(Action::Open(Route::Show(show.key.clone())));
+        st.flight = Some(crate::state::Flight::new(show.key.clone(), poster, POSTER_RADIUS, false));
     }
 
     // `p` plays the focused card's next episode
@@ -223,8 +224,10 @@ pub fn card(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shelf
         out.push(Action::Play { key: show.key.clone(), episode: ep });
     }
 
-    // poster
+    // poster (left to the flight while it comes back here from the show page)
+    let flying = st.flight_target(&show.key, true, poster, POSTER_RADIUS);
     match &image {
+        _ if flying => {}
         Some(img) => ui.p.draw_image(img, poster, POSTER_RADIUS, if greyed { 0.45 } else { 1.0 }, greyed),
         None => {
             ui.p.fill_rounded_rect(poster, POSTER_RADIUS, surface_container_low());
@@ -236,7 +239,9 @@ pub fn card(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shelf
             }
         }
     }
-    ui.p.stroke_rounded_rect(poster, POSTER_RADIUS, edge());
+    if !flying {
+        ui.p.stroke_rounded_rect(poster, POSTER_RADIUS, edge());
+    }
     ui.focus_ring(cid, poster, POSTER_RADIUS);
 
     // unwatched count

@@ -1,0 +1,42 @@
+# Page transitions: a card's poster moves to the show page and back, a tab fades in. They are
+# short, settle to exactly the still page, and leave nothing animating.
+engine on
+wait_for provisional false
+wait_idle
+move 1270 790
+wait_idle
+snap home
+# open the first card (by its title): the poster is on its way, then where the page puts it
+click 80 430
+expect_route show:Kimi
+wait 16
+snap mid
+wait_idle
+expect_idle
+expect_diff mid 0 100 260 400
+# back, and the home page is exactly as it was
+key Escape
+expect_route home
+wait_idle
+expect_idle
+move 1270 790
+wait_idle
+expect_same home 0 60 1280 700
+# input works during a transition: back again before the page has settled
+click 80 430
+expect_route show:Kimi
+wait 16
+key Escape
+expect_route home
+wait_idle
+expect_idle
+move 1270 790
+wait_idle
+expect_same home 0 60 1280 700
+# a tab fades in through the ground, then holds still
+click 224 24
+wait 16
+snap tabmid
+wait_idle
+expect_idle
+expect_diff tabmid 0 60 1280 700

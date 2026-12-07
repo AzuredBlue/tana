@@ -33,7 +33,7 @@ const BANNER_H: f32 = 240.0;
 const ROW_H: f32 = 56.0;
 const TEXT_X: f32 = 240.0;
 /// M3 shape `large increased`: the cover on the show page (posters in grids stay at 12).
-const COVER_RADIUS: f32 = 20.0;
+pub const COVER_RADIUS: f32 = 20.0;
 /// Gap between connected list rows.
 const ROW_GAP: f32 = 3.0;
 
@@ -48,6 +48,10 @@ pub struct State {
     /// Logical width the banner was last requested at (0: none).
     banner_w: u32,
     banner_key: Option<u64>,
+    /// Where the poster was last drawn, while it was on screen (a flight back starts there).
+    pub poster_rect: Option<Rect>,
+    /// The page opened before the first scan: the episode list fades in when it arrives.
+    opened_early: bool,
 }
 
 impl State {
@@ -57,6 +61,8 @@ impl State {
             c.remove(k);
         }
         self.key = None;
+        self.poster_rect = None;
+        self.opened_early = false;
         self.banner_w = 0;
         self.menu = false;
         self.synopsis_open = false;
@@ -313,6 +319,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         st.show.leave(st.images.as_mut());
         st.show.key = Some(key.clone());
         st.show.scroll = Scroll::default();
+        st.show.opened_early = shelf.provisional;
         if let Some(mid) = media_id
             && show.banner.is_none()
             && !st.banners.contains_key(&mid)
@@ -448,7 +455,11 @@ fn draw(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, view: 
     // poster
     let poster = Rect::new(GUTTER, y0 + 120.0, CARD_W, CARD_H);
     let greyed = show.folder.is_none();
+    st.show.poster_rect = Some(poster).filter(|r| r.bottom() > view.y && r.y < view.bottom());
+    // while the poster flies in from its card, the flight draws it
+    let flying = st.flight_target(key, false, poster, COVER_RADIUS);
     match &pg.poster {
+        _ if flying => {}
         Some(img) => ui.p.draw_image(img, poster, COVER_RADIUS, if greyed { 0.45 } else { 1.0 }, greyed),
         None => {
             ui.p.fill_rounded_rect(poster, COVER_RADIUS, surface_container());
@@ -460,7 +471,9 @@ fn draw(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, view: 
             }
         }
     }
-    ui.p.stroke_rounded_rect(poster, COVER_RADIUS, edge());
+    if !flying {
+        ui.p.stroke_rounded_rect(poster, COVER_RADIUS, edge());
+    }
 
     // title, facts and actions rise a little as the page comes in
     let ty = y0 + pg.lift;
@@ -624,6 +637,7 @@ fn episodes(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, vi
     let pb = ui.tx.baseline_in(y, 40.0, &HINT.s);
     ui.tx.draw_middle_ellipsis(ui.p, &path, or.x - 16.0 - pw, pb, pw, &HINT.s, on_surface_variant());
     y += 48.0;
+    let list_top = y;
 
     if pg.provisional {
         // Placeholder rows where the episodes will be, about as many as the saved shelf
@@ -704,6 +718,13 @@ fn episodes(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, vi
                 }
             }
             y += 72.0 + ROW_GAP;
+        }
+    }
+    // the list read after the page opened fades in over the placeholders' place
+    if st.show.opened_early {
+        let a = ui.animate_from(id("episodes-arrive", 0), 1.0, 0.0, Motion::EFFECTS_DEFAULT);
+        if a > 0.004 {
+            ui.p.fill_rect(Rect::new(0.0, list_top, w, y - list_top), surface().fade(a));
         }
     }
     y

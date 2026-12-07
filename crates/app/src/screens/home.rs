@@ -228,11 +228,13 @@ fn hero_slot(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shel
         }
         _ => None,
     };
-    match &image {
-        Some(img) => ui.p.draw_image(img, poster, 16.0, 1.0, false),
-        None => ui.p.fill_rounded_rect(poster, 16.0, surface_container_low()),
+    if !st.flight_target(&show.key, true, poster, 16.0) {
+        match &image {
+            Some(img) => ui.p.draw_image(img, poster, 16.0, 1.0, false),
+            None => ui.p.fill_rounded_rect(poster, 16.0, surface_container_low()),
+        }
+        ui.p.stroke_rounded_rect(poster, 16.0, edge());
     }
-    ui.p.stroke_rounded_rect(poster, 16.0, edge());
     // poster and title open the show
     let tx = poster.right() + 32.0;
     let tw = (r.right() - 32.0 - tx).max(80.0);
@@ -244,6 +246,7 @@ fn hero_slot(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shel
         }
         if resp.clicked {
             out.push(Action::Open(Route::Show(show.key.clone())));
+            st.flight = Some(crate::state::Flight::new(show.key.clone(), poster, 16.0, false));
         }
     }
 
@@ -285,6 +288,7 @@ fn hero_slot(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shel
     let dw = details.width(ui);
     if details.show(ui, Rect::new(tx + pw + 8.0, by, dw, 56.0)).clicked {
         out.push(Action::Open(Route::Show(show.key.clone())));
+        st.flight = Some(crate::state::Flight::new(show.key.clone(), poster, 16.0, false));
     }
     let more_r = Rect::new(tx + pw + 8.0 + dw + 8.0, by, 56.0, 56.0);
     if IconButton::new(id("hero-more", 0), Icon::More).variant(IconVariant::Tonal).size(ButtonSize::M).show(ui, more_r).clicked {

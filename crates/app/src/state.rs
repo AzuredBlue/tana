@@ -47,6 +47,46 @@ pub struct Toast {
     pub until: Instant,
 }
 
+/// The container transform between a poster card and the show page: the poster moves from
+/// where it was to where the new page draws it, over the page fading in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Flight {
+    pub key: ShowKey,
+    pub from: Rect,
+    pub from_radius: f32,
+    /// Where the page being shown draws this poster, set by it every frame.
+    pub to: Option<Rect>,
+    pub to_radius: f32,
+    /// Towards a card (Back) rather than the show page.
+    pub back: bool,
+    /// The route change it belongs to (`AppState::route_gen`); none until the route changed.
+    pub at_route: Option<u32>,
+}
+
+impl Flight {
+    pub fn new(key: ShowKey, from: Rect, from_radius: f32, back: bool) -> Flight {
+        Flight { key, from, from_radius, to: None, to_radius: from_radius, back, at_route: None }
+    }
+}
+
+impl AppState {
+    /// True when the page drawing `key`'s poster toward `back` should leave it to the flight,
+    /// and claims the spot: `r` is where it would draw it. Only the first such poster claims.
+    pub fn flight_target(&mut self, key: &ShowKey, back: bool, r: Rect, radius: f32) -> bool {
+        match &mut self.flight {
+            Some(f) if f.at_route.is_some() && f.back == back && &f.key == key => {
+                if f.to.is_some_and(|t| t != r) {
+                    return false;
+                }
+                f.to = Some(r);
+                f.to_radius = radius;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 /// The open gear menu of a card.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CardMenu {
@@ -95,6 +135,10 @@ pub struct AppState {
     pub filter: TextField,
     pub nav_more: bool,
     pub card_menu: Option<CardMenu>,
+    /// A poster on its way between a card and the show page.
+    pub flight: Option<Flight>,
+    /// Bumped on every route change: keys the page transitions.
+    pub route_gen: u32,
     pub pending_play: Option<(ShowKey, u32)>,
     pub exit_on_player_closed: bool,
     /// Paths "opened" in a scripted run (the system opener is not started there).
@@ -147,6 +191,8 @@ impl AppState {
             filter: TextField::new("Filter"),
             nav_more: false,
             card_menu: None,
+            flight: None,
+            route_gen: 0,
             pending_play: None,
             exit_on_player_closed: false,
             opened: Vec::new(),

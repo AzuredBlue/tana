@@ -45,10 +45,25 @@ pub enum Action {
 }
 
 pub fn apply(st: &mut AppState, cx: &mut Cx<Msg>, a: Action) {
-    let was_show = matches!(st.route, Route::Show(_));
+    let before = st.route.clone();
     apply_action(st, cx, a);
+    if st.route == before {
+        return;
+    }
+    st.route_gen = st.route_gen.wrapping_add(1);
+    // A poster flight belongs to this route change: one picked up from a card for the show
+    // being opened, or, leaving a show page for a page of cards, its poster going back.
+    match &before {
+        Route::Show(key) if !matches!(st.route, Route::Show(_) | Route::Onboarding) => {
+            st.flight = st.show.poster_rect.map(|r| crate::state::Flight::new(key.clone(), r, crate::screens::show::COVER_RADIUS, true));
+        }
+        _ => st.flight = st.flight.take().filter(|f| f.at_route.is_none() && st.route == Route::Show(f.key.clone())),
+    }
+    if let Some(f) = &mut st.flight {
+        f.at_route = Some(st.route_gen);
+    }
     // Leaving a show page drops what only it holds (the decoded banner).
-    if was_show && !matches!(st.route, Route::Show(_)) {
+    if matches!(before, Route::Show(_)) && !matches!(st.route, Route::Show(_)) {
         st.show.leave(st.images.as_mut());
     }
 }
