@@ -113,6 +113,63 @@ pub fn apply(ui: &mut Ui, seed: u32) {
     LIVE.set(Some(live));
 }
 
+/// A scheme that follows a seed which can change while it is on screen (a show's colours are
+/// read from its images in the background, so a page may re-seed once after it opens): on a
+/// change it crossfades from what was shown, with the default effects spring, instead of
+/// snapping.
+#[derive(Clone, Copy)]
+pub struct SeedFade {
+    owner: u64,
+    seed: Option<u32>,
+    from: Palette,
+    shown: Palette,
+    generation: u32,
+}
+
+impl SeedFade {
+    /// This frame's scheme for `owner` (e.g. the show) seeded with `seed`: `target` is that
+    /// seed's scheme, `start` what a new owner fades in from (pass `target` for no fade).
+    pub fn step(slot: &mut Option<SeedFade>, ui: &mut Ui, key: &str, owner: u64, seed: Option<u32>, start: Palette, target: Palette) -> Palette {
+        let generation = slot.map_or(0, |s| s.generation);
+        let s = match slot {
+            Some(s) if s.owner == owner => s,
+            _ => slot.insert(SeedFade { owner, seed, from: start, shown: start, generation: generation.wrapping_add(1) }),
+        };
+        if s.seed != seed {
+            (s.from, s.seed, s.generation) = (s.shown, seed, s.generation.wrapping_add(1));
+        }
+        let t = ui.animate_from(id(key, s.generation), 0.0, 1.0, Motion::EFFECTS_DEFAULT).clamp(0.0, 1.0);
+        s.shown = s.from.lerp(&target, t);
+        s.shown
+    }
+}
+
+/// Tonal Spot accents of a show's seed (`None` for a grey one), remembered for the last few
+/// seeds so a page does not solve them every frame.
+pub fn cached_accents(seed: u32) -> Option<tana_kit::Accents> {
+    /// A seed and its accents.
+    type Entry = Option<(u32, Option<tana_kit::Accents>)>;
+    thread_local! {
+        static CACHE: Cell<[Entry; 4]> = const { Cell::new([None; 4]) };
+    }
+    CACHE.with(|c| {
+        let mut v = c.get();
+        if let Some((_, a)) = v.iter().flatten().find(|(s, _)| *s == seed) {
+            return *a;
+        }
+        let a = tana_kit::Accents::tonal_spot(Color::rgb(seed));
+        v.rotate_right(1);
+        v[0] = Some((seed, a));
+        c.set(v);
+        a
+    })
+}
+
+/// `[r, g, b]` as `0xRRGGBB`.
+pub fn rgb_u32(c: [u8; 3]) -> u32 {
+    u32::from(c[0]) << 16 | u32::from(c[1]) << 8 | u32::from(c[2])
+}
+
 /// The scheme shown this frame.
 pub fn scheme() -> Palette {
     LIVE.with(|l| {

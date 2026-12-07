@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use tana_core::library::{Shelf, Show};
 use tana_core::model::now;
-use tana_kit::hct::{Accents, tinted, tonal_spot_dark};
+use tana_kit::hct::{tinted, tonal_spot_dark};
 use tana_kit::ui::id;
 use tana_kit::{Align, Button, ButtonSize, ButtonVariant, Color, Cursor, HScroll, Icon, IconButton, IconVariant, Palette, Rect, Scroll, Source, Ui};
 
@@ -20,6 +20,10 @@ pub struct State {
     pub scroll: Scroll,
     /// Row scroll positions by row key; kept while the app runs.
     pub rows: HashMap<u32, HScroll>,
+}
+
+thread_local! {
+    static HERO_FADE: std::cell::Cell<Option<SeedFade>> = const { std::cell::Cell::new(None) };
 }
 
 const STEP: f32 = CARD_W + CARD_GAP;
@@ -158,38 +162,44 @@ pub fn ago(secs: i64) -> String {
     }
 }
 
-/// The hero's colours: a dark container tinted with the show's hue, the text roles over it, and
-/// the scheme its buttons draw with (the show's accents over the app scheme).
-#[derive(Clone, Copy)]
-struct HeroColours {
-    ground: Color,
-    on: Color,
-    variant: Color,
-    pal: Palette,
-}
-
-fn hero_colours(seed: Option<u32>, base: &Palette) -> HeroColours {
+/// The hero's scheme: the show's accents over the app scheme, with a dark container tinted with
+/// the show's hue as `surface_container_high` and the text roles over it. Worked out once per
+/// seed (the HCT solves), then laid over the app scheme of the frame.
+fn hero_colours(seed: Option<u32>, base: &Palette) -> Palette {
+    #[derive(Clone, Copy)]
+    struct Own {
+        ground: Color,
+        on: Color,
+        variant: Color,
+        track: Color,
+    }
     thread_local! {
-        static LAST: std::cell::Cell<Option<(u32, HeroColours)>> = const { std::cell::Cell::new(None) };
+        static LAST: std::cell::Cell<Option<(u32, Own)>> = const { std::cell::Cell::new(None) };
     }
-    let accents = seed.and_then(|s| Accents::tonal_spot(Color::rgb(s)).map(|a| (s, a)));
-    let Some((seed, accents)) = accents else {
-        return HeroColours { ground: base.surface_container_high, on: base.on_surface, variant: base.on_surface_variant, pal: *base };
+    let Some((seed, accents)) = seed.and_then(|s| cached_accents(s).map(|a| (s, a))) else {
+        return *base;
     };
-    if let Some((s, c)) = LAST.get()
-        && s == seed
-    {
-        return c;
+    let own = match LAST.get() {
+        Some((s, o)) if s == seed => o,
+        _ => {
+            let scheme = tonal_spot_dark(Color::rgb(seed));
+            let o = Own {
+                ground: tinted(Color::rgb(seed), 12.0, 15.0),
+                on: scheme.on_surface,
+                variant: scheme.on_surface_variant,
+                track: tinted(Color::rgb(seed), 16.0, 26.0),
+            };
+            LAST.set(Some((seed, o)));
+            o
+        }
+    };
+    Palette {
+        surface_container_high: own.ground,
+        on_surface: own.on,
+        on_surface_variant: own.variant,
+        secondary_container: own.track,
+        ..accents.blend_into(base, 1.0)
     }
-    let scheme = tonal_spot_dark(Color::rgb(seed));
-    let c = HeroColours {
-        ground: tinted(Color::rgb(seed), 12.0, 15.0),
-        on: scheme.on_surface,
-        variant: scheme.on_surface_variant,
-        pal: Palette { secondary_container: tinted(Color::rgb(seed), 16.0, 26.0), ..accents.blend_into(base, 1.0) },
-    };
-    LAST.set(Some((seed, c)));
-    c
 }
 
 /// The continue slot: the show's poster and title, where the user is, and Play for the next
@@ -198,8 +208,15 @@ fn hero_slot(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shel
     let show: &Show = &shelf.shows[idx];
     let Some(ep) = show.next_episode else { return };
     let base = ui.pal;
-    let hc = hero_colours(card::show_seed(show), &base);
-    ui.p.fill_rounded_rect(r, 28.0, hc.ground);
+    // the show's colours, crossfading if they are read while home is open (no fade when the
+    // hero first appears or changes show)
+    let seed = card::show_seed(show);
+    let target = hero_colours(seed, &base);
+    let owner = card::poster_key(show).unwrap_or(idx as u64 | 1 << 40);
+    let mut fade = HERO_FADE.take();
+    let hc = SeedFade::step(&mut fade, ui, "hero-colours", owner, seed, target, target);
+    HERO_FADE.set(fade);
+    ui.p.fill_rounded_rect(r, 28.0, hc.surface_container_high);
 
     // the poster (the card's decoded image: nothing extra is held for the hero)
     let poster = Rect::new(r.x + 16.0, r.y + 16.0, CARD_W, CARD_H);
@@ -233,25 +250,25 @@ fn hero_slot(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shel
     // where the user is
     let when = if show.last_watched_at > 0 { format!("Watched {}", ago(now() - show.last_watched_at)) } else { String::new() };
     let b = ui.tx.baseline_in(r.y + 32.0, 20.0, &LABEL_LARGE.s);
-    ui.tx.draw_ellipsis(ui.p, &when, tx, b, tw, &LABEL_LARGE.s, hc.pal.primary);
+    ui.tx.draw_ellipsis(ui.p, &when, tx, b, tw, &LABEL_LARGE.s, hc.primary);
     let b = ui.tx.baseline_in(title_r.y, HERO_TITLE.lh, &HERO_TITLE.s);
-    ui.tx.draw_ellipsis(ui.p, &show.title, tx, b, tw, &HERO_TITLE.s, hc.on);
+    ui.tx.draw_ellipsis(ui.p, &show.title, tx, b, tw, &HERO_TITLE.s, hc.on_surface);
     let b = ui.tx.baseline_in(r.y + 104.0, 24.0, &SHOW_ALT_TITLE.s);
-    ui.tx.draw_ellipsis(ui.p, &card::meta_left(show, now()), tx, b, tw, &SHOW_ALT_TITLE.s, hc.variant);
+    ui.tx.draw_ellipsis(ui.p, &card::meta_left(show, now()), tx, b, tw, &SHOW_ALT_TITLE.s, hc.on_surface_variant);
     // progress: a line of text over an M3 linear progress indicator (track and indicator 4 px,
     // 4 px apart)
     if let Some(total) = show.total_episodes.filter(|&t| t > 1) {
         let b = ui.tx.baseline_in(r.y + 150.0, 20.0, &UI.s);
-        ui.tx.draw(ui.p, &format!("{} of {total} watched", show.progress), tx, b, &UI.s, hc.variant);
+        ui.tx.draw(ui.p, &format!("{} of {total} watched", show.progress), tx, b, &UI.s, hc.on_surface_variant);
         let track = Rect::new(tx, r.y + 178.0, tw.min(320.0), 4.0);
         let done = (show.progress as f32 / total as f32).clamp(0.0, 1.0);
         let iw = ((track.w - 4.0) * done).max(4.0);
-        ui.p.fill_rounded_rect(Rect::new(track.x, track.y, iw, 4.0), 2.0, hc.pal.primary);
-        ui.p.fill_rounded_rect(Rect::new(track.x + iw + 4.0, track.y, (track.w - iw - 4.0).max(0.0), 4.0), 2.0, hc.pal.secondary_container);
+        ui.p.fill_rounded_rect(Rect::new(track.x, track.y, iw, 4.0), 2.0, hc.primary);
+        ui.p.fill_rounded_rect(Rect::new(track.x + iw + 4.0, track.y, (track.w - iw - 4.0).max(0.0), 4.0), 2.0, hc.secondary_container);
     }
 
     // actions: Play (filled, 56), Show details (tonal), more (tonal icon button)
-    ui.pal = hc.pal;
+    ui.pal = hc;
     let by = r.bottom() - 16.0 - 8.0 - 56.0;
     let label = if card::is_movie(show) { "Play movie".to_string() } else { format!("Play episode {ep}") };
     let play = Button::new(id("hero-play", 0), &label).icon(Icon::Play).variant(ButtonVariant::Filled).size(ButtonSize::M);

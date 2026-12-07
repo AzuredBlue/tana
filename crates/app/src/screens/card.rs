@@ -111,10 +111,10 @@ pub fn title_tint(show: &Show) -> Color {
     NO_TINT
 }
 
-/// The colour a show's own accents are generated from: AniList's cover colour, `0xRRGGBB`.
+/// The colour a show's own accents are generated from, `0xRRGGBB`: read from its images, else
+/// AniList's cover colour.
 pub fn show_seed(show: &Show) -> Option<u32> {
-    let hex = show.media.as_ref()?.cover_color.as_deref()?;
-    u32::from_str_radix(hex.trim_start_matches('#'), 16).ok()
+    show.accent_seed().map(rgb_u32)
 }
 
 /// No colour of the show's own: transparent, drawn as the scheme's `primary`.

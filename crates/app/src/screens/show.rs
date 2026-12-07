@@ -13,7 +13,7 @@ use tana_core::model::now;
 use tana_core::scan::VideoFile;
 use tana_kit::ui::id;
 use tana_kit::{
-    Accents, Align, Button, ButtonSize, ButtonVariant, Color, Cursor, GroupButton, Icon, IconButton, Image, ImageCache, ListItem, MenuItem, MenuResult, Motion,
+    Align, Button, ButtonSize, ButtonVariant, Color, Cursor, GroupButton, Icon, IconButton, Image, ImageCache, ListItem, MenuItem, MenuResult, Motion,
     Palette, Rect, Response, Scroll, Source, Ui, shape,
 };
 
@@ -21,6 +21,11 @@ use super::card;
 use crate::action::Action;
 use crate::state::{AppState, Route, Sheet, ToastKind};
 use crate::theme::*;
+
+thread_local! {
+    /// The page's accent scheme while it changes (page enter, colours read later).
+    static ACCENT_FADE: std::cell::Cell<Option<SeedFade>> = const { std::cell::Cell::new(None) };
+}
 
 /// Cache keys of banners: poster keys are AniList ids, so this bit keeps them apart.
 const BANNER_KEY: u64 = 1 << 40;
@@ -284,6 +289,8 @@ struct Page<'a> {
     key: &'a ShowKey,
     /// The app scheme: controls that are not the show's own (back, settings, open folder).
     base: Palette,
+    /// The banner-fade tint read from the banner, and how far it has faded in.
+    tint: Option<(Color, f32)>,
     banner: Option<Arc<Image>>,
     poster: Option<Arc<Image>>,
     provisional: bool,
@@ -344,17 +351,27 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
 
     let enter = ui.animate_from(id("show-enter", 0), 1.0, 0.0, Motion::EFFECTS_DEFAULT);
     let lift = ui.animate_from(id("show-lift", 0), 16.0, 0.0, Motion::SPATIAL_DEFAULT);
-    // per-show accent roles (Tonal Spot from the stored cover colour, nothing decoded); the
-    // surfaces stay on the app scheme, and the page fades its accents in from the app's
+    // per-show accent roles: Tonal Spot from the colours read from the show's images (else
+    // AniList's cover colour); the surfaces stay on the app scheme. The page fades its accents
+    // in from the app's, and fades again if the colours are read while it is open.
     let base = ui.pal;
-    let seed = show.media.as_ref().and_then(|m| m.cover_color.as_deref()).and_then(|c| u32::from_str_radix(c.trim_start_matches('#'), 16).ok());
-    if let Some(accents) = seed.and_then(|c| Accents::tonal_spot(Color::rgb(c))) {
-        let t = ui.animate_from(id("show-accent", 0), 0.0, 1.0, Motion::EFFECTS_DEFAULT).clamp(0.0, 1.0);
-        ui.pal = accents.blend_into(&base, t);
-    }
+    let seed = show.accent_seed().map(rgb_u32);
+    let target = match seed.and_then(cached_accents) {
+        Some(a) => a.blend_into(&base, 1.0),
+        None => base,
+    };
+    let owner = media_id.map_or(u64::MAX, |m| m as u64);
+    let mut fade = ACCENT_FADE.take();
+    ui.pal = SeedFade::step(&mut fade, ui, "show-accent", owner, seed, base, target);
+    ACCENT_FADE.set(fade);
+    // the banner fades into the page through the show's tint, so the page carries on from it
+    let tint_c = show.tint_seed().map(|c| Color::rgb(rgb_u32(c)));
+    let tint_t = ui.animate(id("show-tint", owner as u32), f32::from(tint_c.is_some()), Motion::EFFECTS_DEFAULT).clamp(0.0, 1.0);
+    let tint = tint_c.map(|c| (c, tint_t));
     let page = Page {
         show,
         key: &key,
+        tint,
         base,
         banner,
         poster,
@@ -402,8 +419,17 @@ fn draw(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, view: 
     if let Some(img) = &pg.banner {
         let iw = img.w as f32 / st.scale;
         ui.p.draw_image(img, Rect::new((w - iw) / 2.0, y0, iw, BANNER_H), 0.0, 1.0, false);
-        ui.p.fill_rect(Rect::new(0.0, y0, w, BANNER_H), surface().fade(0.35));
-        ui.p.fill_gradient_v(Rect::new(0.0, y0 + 40.0, w, BANNER_H - 40.0), surface().fade(0.0), surface());
+        // dimmed with, then faded through, a dark shade of the banner's own tint (when read),
+        // ending on the page ground: one fade in two stops
+        let ground = surface();
+        let shade = match pg.tint {
+            Some((c, t)) => ground.lerp(c, 0.35 * t),
+            None => ground,
+        };
+        ui.p.fill_rect(Rect::new(0.0, y0, w, BANNER_H), shade.fade(0.35));
+        let mid = y0 + 40.0 + (BANNER_H - 40.0) * 0.55;
+        ui.p.fill_gradient_v(Rect::new(0.0, y0 + 40.0, w, mid - y0 - 40.0), shade.fade(0.0), shade.fade(0.85));
+        ui.p.fill_gradient_v(Rect::new(0.0, mid, w, y0 + BANNER_H - mid), shade.fade(0.85), ground);
     }
     let accent = ui.pal;
     ui.pal = pg.base;
