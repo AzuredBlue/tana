@@ -166,6 +166,8 @@ pub struct Settings {
     pub library_order: Vec<String>,
     /// Chosen sort of each library by name (the UI's own key, e.g. `recently-added`).
     pub library_sort: BTreeMap<String, String>,
+    /// The seed colour (0xRRGGBB) the UI's colour scheme is generated from.
+    pub theme_seed: u32,
 }
 
 impl Default for Settings {
@@ -182,6 +184,7 @@ impl Default for Settings {
             hidden_libraries: Vec::new(),
             library_order: Vec::new(),
             library_sort: BTreeMap::new(),
+            theme_seed: 0x8DA2F5,
         }
     }
 }
