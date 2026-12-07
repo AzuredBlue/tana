@@ -24,3 +24,6 @@ clipboard-win = "5.4"
 
 [build-dependencies]
 resvg = { version = "0.45.1", default-features = false }
+
+[dev-dependencies]
+jpeg-encoder.workspace = true

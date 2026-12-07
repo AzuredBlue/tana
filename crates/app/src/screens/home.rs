@@ -223,7 +223,7 @@ fn hero_slot(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shel
     let (pw, ph) = st.poster_px();
     let image = match (card::poster_key(show), &show.poster, st.images.as_mut()) {
         (Some(k), Some(path), Some(cache)) => {
-            cache.request(k, Source::File(path.clone()), pw, ph);
+            cache.request(k, Source::Thumbed(path.clone()), pw, ph);
             cache.get(k)
         }
         _ => None,

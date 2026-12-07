@@ -277,7 +277,7 @@ impl AppState {
             for &i in row.shows.iter().take(cols) {
                 let show = &self.shelf.shows[i];
                 if let (Some(key), Some(path)) = (card::poster_key(show), &show.poster) {
-                    cache.request(key, Source::File(path.clone()), pw, ph);
+                    cache.request(key, Source::Thumbed(path.clone()), pw, ph);
                 }
             }
         }

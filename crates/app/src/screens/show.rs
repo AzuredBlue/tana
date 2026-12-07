@@ -336,11 +336,11 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
                 st.show.banner_w = want_w;
             }
             st.show.banner_key = Some(k);
-            cache.request(k, Source::File(path), (want_w as f32 * scale).round() as u32, (BANNER_H * scale).round() as u32);
+            cache.request(k, Source::Thumbed(path), (want_w as f32 * scale).round() as u32, (BANNER_H * scale).round() as u32);
             banner = cache.get(k);
         }
         if let Some((k, path)) = poster_src {
-            cache.request(k, Source::File(path), pw, ph);
+            cache.request(k, Source::Thumbed(path), pw, ph);
             poster = cache.get(k);
         }
         // the page needs the banner, its poster and a few for the way back

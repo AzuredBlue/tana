@@ -1,7 +1,7 @@
 //! JPEG decoding and an LRU image cache decoded on one small worker thread.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
@@ -86,6 +86,144 @@ pub fn resize_cover_rgb(rgb: &[u8], sw: u32, sh: u32, w: u32, h: u32) -> Image {
 pub enum Source {
     File(PathBuf),
     Bytes(Vec<u8>),
+    /// A JPEG file whose decoded and resized pixels are kept next to it as a raw thumbnail
+    /// (`thumbs/<stem>.<w>x<h>.rgb`): the first decode writes it, later ones read it back with
+    /// no JPEG decode and no resize, and get exactly the same pixels. The file itself is never
+    /// touched, other users of it (palette, a larger view) keep reading the original.
+    Thumbed(PathBuf),
+}
+
+const THUMB_MAGIC: &[u8; 4] = b"TNTH";
+const THUMB_HEADER: usize = 32;
+/// Most bytes one `thumbs` folder keeps; the oldest thumbnails are dropped beyond it.
+const THUMB_DIR_BUDGET: u64 = 64 << 20;
+/// Bytes converted per read or write step of a thumbnail (a multiple of 3).
+const THUMB_CHUNK: usize = 3 * 4096;
+
+/// `<dir>/thumbs/<stem>.<w>x<h>.rgb` for the image file `file`.
+fn thumb_path(file: &Path, w: u32, h: u32) -> Option<PathBuf> {
+    let stem = file.file_stem()?.to_str()?;
+    Some(file.parent()?.join("thumbs").join(format!("{stem}.{w}x{h}.rgb")))
+}
+
+/// Length and modification time of `file`: a thumbnail is only valid for the file it came from.
+fn file_stamp(file: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(file).ok()?;
+    let ns = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    Some((meta.len(), ns as u64))
+}
+
+/// Reads a thumbnail back: `None` when it is missing, for another size, or for another version of
+/// the image file. Converts in small chunks, so no RGB copy of the whole picture exists.
+fn read_thumb(thumb: &Path, w: u32, h: u32, stamp: (u64, u64)) -> Option<Image> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(thumb).ok()?;
+    let n = w as usize * h as usize * 3;
+    if f.metadata().ok()?.len() != (THUMB_HEADER + n) as u64 {
+        return None;
+    }
+    let mut head = [0u8; THUMB_HEADER];
+    f.read_exact(&mut head).ok()?;
+    let word = |i: usize| u32::from_le_bytes(head[i..i + 4].try_into().unwrap());
+    let quad = |i: usize| u64::from_le_bytes(head[i..i + 8].try_into().unwrap());
+    if &head[..4] != THUMB_MAGIC || word(4) != w || word(8) != h || quad(12) != stamp.0 || quad(20) != stamp.1 {
+        return None;
+    }
+    let mut px = Vec::with_capacity(w as usize * h as usize);
+    let mut buf = [0u8; THUMB_CHUNK];
+    let mut left = n;
+    while left > 0 {
+        let take = left.min(THUMB_CHUNK);
+        f.read_exact(&mut buf[..take]).ok()?;
+        px.extend(buf[..take].chunks_exact(3).map(|c| 0xFF00_0000 | (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32));
+        left -= take;
+    }
+    Some(Image { w, h, px, opaque: true })
+}
+
+/// Writes the thumbnail of `img` (opaque pixels) and drops the thumbnails of other sizes of the
+/// same image and those whose image file is gone. Best effort: a failure only means the next
+/// launch decodes the JPEG again.
+fn write_thumb(file: &Path, thumb: &Path, img: &Image, stamp: (u64, u64)) {
+    use std::io::Write;
+    let Some(dir) = thumb.parent() else { return };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let tmp = thumb.with_extension("rgb.tmp");
+    let write = || -> std::io::Result<()> {
+        let mut out = std::io::BufWriter::with_capacity(THUMB_CHUNK, std::fs::File::create(&tmp)?);
+        let mut head = [0u8; THUMB_HEADER];
+        head[..4].copy_from_slice(THUMB_MAGIC);
+        head[4..8].copy_from_slice(&img.w.to_le_bytes());
+        head[8..12].copy_from_slice(&img.h.to_le_bytes());
+        head[12..20].copy_from_slice(&stamp.0.to_le_bytes());
+        head[20..28].copy_from_slice(&stamp.1.to_le_bytes());
+        out.write_all(&head)?;
+        let mut buf = [0u8; THUMB_CHUNK];
+        for chunk in img.px.chunks(THUMB_CHUNK / 3) {
+            for (c, p) in buf.chunks_exact_mut(3).zip(chunk) {
+                c.copy_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8]);
+            }
+            out.write_all(&buf[..chunk.len() * 3])?;
+        }
+        out.flush()
+    };
+    if write().and_then(|()| std::fs::rename(&tmp, thumb)).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    let (Some(keep), Some(parent), Some(stem)) = (thumb.file_name(), file.parent(), file.file_stem().and_then(|s| s.to_str())) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut kept = Vec::new();
+    let mut total = 0;
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let Some(of) = name.to_str().and_then(|n| n.split('.').next()) else { continue };
+        let orphan = !parent.join(format!("{of}.jpg")).exists();
+        if name != keep && (of == stem || orphan) {
+            let _ = std::fs::remove_file(e.path());
+        } else if let Ok(meta) = e.metadata() {
+            total += meta.len();
+            kept.push((meta.modified().ok(), meta.len(), e.path(), name == keep));
+        }
+    }
+    // Over budget: the oldest thumbnails go (they are made again on demand).
+    kept.sort_by_key(|k| k.0);
+    for (_, len, path, is_new) in kept {
+        if total <= THUMB_DIR_BUDGET {
+            break;
+        }
+        if !is_new && std::fs::remove_file(path).is_ok() {
+            total -= len;
+        }
+    }
+}
+
+/// Image file, thumbnail path and the stamp of the file, for [`write_thumb`].
+type ThumbToWrite = (PathBuf, PathBuf, (u64, u64));
+
+/// One decode job: the image (None when it cannot be decoded) and, for a [`Source::Thumbed`]
+/// that had no valid thumbnail, what is needed to write it afterwards.
+fn load(src: Source, w: u32, h: u32) -> (Option<Arc<Image>>, Option<ThumbToWrite>) {
+    let decode = |d: &[u8]| decode_jpeg_cover(d, w, h).map(Arc::new);
+    match src {
+        Source::Bytes(b) => (decode(&b), None),
+        Source::File(p) => (std::fs::read(p).ok().and_then(|d| decode(&d)), None),
+        Source::Thumbed(p) => {
+            let (Some(thumb), Some(stamp)) = (thumb_path(&p, w, h), file_stamp(&p)) else {
+                return (std::fs::read(&p).ok().and_then(|d| decode(&d)), None);
+            };
+            if let Some(img) = read_thumb(&thumb, w, h, stamp) {
+                return (Some(Arc::new(img)), None);
+            }
+            let img = std::fs::read(&p).ok().and_then(|d| decode(&d));
+            let pending = img.is_some().then_some((p, thumb, stamp));
+            (img, pending)
+        }
+    }
 }
 
 /// Decode threads: a first screen of posters decodes in about half the time on two.
@@ -98,7 +236,7 @@ struct Job {
     h: u32,
 }
 
-type Done = Arc<Mutex<Vec<(u64, Option<Image>)>>>;
+type Done = Arc<Mutex<Vec<(u64, Option<Arc<Image>>)>>>;
 
 struct Entry {
     img: Arc<Image>,
@@ -143,6 +281,15 @@ impl ImageCache {
         })
     }
 
+    /// Images held.
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
     pub fn contains(&self, key: u64) -> bool {
         self.map.contains_key(&key)
     }
@@ -180,18 +327,14 @@ impl ImageCache {
         let r = std::thread::Builder::new().name("kit-image".into()).stack_size(256 * 1024).spawn(move || {
             loop {
                 let Ok(job) = rx.lock().unwrap().recv() else { break };
-                let data = match job.src {
-                    Source::File(p) => std::fs::read(p).ok(),
-                    Source::Bytes(b) => Some(b),
-                };
-                let img = data.and_then(|d| {
-                    let img = decode_jpeg_cover(&d, job.w, job.h);
-                    drop(d);
-                    img
-                });
+                let (img, thumb) = load(job.src, job.w, job.h);
                 trim_heap();
-                done.lock().unwrap().push((job.key, img));
+                // The picture goes out first; writing its thumbnail never delays it.
+                done.lock().unwrap().push((job.key, img.clone()));
                 wake();
+                if let (Some(img), Some((file, thumb, stamp))) = (img, thumb) {
+                    write_thumb(&file, &thumb, &img, stamp);
+                }
             }
         });
         if r.is_err() {
@@ -210,7 +353,7 @@ impl ImageCache {
                 Some(img) => {
                     self.tick += 1;
                     self.bytes += img.bytes();
-                    self.map.insert(key, Entry { img: Arc::new(img), tick: self.tick });
+                    self.map.insert(key, Entry { img, tick: self.tick });
                     keys.push(key);
                 }
                 None => {
@@ -268,3 +411,77 @@ fn trim_heap() {
 }
 #[cfg(not(target_os = "linux"))]
 fn trim_heap() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("tana-thumbs-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn jpeg(w: u16, h: u16, seed: u8) -> Vec<u8> {
+        let rgb: Vec<u8> = (0..w as usize * h as usize * 3).map(|i| (i as u8).wrapping_mul(7).wrapping_add(seed)).collect();
+        let mut out = Vec::new();
+        jpeg_encoder::Encoder::new(&mut out, 90).encode(&rgb, w, h, jpeg_encoder::ColorType::Rgb).unwrap();
+        out
+    }
+
+    #[test]
+    fn a_thumbnail_gives_back_the_same_pixels_without_the_jpeg() {
+        let dir = temp("same");
+        let file = dir.join("7.jpg");
+        std::fs::write(&file, jpeg(90, 135, 1)).unwrap();
+        let (first, pending) = load(Source::Thumbed(file.clone()), 60, 90);
+        let (file_, thumb, stamp) = pending.expect("first decode asks for a thumbnail");
+        write_thumb(&file_, &thumb, first.as_ref().unwrap(), stamp);
+        // the JPEG is not needed any more for the pixels (only its stamp)
+        let (again, pending) = load(Source::Thumbed(file.clone()), 60, 90);
+        assert!(pending.is_none());
+        assert_eq!(first.unwrap().px, again.unwrap().px);
+        assert_eq!(std::fs::metadata(&thumb).unwrap().len(), (THUMB_HEADER + 60 * 90 * 3) as u64);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn another_size_or_another_file_version_decodes_again() {
+        let dir = temp("stale");
+        let file = dir.join("7.jpg");
+        std::fs::write(&file, jpeg(90, 135, 1)).unwrap();
+        let (img, pending) = load(Source::Thumbed(file.clone()), 60, 90);
+        let (f, t, s) = pending.unwrap();
+        write_thumb(&f, &t, img.as_ref().unwrap(), s);
+        // a new size: the old thumbnail goes once the new one is written
+        let (img2, pending) = load(Source::Thumbed(file.clone()), 30, 45);
+        let (f, t2, s) = pending.expect("other size has no thumbnail");
+        write_thumb(&f, &t2, img2.as_ref().unwrap(), s);
+        assert!(!t.exists() && t2.exists());
+        // the picture was replaced: the thumbnail no longer matches it
+        std::fs::write(&file, jpeg(90, 135, 9)).unwrap();
+        let (new, pending) = load(Source::Thumbed(file), 30, 45);
+        assert!(pending.is_some());
+        assert_ne!(new.unwrap().px, img2.unwrap().px);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn thumbnails_of_vanished_pictures_are_dropped_and_garbage_is_ignored() {
+        let dir = temp("orphan");
+        std::fs::write(dir.join("1.jpg"), jpeg(30, 45, 1)).unwrap();
+        std::fs::create_dir_all(dir.join("thumbs")).unwrap();
+        std::fs::write(dir.join("thumbs/2.30x45.rgb"), b"old").unwrap();
+        // a truncated thumbnail is not trusted
+        let file = dir.join("1.jpg");
+        let thumb = thumb_path(&file, 30, 45).unwrap();
+        std::fs::write(&thumb, b"TNTH").unwrap();
+        let (img, pending) = load(Source::Thumbed(file), 30, 45);
+        let (f, t, s) = pending.unwrap();
+        write_thumb(&f, &t, img.as_ref().unwrap(), s);
+        assert!(!dir.join("thumbs/2.30x45.rgb").exists());
+        assert!(thumb.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

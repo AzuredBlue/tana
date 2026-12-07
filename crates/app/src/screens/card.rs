@@ -193,7 +193,7 @@ pub fn card(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shelf
     let image = match (poster_key(show), &show.poster, st.images.as_mut()) {
         (Some(k), Some(path), Some(cache)) => {
             if !cache.knows(k) {
-                cache.request(k, Source::File(path.clone()), pw, ph);
+                cache.request(k, Source::Thumbed(path.clone()), pw, ph);
             }
             cache.get(k)
         }

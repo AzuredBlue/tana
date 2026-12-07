@@ -62,6 +62,9 @@ impl App for Tana {
             // Posters decoded while the window was being made are in the first frame.
             Some(cache) => {
                 cache.poll();
+                if std::env::var_os("TANA_TRACE_STARTUP").is_some_and(|v| v == "1") {
+                    eprintln!("[startup] posters ready for the first frame: {}", cache.len());
+                }
             }
             None => self.st.images = Some(ImageCache::new(8 << 20, waker)),
         }
