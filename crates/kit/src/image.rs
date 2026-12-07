@@ -151,6 +151,12 @@ impl ImageCache {
         self.pending.contains(&key)
     }
 
+    /// True when `request` would do nothing: cached, pending or failed. Check it before building
+    /// a `Source` (a path clone) on a hot path.
+    pub fn knows(&self, key: u64) -> bool {
+        self.map.contains_key(&key) || self.pending.contains(&key) || self.failed.contains(&key)
+    }
+
     /// Queues a decode to `w` x `h` physical px (cover crop). No-op when cached, pending or failed.
     pub fn request(&mut self, key: u64, src: Source, w: u32, h: u32) {
         if self.map.contains_key(&key) || self.pending.contains(&key) || self.failed.contains(&key) {

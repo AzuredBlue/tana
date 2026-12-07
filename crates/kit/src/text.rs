@@ -68,6 +68,7 @@ pub struct Text {
     fonts: [FontRef<'static>; 4],
     fallback: Fallback,
     cache: HashMap<(u8, u16, u16, u8), Glyph>,
+    old: HashMap<(u8, u16, u16, u8), Glyph>,
     cache_bytes: usize,
 }
 
@@ -90,6 +91,7 @@ impl Text {
             ],
             fallback: Fallback::Untried,
             cache: HashMap::new(),
+            old: HashMap::new(),
             cache_bytes: 0,
         }
     }
@@ -218,19 +220,28 @@ impl Text {
             let sub = (((fx - xi) * 4.0) as u8).min(3);
             let key = (g.font, g.gid.0, sq, sub);
             if !self.cache.contains_key(&key) {
-                if self.cache_bytes > CACHE_LIMIT {
-                    self.cache.clear();
+                // Two generations: when the current one is half the limit it becomes the old one
+                // (dropping the previous old one), and glyphs still in use are pulled back from
+                // it. Dropping everything at once re-rasterised the whole screen's text in one
+                // frame (a spike with CJK titles).
+                if self.cache_bytes > CACHE_LIMIT / 2 {
+                    self.old = std::mem::take(&mut self.cache);
                     self.cache_bytes = 0;
                 }
-                let font = if g.font == FALLBACK {
-                    match &self.fallback {
-                        Fallback::Loaded(f) => f,
-                        _ => continue,
+                let gl = match self.old.remove(&key) {
+                    Some(gl) => gl,
+                    None => {
+                        let font = if g.font == FALLBACK {
+                            match &self.fallback {
+                                Fallback::Loaded(f) => f,
+                                _ => continue,
+                            }
+                        } else {
+                            &self.fonts[g.font as usize]
+                        };
+                        raster(font, g.gid, size, sub)
                     }
-                } else {
-                    &self.fonts[g.font as usize]
                 };
-                let gl = raster(font, g.gid, size, sub);
                 self.cache_bytes += gl.data.len() + 32;
                 self.cache.insert(key, gl);
             }
