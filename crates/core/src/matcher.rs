@@ -314,7 +314,7 @@ fn span_of(key: &TitleKey) -> (u32, u32) {
 
 /// Whether every word of `short` appears unbroken and in order inside `long`
 /// ("Frieren" in "Sousou no Frieren", "Steins gate" in "Steins gate 0").
-fn contained_words(short: &str, long: &str) -> bool {
+pub(crate) fn contained_words(short: &str, long: &str) -> bool {
     let short: Vec<&str> = short.split_whitespace().collect();
     if short.is_empty() {
         return false;

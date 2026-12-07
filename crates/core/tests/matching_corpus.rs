@@ -274,3 +274,64 @@ fn folders_link_to_the_right_entry() {
     println!("\n{} folders: {} passed, {failures} failed", rows.len(), rows.len() - failures);
     assert_eq!(failures, 0);
 }
+
+/// The shelf's episode list for a folder linked to `list[0]`'s entry: (number, file count) per
+/// episode with a file, and how many files are extras.
+fn shelf_of(scan: &FolderScan, entry: &Media) -> (Vec<(u32, usize)>, usize, i32) {
+    let cache = cache(std::slice::from_ref(entry));
+    let mut user = UserData::default();
+    match_locally(std::slice::from_ref(scan), &cache, &mut user);
+    let shelf = tana_core::library::build_shelf(std::slice::from_ref(scan), &cache, &user, 1);
+    let show = &shelf.shows[0];
+    let numbers = show.episodes.iter().filter(|e| !e.files.is_empty()).map(|e| (e.number, e.files.len())).collect();
+    (numbers, show.extras.len(), show.offset)
+}
+
+fn numbered(prefix: &str, range: std::ops::RangeInclusive<u32>) -> Vec<String> {
+    range.map(|n| format!("{prefix} - {n:02} [1080p].mkv")).collect()
+}
+
+fn folder_of(name: &str, files: &[String]) -> FolderScan {
+    let refs: Vec<&str> = files.iter().map(String::as_str).collect();
+    folder(name, &refs)
+}
+
+#[test]
+fn episode_numbers_follow_the_entry() {
+    let second = media(2, "Title 2nd Season", Some("Title Season 2"), None, 2024, 12);
+    let third = media(3, "Title 3rd Season", None, None, 2025, 13);
+
+    // Numbering that goes on from the first season ("- 13" is episode 1 of the second).
+    let f = folder_of("Title Season 2", &numbered("[Group] Title", 13..=24));
+    assert_eq!(shelf_of(&f, &second), ((1..=12).map(|n| (n, 1)).collect(), 0, -12));
+
+    // The same, ending in the middle of the run, and with a 13 episode entry after a 25 episode one.
+    let f = folder_of("Title Season 3", &numbered("[Group] Title", 26..=38));
+    let (episodes, _, offset) = shelf_of(&f, &third);
+    assert_eq!((episodes.first(), episodes.last(), offset), (Some(&(1, 1)), Some(&(13, 1)), -25));
+
+    // A season that starts at 1 keeps its numbers.
+    let f = folder_of("Title Season 2", &numbered("[Group] Title S2", 1..=12));
+    assert_eq!(shelf_of(&f, &second), ((1..=12).map(|n| (n, 1)).collect(), 0, 0));
+
+    // Openings, endings, previews, menus and a recap are extras, a corrected release is the same
+    // episode (and the newer one plays).
+    let mut files = numbered("[Group] Title S2", 1..=3);
+    files.extend(
+        ["[Group] Title S2 - NCOP1.mkv", "[Group] Title S2 - NCED1.mkv", "[Group] Title S2 - PV 2.mkv", "[Group] Title S2 - Menu.mkv", "[Group] Title S2 - 02.5.mkv", "[Group] Title S2 - 02v2 [1080p].mkv"]
+            .map(String::from),
+    );
+    let f = folder_of("Title Season 2", &files);
+    let (episodes, extras, _) = shelf_of(&f, &second);
+    assert_eq!(episodes, [(1, 1), (2, 2), (3, 1)]);
+    assert_eq!(extras, 5);
+}
+
+#[test]
+fn a_film_folder_with_credits_and_menus_plays_the_feature() {
+    let film = movie(5, "Gekijouban Title", "Title the Movie", 2019);
+    let f = folder("Title the Movie (2019)", &["Title the Movie (2019) [BD 1080p].mkv", "Title - NCOP.mkv", "Title - Menu.mkv", "Title - PV 1.mkv"]);
+    let (episodes, extras, _) = shelf_of(&f, &film);
+    assert_eq!(episodes, [(1, 1)]);
+    assert_eq!(extras, 3);
+}

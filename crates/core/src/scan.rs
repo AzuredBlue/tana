@@ -59,10 +59,11 @@ impl FolderScan {
         self.files.len() == 1 && self.files[0].path == self.path
     }
 
-    /// The folder to show in a file manager: the path, or the folder holding it for a single file.
+    /// The folder to show in a file manager: the path, or the folder holding it when the path is a
+    /// video file (a film, or loose episodes of one show grouped under their first file).
     pub fn containing_dir(&self) -> &Path {
         match self.path.parent() {
-            Some(parent) if self.is_single_file() => parent,
+            Some(parent) if self.files.iter().any(|f| f.path == self.path) => parent,
             _ => &self.path,
         }
     }
@@ -161,7 +162,7 @@ pub fn scan_library(roots: &[PathBuf]) -> Vec<FolderScan> {
         let mut found = Vec::new();
         let mut loose = Vec::new();
         collect_videos(root, false, 0, false, &mut loose);
-        found.extend(loose.into_iter().map(film_scan));
+        found.extend(group_loose(loose));
         for child in subdirs(root) {
             scan_dir(&child, name_of(&child), 1, &mut found);
         }
@@ -179,6 +180,61 @@ fn film_scan(file: VideoFile) -> FolderScan {
     let name = file.path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let path = file.path.clone();
     make_scan(path, name, vec![file])
+}
+
+/// What loose episodes of one show have in common: its name without the season, the season, and
+/// the part. Files named "Title S2 - 01" and "Title - 01" are different shows to AniList.
+fn loose_key(file: &VideoFile) -> Option<(String, Option<u32>, Option<u32>)> {
+    if file.parsed.extra || file.parsed.episode.is_none() || file.parsed.title.is_empty() {
+        return None;
+    }
+    let key = crate::matcher::title_key(&file.parsed.title);
+    Some((key.base, key.season.or(file.parsed.season), key.part))
+}
+
+/// Videos with no folder of their own: episodes of the same show (two or more) are one show, named
+/// by their title and keyed by the first episode's file; every other video, a film or a lone
+/// episode, is a show by itself.
+fn group_loose(files: Vec<VideoFile>) -> Vec<FolderScan> {
+    let mut groups: std::collections::BTreeMap<_, Vec<VideoFile>> = std::collections::BTreeMap::new();
+    let mut out = Vec::new();
+    for file in files {
+        match loose_key(&file) {
+            Some(key) => groups.entry(key).or_default().push(file),
+            None => out.push(film_scan(file)),
+        }
+    }
+    for (_, mut files) in groups {
+        if files.len() == 1 {
+            out.push(film_scan(files.remove(0)));
+            continue;
+        }
+        let name = files.iter().map(|f| f.parsed.title.as_str()).min().unwrap_or_default().to_string();
+        let mut scan = make_scan(PathBuf::new(), name, files);
+        scan.path = scan.files[0].path.clone();
+        out.push(scan);
+    }
+    out
+}
+
+/// A folder that holds loose episodes of three or more unrelated shows is a category, not a show
+/// ("Seasonal/" with this week's downloads): the shows in it, if none is named like the folder.
+fn split_category(dir: &Path, files: &[VideoFile]) -> Option<Vec<FolderScan>> {
+    let mut keys: Vec<_> = files.iter().filter_map(loose_key).map(|(base, ..)| base).collect();
+    keys.sort();
+    keys.dedup();
+    let own = crate::matcher::title_key(&name_of(dir)).base;
+    let is_show_folder = keys
+        .iter()
+        .any(|k| crate::matcher::contained_words(k, &own) || crate::matcher::contained_words(&own, k));
+    (keys.len() >= 3 && !is_show_folder).then(|| {
+        let shows = files
+            .iter()
+            .filter(|f| !f.parsed.extra && !crate::parse::is_promo_or_menu(&f.file_name))
+            .cloned()
+            .collect();
+        group_loose(shows)
+    })
 }
 
 fn is_extras_subdir(dir: &Path) -> bool {
@@ -267,6 +323,10 @@ fn scan_dir(dir: &Path, name: String, depth: usize, out: &mut Vec<FolderScan>) {
         // A pack or a category: its subfolders are the shows.
         if depth < MAX_NEST {
             for sub in subdirs(dir) {
+                // "Specials/" and "Extras/" beside "Season 1/" and "Season 2/" are no shows.
+                if is_extras_subdir(&sub) {
+                    continue;
+                }
                 // A show is named by its own folder ("Kaiju No. 8"), never by the category or
                 // section folders above it (those are `FolderScan::category`). Only a bare
                 // "Season 2" folder needs its parent to say which show it is.
@@ -277,10 +337,16 @@ fn scan_dir(dir: &Path, name: String, depth: usize, out: &mut Vec<FolderScan>) {
         }
         return;
     }
-    if should_split_films(dir, &files, depth) {
-        for file in files {
-            if !file.parsed.extra && !crate::parse::is_promo_or_menu(&file.file_name) {
-                out.push(film_scan(file));
+    let category = split_category(dir, &files);
+    if category.is_some() || should_split_films(dir, &files, depth) {
+        match category {
+            Some(scans) => out.extend(scans),
+            None => {
+                for file in files {
+                    if !file.parsed.extra && !crate::parse::is_promo_or_menu(&file.file_name) {
+                        out.push(film_scan(file));
+                    }
+                }
             }
         }
         if depth < MAX_NEST {
@@ -678,6 +744,87 @@ mod tests {
         for s in &scans {
             assert!(s.files.iter().all(|f| f.parsed.episode.is_some()), "{}", s.name);
         }
+    }
+
+    #[test]
+    fn specials_and_extras_beside_season_folders_are_not_shows() {
+        let dir = TempDir::new();
+        let show = dir.0.join("Some Show");
+        for season in ["Season 1", "Season 2"] {
+            touch(&show.join(season).join("Some Show - 01.mkv"), 1);
+            touch(&show.join(season).join("Some Show - 02.mkv"), 1);
+        }
+        touch(&show.join("Season 1").join("Some Show - NCOP.mkv"), 1);
+        touch(&show.join("Specials").join("Some Show - S00E01.mkv"), 1);
+        touch(&show.join("Extras").join("Some Show - NCED.mkv"), 1);
+        touch(&show.join("Extras").join("Some Show - PV 1.mkv"), 1);
+        touch(&show.join("NCOP").join("Some Show - NCOP 1.mkv"), 1);
+        touch(&show.join("Menu").join("Menu.mkv"), 1);
+        let scans = scan_library(&[dir.0.clone()]);
+        let names: Vec<_> = scans.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["Some Show / Season 1", "Some Show / Season 2"]);
+        // The opening in the season folder is a file of that season, kept apart from its episodes.
+        let numbered = scans[0].files.iter().filter(|f| f.parsed.episode.is_some()).count();
+        assert_eq!((numbered, scans[0].files.len()), (2, 3));
+    }
+
+    #[test]
+    fn loose_episodes_of_one_show_in_a_library_folder_are_one_show() {
+        let dir = TempDir::new();
+        for ep in ["01", "02", "03"] {
+            touch(&dir.0.join(format!("[SubsPlease] Dandadan - {ep} (1080p) [ABCD1234].mkv")), 1);
+        }
+        touch(&dir.0.join("[SubsPlease] Dandadan S2 - 01 (1080p) [ABCD1234].mkv"), 1);
+        touch(&dir.0.join("[SubsPlease] Dandadan S2 - 02 (1080p) [ABCD1234].mkv"), 1);
+        touch(&dir.0.join("[SubsPlease] Frieren - 07 (1080p) [ABCD1234].mkv"), 1);
+        touch(&dir.0.join("Your Name (2016).mkv"), 1);
+        touch(&dir.0.join("[Group] Dandadan - NCOP.mkv"), 1);
+        let scans = scan_library(std::slice::from_ref(&dir.0));
+        let mut summary: Vec<_> = scans.iter().map(|s| (s.name.as_str(), s.files.len())).collect();
+        summary.sort();
+        assert_eq!(
+            summary,
+            [
+                ("Dandadan", 3),
+                ("Dandadan S2", 2),
+                ("Your Name (2016)", 1),
+                ("[Group] Dandadan - NCOP", 1),
+                // A lone episode stays a show of its own, named by its file.
+                ("[SubsPlease] Frieren - 07 (1080p) [ABCD1234]", 1),
+            ]
+        );
+        // The group is keyed by its first episode's file, and "open folder" goes to the library.
+        let dandadan = scans.iter().find(|s| s.name == "Dandadan").unwrap();
+        assert_eq!(dandadan.path, dir.0.join("[SubsPlease] Dandadan - 01 (1080p) [ABCD1234].mkv"));
+        assert_eq!(dandadan.containing_dir(), dir.0.as_path());
+    }
+
+    #[test]
+    fn a_category_folder_of_loose_episodes_is_split_by_show() {
+        let dir = TempDir::new();
+        let seasonal = dir.0.join("Seasonal");
+        for show in ["Dandadan", "Frieren", "Kaiju No. 8"] {
+            for ep in ["01", "02"] {
+                touch(&seasonal.join(format!("[SubsPlease] {show} - {ep} (1080p).mkv")), 1);
+            }
+        }
+        touch(&seasonal.join("Orv").join("Orv - 01.mkv"), 1);
+        let scans = scan_library(std::slice::from_ref(&dir.0));
+        let mut names: Vec<_> = scans.iter().map(|s| (s.name.as_str(), s.files.len(), s.category.as_str())).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [("Dandadan", 2, "Seasonal"), ("Frieren", 2, "Seasonal"), ("Kaiju No. 8", 2, "Seasonal"), ("Orv", 1, "Seasonal")]
+        );
+
+        // A show folder whose files spell the title two ways stays one show.
+        let dir = TempDir::new();
+        let show = dir.0.join("Frieren");
+        touch(&show.join("[SubsPlease] Sousou no Frieren - 01 (1080p).mkv"), 1);
+        touch(&show.join("[SubsPlease] Frieren - 02 (1080p).mkv"), 1);
+        touch(&show.join("Frieren - 03.mkv"), 1);
+        touch(&show.join("Frieren Beyond Journeys End - 04.mkv"), 1);
+        assert_eq!(scan_library(std::slice::from_ref(&dir.0)).len(), 1);
     }
 
     #[test]
