@@ -127,8 +127,13 @@ pub fn match_locally(scans: &[FolderScan], cache: &Cache, user: &mut UserData) {
     }
 
     let won: HashSet<String> = winners.keys().cloned().collect();
+    let scan_paths: HashMap<String, &Path> =
+        scans.iter().map(|s| (link_key(&s.path), s.path.as_path())).collect();
     for (key, id) in winners {
-        user.links.entry(key).or_default().media_id = Some(id);
+        user.links.entry(key.clone()).or_default().media_id = Some(id);
+        if let Some(path) = scan_paths.get(&key) {
+            migrate_folder_progress(user, path, id);
+        }
     }
     for key in losers {
         if let Some(link) = user.links.get_mut(&key) {
@@ -296,6 +301,7 @@ pub fn accept_scanned_search_match(
             continue;
         }
         user.links.entry(key).or_default().media_id = Some(media.id);
+        migrate_folder_progress(user, &scan.path, media.id);
         accepted.push((scan.clone(), media.id));
     }
     accepted
@@ -308,6 +314,44 @@ pub fn accept_scanned_search_match(
 /// Records the last episode watched (AniList numbering) at `now`.
 pub fn set_progress(user: &mut UserData, key: &ShowKey, episode: u32, now: i64) {
     user.progress.insert(key.as_store_key(), LocalProgress { episode, at: now });
+}
+
+/// Moves progress stored under `folder:<path>` to `anilist:<id>` when the folder is matched or
+/// linked, keeping whichever timestamp is newer.
+pub fn migrate_folder_progress(user: &mut UserData, folder: &Path, media_id: i32) {
+    let from_key = ShowKey::Folder(folder.to_path_buf()).as_store_key();
+    let Some(folder_prog) = user.progress.remove(&from_key) else {
+        return;
+    };
+    let to_key = ShowKey::Media(media_id).as_store_key();
+    let keep_folder = user.progress.get(&to_key).is_none_or(|existing| {
+        folder_prog.at > existing.at
+            || (folder_prog.at == existing.at && folder_prog.episode >= existing.episode)
+    });
+    if keep_folder {
+        user.progress.insert(to_key, folder_prog);
+    }
+}
+
+/// Picks the effective progress between local progress and AniList's list entry (newer wins).
+pub fn merge_progress(
+    key: &ShowKey,
+    entry: Option<&ListEntry>,
+    user: &UserData,
+) -> (u32, ProgressSource) {
+    let local = user.progress.get(&key.as_store_key()).copied();
+    match (local, entry) {
+        (Some(l), Some(e)) => {
+            if l.at >= e.updated_at {
+                (l.episode, ProgressSource::Local)
+            } else {
+                (e.progress, ProgressSource::AniList)
+            }
+        }
+        (Some(l), None) => (l.episode, ProgressSource::Local),
+        (None, Some(e)) => (e.progress, ProgressSource::AniList),
+        (None, None) => (0, ProgressSource::None),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -694,18 +738,7 @@ fn make_show(
     let episodes: Vec<Episode> = episodes.into_values().collect();
 
     let local = user.progress.get(&key.as_store_key()).copied();
-    let (progress, progress_source) = match (local, entry) {
-        (Some(l), Some(e)) => {
-            if l.at >= e.updated_at {
-                (l.episode, ProgressSource::Local)
-            } else {
-                (e.progress, ProgressSource::AniList)
-            }
-        }
-        (Some(l), None) => (l.episode, ProgressSource::Local),
-        (None, Some(e)) => (e.progress, ProgressSource::AniList),
-        (None, None) => (0, ProgressSource::None),
-    };
+    let (progress, progress_source) = merge_progress(&key, entry, user);
 
     // The episode after the last one watched, or, when that one isn't on disk (a folder that
     // starts mid-season, or older episodes deleted), the first downloaded episode after it.
@@ -1954,5 +1987,41 @@ mod tests {
         // Manual unlink blocks search-root matching.
         user.links.insert(link_key(&ao_s2), FolderLink { manual: true, ..Default::default() });
         assert!(rank_search_candidates(&candidates, &missing, &user).is_empty());
+    }
+
+    #[test]
+    fn unmatched_folder_progress_migrates_on_match_keeping_newer_timestamp() {
+        let f1 = folder("Ao Ashi Season 2", &[("Ao Ashi S2 - 01.mkv", 1), ("Ao Ashi S2 - 02.mkv", 2)]);
+        let f2 = folder("Frieren", &[("Frieren - 01.mkv", 1)]);
+        let cache = cache_with(
+            vec![
+                media(2, "Ao Ashi 2nd Season", Some("Aoashi Season 2")),
+                media(10, "Sousou no Frieren", Some("Frieren")),
+            ],
+            vec![
+                entry(2, ListStatus::Current, 1, 500),
+                entry(10, ListStatus::Current, 1, 500),
+            ],
+        );
+        let mut user = user_with_list("me");
+        // f1: folder progress is newer than anilist:2 -> should win on migration.
+        set_progress(&mut user, &ShowKey::Folder(f1.path.clone()), 4, 2000);
+        set_progress(&mut user, &ShowKey::Media(2), 2, 1000);
+        // f2: existing anilist:10 progress is newer than folder progress -> anilist:10 stays.
+        set_progress(&mut user, &ShowKey::Folder(f2.path.clone()), 1, 1000);
+        set_progress(&mut user, &ShowKey::Media(10), 5, 3000);
+
+        match_locally(&[f1.clone(), f2.clone()], &cache, &mut user);
+
+        assert!(!user.progress.contains_key(&ShowKey::Folder(f1.path.clone()).as_store_key()));
+        assert!(!user.progress.contains_key(&ShowKey::Folder(f2.path.clone()).as_store_key()));
+        assert_eq!(user.progress[&ShowKey::Media(2).as_store_key()], LocalProgress { episode: 4, at: 2000 });
+        assert_eq!(user.progress[&ShowKey::Media(10).as_store_key()], LocalProgress { episode: 5, at: 3000 });
+
+        let shelf = build_shelf(&[f1, f2], &cache, &user, 0);
+        let ao = shelf.shows.iter().find(|s| s.key == ShowKey::Media(2)).unwrap();
+        let fr = shelf.shows.iter().find(|s| s.key == ShowKey::Media(10)).unwrap();
+        assert_eq!(ao.progress, 4);
+        assert_eq!(fr.progress, 5);
     }
 }

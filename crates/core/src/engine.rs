@@ -73,7 +73,7 @@ pub enum Command {
     Play { key: ShowKey, episode: u32 },
     PlayFile { key: ShowKey, path: PathBuf, episode: Option<u32> },
     /// Sent by the thread that waits on the player: it closed after `elapsed`.
-    PlayerClosed { key: ShowKey, episode: u32, elapsed: Duration },
+    PlayerClosed { key: ShowKey, folder: Option<PathBuf>, episode: u32, elapsed: Duration },
     Search { query: String },
     DetectPlayers,
     /// The show page opened: download the banner if missing.
@@ -118,9 +118,26 @@ pub enum Event {
 #[derive(Clone)]
 pub struct EngineHandle {
     tx: Sender<Msg>,
+    thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
 }
 
 impl EngineHandle {
+    /// Sends `Shutdown` and waits up to `timeout` for the engine thread to finish (it saves
+    /// its state on the way out). Returns false when it did not finish in time.
+    pub fn shutdown_and_join(&self, timeout: Duration) -> bool {
+        self.send(Command::Shutdown);
+        let Some(thread) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() else { return true };
+        let end = Instant::now() + timeout;
+        while !thread.is_finished() {
+            if Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let _ = thread.join();
+        true
+    }
+
     /// Queues a command. Never blocks; after the engine stopped it does nothing.
     pub fn send(&self, command: Command) {
         let _ = self.tx.send(Msg::Cmd(command));
@@ -250,7 +267,7 @@ pub fn load_boot(dirs: &Dirs) -> Option<boot::Boot> {
 /// Same with injected folders, AniList backend, player launcher and image download.
 pub fn spawn_with(config: Config, on_event: impl Fn(Event) + Send + 'static) -> EngineHandle {
     let (tx, rx) = mpsc::channel();
-    let handle = EngineHandle { tx: tx.clone() };
+    let handle = EngineHandle { tx: tx.clone(), thread: Arc::default() };
     let result = std::thread::Builder::new()
         .name("tana-engine".into())
         .stack_size(memory::THREAD_STACK)
@@ -258,8 +275,9 @@ pub fn spawn_with(config: Config, on_event: impl Fn(Event) + Send + 'static) -> 
             let mut engine = Engine::new(config, Box::new(on_event), tx);
             engine.run(rx);
         });
-    if let Err(e) = result {
-        log::error!("cannot start the engine thread: {e}");
+    match result {
+        Ok(thread) => *handle.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread),
+        Err(e) => log::error!("cannot start the engine thread: {e}"),
     }
     handle
 }
@@ -766,7 +784,9 @@ impl Engine {
                 }
             }
             Command::PlayFile { key, path, episode } => self.play(&key, &path, episode),
-            Command::PlayerClosed { key, episode, elapsed } => self.player_closed(&key, episode, elapsed),
+            Command::PlayerClosed { key, folder, episode, elapsed } => {
+                self.player_closed(&key, folder.as_deref(), episode, elapsed);
+            }
             Command::Search { query } => self.search(query),
             Command::DetectPlayers => {
                 let found = players::detect_players();
@@ -817,9 +837,15 @@ impl Engine {
                 if let Some(waiter) = waiter {
                     // If tana quits first the send fails and nothing is recorded.
                     let (tx, key) = (self.tx.clone(), key.clone());
+                    let folder = self.folder_for_play(&key);
                     let spawned = std::thread::Builder::new().name("tana-player".into()).stack_size(64 * 1024).spawn(move || {
                         let elapsed = waiter();
-                        let _ = tx.send(Msg::Cmd(Command::PlayerClosed { key, episode: ep, elapsed }));
+                        let _ = tx.send(Msg::Cmd(Command::PlayerClosed {
+                            key,
+                            folder,
+                            episode: ep,
+                            elapsed,
+                        }));
                     });
                     match spawned {
                         Ok(_) => timed = true,
@@ -836,16 +862,61 @@ impl Engine {
         }
     }
 
+    fn folder_for_play(&self, key: &ShowKey) -> Option<PathBuf> {
+        self.shelf
+            .shows
+            .iter()
+            .find(|s| &s.key == key)
+            .and_then(|s| s.folder.as_ref().map(|f| f.path.clone()))
+            .or_else(|| match key {
+                ShowKey::Folder(p) => Some(p.clone()),
+                ShowKey::Media(id) => self
+                    .scans
+                    .iter()
+                    .find(|s| {
+                        self.user.links.get(&library::link_key(&s.path)).and_then(|l| l.media_id)
+                            == Some(*id)
+                    })
+                    .map(|s| s.path.clone()),
+            })
+    }
+
+    fn resolve_play_key(&self, key: &ShowKey, folder: Option<&Path>) -> ShowKey {
+        let Some(folder) = folder else {
+            return key.clone();
+        };
+        let linked_id = self
+            .user
+            .links
+            .get(&library::link_key(folder))
+            .and_then(|l| l.media_id)
+            .filter(|id| self.cache.media.contains_key(id));
+        match linked_id {
+            Some(id) => ShowKey::Media(id),
+            None => ShowKey::Folder(folder.to_path_buf()),
+        }
+    }
+
     /// The player closed after `elapsed`: episode `episode` becomes the progress when it was
     /// open for long enough and that is further than the user already is.
-    fn player_closed(&mut self, key: &ShowKey, episode: u32, elapsed: Duration) {
-        let minutes = match key {
-            ShowKey::Media(id) => self.cache.media.get(id).and_then(|m| m.duration),
-            ShowKey::Folder(_) => None,
+    fn player_closed(
+        &mut self,
+        key: &ShowKey,
+        folder: Option<&Path>,
+        episode: u32,
+        elapsed: Duration,
+    ) {
+        let resolved = self.resolve_play_key(key, folder);
+        let (minutes, entry) = match &resolved {
+            ShowKey::Media(id) => (
+                self.cache.media.get(id).and_then(|m| m.duration),
+                self.cache.list.iter().find(|e| e.media_id == *id),
+            ),
+            ShowKey::Folder(_) => (None, None),
         };
-        let current = self.shelf.shows.iter().find(|s| &s.key == key).map_or(0, |s| s.progress);
+        let (current, _) = library::merge_progress(&resolved, entry, &self.user);
         if counts_as_watched(elapsed, minutes) && episode > current {
-            library::set_progress(&mut self.user, key, episode, now());
+            library::set_progress(&mut self.user, &resolved, episode, now());
             self.mark_user();
             self.shelf_dirty = true;
             self.toast(format!("Marked episode {episode} watched"));
@@ -866,6 +937,9 @@ impl Engine {
         let link = self.user.links.entry(key).or_default();
         link.media_id = media_id;
         link.manual = true;
+        if let Some(id) = media_id {
+            library::migrate_folder_progress(&mut self.user, &folder, id);
+        }
         self.mark_user();
         self.rematch();
     }
@@ -949,6 +1023,7 @@ impl Engine {
 
     fn relink(&mut self) {
         let before = self.user.links.clone();
+        let before_progress = self.user.progress.clone();
         let mut scans = self.library_scans.clone();
         let mut seen_paths: HashSet<String> =
             scans.iter().map(|s| library::link_key(&s.path)).collect();
@@ -1017,7 +1092,7 @@ impl Engine {
         }
 
         self.scans = scans;
-        if self.user.links != before {
+        if self.user.links != before || self.user.progress != before_progress {
             self.mark_user();
             self.shelf_dirty = true;
         }
@@ -2201,5 +2276,78 @@ mod tests {
         });
         let show = shelf.shows.iter().find(|s| s.key == ShowKey::Media(20)).unwrap();
         assert_eq!(show.episodes.len(), 1);
+    }
+
+    #[test]
+    fn manual_link_migrates_unmatched_folder_progress() {
+        let fake = frieren_fake();
+        {
+            let mut s = fake.state.lock().unwrap();
+            s.list.clear();
+        }
+        let h = Harness::start("", &[FRIEREN_EP3], fake);
+        let folder = h.lib.join("Frieren");
+        let shelf = h.wait_shelf(|s| s.shows.iter().any(|show| show.key == ShowKey::Folder(folder.clone())));
+        assert_eq!(shelf.shows.len(), 1);
+
+        // User watches episode 2 while the folder is still unmatched.
+        h.handle.send(Command::SetProgress { key: ShowKey::Folder(folder.clone()), episode: 2 });
+        h.wait_shelf(|s| s.shows.iter().any(|show| show.progress == 2));
+
+        // Now manually link it to Frieren (id 10): progress 2 must carry over.
+        h.handle.send(Command::LinkMedia { folder, media_id: 10 });
+        let shelf = h.wait_shelf(|s| s.shows.iter().any(|show| show.key == ShowKey::Media(10)));
+        let show = shelf.shows.iter().find(|s| s.key == ShowKey::Media(10)).unwrap();
+        assert_eq!(show.progress, 2);
+    }
+
+    #[test]
+    fn player_closed_resolves_folder_when_linked_while_playing() {
+        // Gate the player thread so we can link the show while the player is "open".
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(std::sync::Mutex::new(Some(release_rx)));
+        let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+        let launcher: Launcher = Arc::new(move |_, _| {
+            let etx = entered_tx.lock().unwrap().take();
+            let rrx = release_rx.lock().unwrap().take();
+            Ok(Some(Box::new(move || {
+                if let Some(tx) = etx {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = rrx {
+                    let _ = rx.recv();
+                }
+                Duration::from_secs(20 * 60)
+            }) as players::Waiter))
+        });
+
+        let fake = frieren_fake();
+        {
+            let mut s = fake.state.lock().unwrap();
+            s.list.clear();
+            s.media.get_mut(&10).unwrap().duration = Some(24);
+        }
+        let h = Harness::start_with("", &[FRIEREN_EP3], fake, launcher);
+        let folder = h.lib.join("Frieren");
+        let folder_key = ShowKey::Folder(folder.clone());
+        h.wait_shelf(|s| s.shows.iter().any(|show| show.key == folder_key));
+
+        h.handle.send(Command::Play { key: folder_key, episode: 3 });
+        h.wait(|e| matches!(e, Event::Playing { timed: true }).then_some(()));
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Link while the player is open.
+        h.handle.send(Command::LinkMedia { folder: folder.clone(), media_id: 10 });
+        h.wait_shelf(|s| s.shows.iter().any(|show| show.key == ShowKey::Media(10)));
+
+        // Close the player: progress must be recorded under Media(10), not stale Folder.
+        release_tx.send(()).unwrap();
+        h.wait(|e| matches!(e, Event::PlayerClosed).then_some(()));
+
+        h.handle.send(Command::SetOffset { folder, offset: None });
+        let shelf = h.wait_shelf(|_| true);
+        let show = shelf.shows.iter().find(|s| s.key == ShowKey::Media(10)).unwrap();
+        assert_eq!(show.progress, 3);
     }
 }
