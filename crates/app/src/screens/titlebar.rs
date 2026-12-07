@@ -1,7 +1,7 @@
 //! The 48 px top bar: wordmark, tabs, filter, sync status, settings and window controls.
 //! It is also the window's drag area.
 
-use tana_core::model::now;
+use crate::clock::now;
 use tana_kit::ui::id;
 use tana_kit::{Align, Color, Cursor, FieldAction, Icon, IconButton, Motion, Rect, Ui};
 use tana_kit::widgets::Id;
@@ -15,24 +15,17 @@ pub fn filter_id() -> Id {
     id("filter", 0)
 }
 
-fn relative(at: i64) -> String {
-    let secs = (now() - at).max(0);
-    match secs {
-        0..=59 => "just now".into(),
-        60..=3599 => format!("{} min ago", secs / 60),
-        3600..=86399 => format!("{} h ago", secs / 3600),
-        _ => format!("{} days ago", secs / 86400),
-    }
-}
-
 fn sync_text(st: &AppState) -> (String, Color) {
     let s = &st.status;
-    if s.syncing {
+    if !st.status_known {
+        // the engine reports within moments of the launch; until then there is nothing true to say
+        (String::new(), on_surface_variant())
+    } else if s.syncing {
         ("Syncing\u{2026}".into(), on_surface_variant())
     } else if s.error.is_some() || s.unknown_user {
         ("Sync failed".into(), error())
     } else if let Some(at) = s.last_synced {
-        (format!("Synced {}", relative(at)), on_surface_variant())
+        (format!("Synced {}", super::forms::ago(at, now())), on_surface_variant())
     } else {
         ("Not synced yet".into(), on_surface_variant())
     }
@@ -114,9 +107,21 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             ui.set_focus(Some(fid));
         }
     } else {
+        // The page under the bar was drawn before the field took the key: draw it again with
+        // the new text, or the results would trail one keystroke behind.
         match ui.search_bar(fid, fr, &mut st.filter) {
-            FieldAction::Escape => st.filter.clear(),
-            FieldAction::Changed => st.home.scroll.offset = 0.0,
+            FieldAction::Escape => {
+                st.filter.clear();
+                ui.request_redraw();
+            }
+            FieldAction::Changed => {
+                st.home.scroll.offset = 0.0;
+                // a show page has nothing to filter: typing goes back to the grid it came from
+                if matches!(st.route, Route::Show(_)) && !st.filter.text().is_empty() {
+                    out.push(Action::Back);
+                }
+                ui.request_redraw();
+            }
             _ => {}
         }
         if st.filter.text().is_empty() && !ui.is_focused(fid) {
@@ -129,7 +134,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     }
     // while it syncs the button is disabled (38%)
     let rr = IconButton::new(id("refresh", 0), Icon::Refresh).fit(40.0).enabled(!st.status.syncing).show(ui, refresh);
-    ui.tooltip(&rr, &sync);
+    ui.tooltip(&rr, if sync.is_empty() { "Sync now" } else { &sync });
     if rr.clicked {
         out.push(Action::SyncNow);
     }

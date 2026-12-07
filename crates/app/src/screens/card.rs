@@ -1,7 +1,7 @@
 //! The poster card, the justified grid and the gear menu.
 
 use tana_core::library::{Shelf, Show};
-use tana_core::model::now;
+use crate::clock::now;
 use tana_kit::ui::id;
 use tana_kit::{Align, Button, ButtonSize, ButtonVariant, Color, Cursor, Grid, Icon, MenuItem, MenuResult, Motion, Rect, Source, Ui};
 
@@ -42,6 +42,7 @@ pub fn meta_left(show: &Show, now: i64) -> String {
     if let Some((ep, at)) = show.media.as_ref().and_then(|m| m.next_airing) {
         let secs = at - now;
         if secs > 0 {
+            crate::clock::until(at, now);
             return match secs / 3600 {
                 0..=23 => format!("Episode {ep} airs in {} h", (secs / 3600).max(1)),
                 24..=47 => format!("Episode {ep} airs tomorrow"),

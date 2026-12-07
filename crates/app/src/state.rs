@@ -70,6 +70,8 @@ pub struct AppState {
     pub settings: Settings,
     pub settings_loaded: bool,
     pub status: SyncStatus,
+    /// The engine has reported `status` at least once.
+    pub status_known: bool,
     pub players: Vec<DetectedPlayer>,
     pub banners: HashMap<i32, PathBuf>,
     pub search_results: Option<(String, Vec<Media>)>,
@@ -127,6 +129,7 @@ impl AppState {
             settings,
             settings_loaded: loaded,
             status: SyncStatus::default(),
+            status_known: false,
             players: Vec::new(),
             banners: HashMap::new(),
             search_results: None,
@@ -340,7 +343,7 @@ impl AppState {
     /// repeats them at startup) must not cost a repaint, which is the memory peak.
     pub fn on_engine(&mut self, ev: Event) -> bool {
         match ev {
-            Event::Status(s) if self.status == s => return false,
+            Event::Status(s) if self.status_known && self.status == s => return false,
             Event::Settings(s) if self.settings_loaded && self.settings == s => return false,
             _ => {}
         }
@@ -370,7 +373,10 @@ impl AppState {
                     redraw = false;
                 }
             }
-            Event::Status(s) => self.status = s,
+            Event::Status(s) => {
+                self.status = s;
+                self.status_known = true;
+            }
             Event::Toast(t) => self.toast(t, ToastKind::Info),
             Event::SearchResults { query, results } => self.search_results = Some((query, results)),
             Event::Players(p) => self.players = p,

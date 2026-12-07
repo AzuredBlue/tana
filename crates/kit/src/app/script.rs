@@ -30,7 +30,8 @@
 //! expect_eq KEY TEXT       ... equals TEXT           expect_not KEY TEXT   does not contain
 //! expect_route NAME        same as `expect route NAME`
 //! expect_file PATH TEXT    file contains TEXT        expect_no_file PATH
-//! expect_idle              nothing pending            mark / expect_frames MAX
+//! expect_idle              nothing pending (clock ticks, `Cx::after_tick`, do not count)
+//! mark / expect_frames MAX  at most MAX frames painted since `mark`
 //! expect_resize | expect_no_resize   the last left press landed on a resize edge (or not)
 //! expect_exit              the app asked to exit      print KEY | rss | expect_rss MAX_MB | echo ...
 //! ```
@@ -66,6 +67,7 @@ pub(super) fn run<A: App>(mut app: A, opts: WindowOpts, path: String) {
         timer: None,
         script: true,
         vtimers: Vec::new(),
+        vticks: Vec::new(),
         engine_on: false,
     };
     app.init(&mut cx);
@@ -236,14 +238,16 @@ impl<A: App> Script<A> {
     fn fire_timers(&mut self) -> bool {
         let now = clock();
         let mut due = Vec::new();
-        self.cx.vtimers.retain(|t| {
-            if t.0 <= now {
-                due.push(*t);
-                false
-            } else {
-                true
-            }
-        });
+        for list in [&mut self.cx.vtimers, &mut self.cx.vticks] {
+            list.retain(|t| {
+                if t.0 <= now {
+                    due.push(*t);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         due.sort();
         let any = !due.is_empty();
         for (_, tok) in due {

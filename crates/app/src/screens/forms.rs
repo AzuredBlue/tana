@@ -5,7 +5,8 @@
 use std::path::{Path, PathBuf};
 
 use tana_core::engine::{Command, SyncStatus};
-use tana_core::model::{PlayerChoice, Settings, now};
+use tana_core::model::{PlayerChoice, Settings};
+use crate::clock::now;
 use tana_kit::ui::id;
 use tana_kit::widgets::Id;
 use tana_kit::{Align, Button, ButtonSize, ButtonVariant, Color, FieldAction, FieldKind, FieldOpts, Icon, ListItem, Rect, Response, Trailing, Ui, ty};
@@ -145,6 +146,7 @@ impl Tone {
 
 /// "2 min ago".
 pub fn ago(at: i64, now: i64) -> String {
+    crate::clock::since(at, now);
     let secs = (now - at).max(0);
     match secs {
         0..=59 => "just now".into(),

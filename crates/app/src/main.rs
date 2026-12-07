@@ -6,6 +6,7 @@
 #![allow(dead_code)]
 
 mod action;
+mod clock;
 mod engine_link;
 mod libraries;
 mod picker;
@@ -26,6 +27,8 @@ use state::AppState;
 
 /// Timer token: a toast may have expired.
 const TOK_TOAST: u64 = 1;
+/// Timer token: a text that counts time ("Synced 5 min ago") may read differently now.
+const TOK_CLOCK: u64 = 2;
 
 struct Tana {
     st: AppState,
@@ -38,6 +41,10 @@ struct Tana {
     polled: bool,
     /// Where the display scale is remembered (None in scripted and headless runs).
     scale_file: Option<std::path::PathBuf>,
+    /// When the last painted frame's time texts change next (Unix seconds).
+    clock_due: Option<i64>,
+    /// The moment the pending clock timer is set for.
+    clock_armed: Option<i64>,
 }
 
 impl App for Tana {
@@ -119,6 +126,15 @@ impl App for Tana {
                     cx.request_redraw();
                 }
             }
+            Event::Timer(TOK_CLOCK) => {
+                self.clock_armed = None;
+                if self.clock_due.is_some_and(|t| clock::now() >= t) {
+                    cx.request_redraw();
+                } else {
+                    // an older timer, or the clock is behind the timer thread: wait again
+                    self.arm_clock(cx);
+                }
+            }
             Event::Resized { .. } => {
                 self.st.maximized = cx.is_maximized();
                 cx.request_redraw();
@@ -154,10 +170,13 @@ impl App for Tana {
         let (st, actions) = (&mut self.st, &mut self.actions);
         let focus = &mut self.focus;
         self.ui.reduce_motion = st.settings.reduce_motion;
+        clock::begin_frame();
         self.ui.run(cx, p, |ui| {
             screens::root(ui, st, actions);
             *focus = ui.focus();
         });
+        self.clock_due = clock::next_change();
+        self.arm_clock(cx);
         if !self.actions.is_empty() {
             for a in std::mem::take(&mut self.actions) {
                 action::apply(&mut self.st, cx, a);
@@ -256,6 +275,18 @@ impl Tana {
 }
 
 impl Tana {
+    /// One coarse timer for the moment the drawn time texts change; none while nothing counts.
+    fn arm_clock(&mut self, cx: &mut Cx<Msg>) {
+        let Some(due) = self.clock_due else { return };
+        if self.clock_armed.is_some_and(|a| a <= due) {
+            return;
+        }
+        // a little past the second, so the texts have changed when it fires
+        let wait = std::time::Duration::from_secs((due - clock::now()).max(0) as u64) + std::time::Duration::from_millis(500);
+        cx.after_tick(wait, TOK_CLOCK);
+        self.clock_armed = Some(due);
+    }
+
     fn flush_timer(&mut self, cx: &mut Cx<Msg>) {
         if let Some(d) = self.st.take_timer() {
             cx.after(d, TOK_TOAST);
@@ -287,6 +318,6 @@ fn main() {
         });
         st.prefetch_posters(waker, WindowOpts::default().size);
     }
-    let app = Tana { st, ui: UiState::new(theme::palette()), actions: Vec::new(), start_sent: false, focus: None, polled: false, scale_file: plain.then_some(scale_file) };
+    let app = Tana { st, ui: UiState::new(theme::palette()), actions: Vec::new(), start_sent: false, focus: None, polled: false, scale_file: plain.then_some(scale_file), clock_due: None, clock_armed: None };
     tana_kit::run(app, WindowOpts::default());
 }

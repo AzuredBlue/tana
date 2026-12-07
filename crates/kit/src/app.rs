@@ -31,6 +31,13 @@ pub fn clock() -> Instant {
     Instant::now() + Duration::from_nanos(VIRTUAL_NS.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// Wall-clock time in Unix seconds, for texts such as "5 min ago". Follows [`clock`]: a
+/// `TANA_SCRIPT` run's `wait` moves it forward too.
+pub fn wall_clock() -> i64 {
+    let virt = Duration::from_nanos(VIRTUAL_NS.load(std::sync::atomic::Ordering::Relaxed));
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| (d + virt).as_secs() as i64).unwrap_or(0)
+}
+
 /// Records the "ms since main" origin for TANA_TRACE_STARTUP (called by `run` if you haven't).
 pub fn mark_start() {
     START.get_or_init(|| {
@@ -311,6 +318,8 @@ pub struct Cx<M: Send + 'static> {
     /// Script mode: timers wait here for the virtual clock instead of a timer thread.
     script: bool,
     vtimers: Vec<(Instant, u64)>,
+    /// Script mode: coarse clock ticks (see [`Cx::after_tick`]).
+    vticks: Vec<(Instant, u64)>,
     engine_on: bool,
 }
 
@@ -356,6 +365,16 @@ impl<M: Send + 'static> Cx<M> {
         if let Some(t) = &self.timer {
             let _ = t.send((Instant::now() + d, token));
         }
+    }
+    /// Like [`Cx::after`], for a slow clock tick that refreshes a text such as "5 min ago". The
+    /// runner treats it the same; scripted runs do not count it as pending work when they wait
+    /// for the app to go idle, since it fires a minute or more apart.
+    pub fn after_tick(&mut self, d: Duration, token: u64) {
+        if self.script {
+            self.vticks.push((clock() + d, token));
+            return;
+        }
+        self.after(d, token);
     }
     /// Cursor shown while the pointer is over the client area (re-set it on every MouseMove).
     pub fn set_cursor(&mut self, c: Cursor) {
@@ -821,6 +840,7 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
             timer: None,
             script: false,
             vtimers: Vec::new(),
+            vticks: Vec::new(),
             engine_on: false,
         };
         trace("text ready");
@@ -1065,6 +1085,7 @@ fn run_headless<A: App>(mut app: A, opts: WindowOpts, out: String) {
         timer: None,
         script: false,
         vtimers: Vec::new(),
+        vticks: Vec::new(),
         engine_on: false,
     };
     app.init(&mut cx);

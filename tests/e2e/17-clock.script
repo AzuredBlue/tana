@@ -1,0 +1,15 @@
+# "Synced just now" turns into "Synced 1 min ago" without any input: one coarse clock tick
+# repaints the bar when the text changes, and nothing paints in between.
+engine on
+wait_for provisional false
+wait_idle
+wait 10000
+expect_idle
+snap before
+mark
+wait 30000
+expect_frames 0
+wait 40000
+expect_frames 2
+expect_diff before 900 0 200 48
+expect_idle

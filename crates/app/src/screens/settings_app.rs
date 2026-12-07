@@ -1,7 +1,8 @@
 //! App settings sheet: library folders, AniList username (required), sync,
 //! player, after playing and titles. Everything is an M3 list, switch, button or field from the kit.
 
-use tana_core::model::{AfterPlay, PlayerChoice, Settings, TitleLanguage, now};
+use tana_core::model::{AfterPlay, PlayerChoice, Settings, TitleLanguage};
+use crate::clock::now;
 use tana_kit::ui::id;
 use tana_kit::{Align, Button, ButtonSize, ButtonVariant, FieldAction, GroupItem, Icon, ListItem, Rect, Scroll, TextField, Trailing, Ui};
 

@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use tana_core::library::{Shelf, Show};
-use tana_core::model::now;
+use crate::clock::now;
 use tana_kit::hct::{tinted, tonal_spot_dark};
 use tana_kit::ui::id;
 use tana_kit::{Align, Button, ButtonSize, ButtonVariant, Color, Cursor, HScroll, Icon, IconButton, IconVariant, Palette, Rect, Scroll, Source, Ui};
@@ -248,7 +248,12 @@ fn hero_slot(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shel
     }
 
     // where the user is
-    let when = if show.last_watched_at > 0 { format!("Watched {}", ago(now() - show.last_watched_at)) } else { String::new() };
+    let when = if show.last_watched_at > 0 {
+        crate::clock::since(show.last_watched_at, now());
+        format!("Watched {}", ago(now() - show.last_watched_at))
+    } else {
+        String::new()
+    };
     let b = ui.tx.baseline_in(r.y + 32.0, 20.0, &LABEL_LARGE.s);
     ui.tx.draw_ellipsis(ui.p, &when, tx, b, tw, &LABEL_LARGE.s, hc.primary);
     let b = ui.tx.baseline_in(title_r.y, HERO_TITLE.lh, &HERO_TITLE.s);

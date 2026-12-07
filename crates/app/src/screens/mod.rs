@@ -66,6 +66,7 @@ fn global_keys(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             out.push(Action::CloseSheet);
         } else if !st.filter.text().is_empty() {
             st.filter.clear();
+            ui.request_redraw();
         } else if matches!(st.route, Route::Show(_)) {
             out.push(Action::Back);
         }
