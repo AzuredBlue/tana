@@ -959,7 +959,7 @@ impl Engine {
             self.extra_scan_cache.insert(key.clone(), scanned);
         }
         let link = self.user.links.entry(key).or_default();
-        link.media_id = media_id;
+        link.set_media(media_id);
         link.manual = true;
         if let Some(id) = media_id {
             library::migrate_folder_progress(&mut self.user, &folder, id);
@@ -1442,6 +1442,9 @@ impl Engine {
     fn emit_shelf(&mut self) {
         let mut shelf = library::build_shelf(&self.scans, &self.cache, &self.user, now());
         shelf.missing_dirs = self.missing_dirs();
+        if library::remember_auto_offsets(&shelf, &mut self.user) {
+            self.mark_user();
+        }
         for show in &mut shelf.shows {
             if let Some(media) = &show.media {
                 // A poster wider than wanted stays hidden until it is shrunk (never decoded big).

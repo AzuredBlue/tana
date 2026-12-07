@@ -171,7 +171,7 @@ mod tests {
         user.settings.anilist_user = "someone".into();
         user.links.insert(
             "/a/b".into(),
-            FolderLink { media_id: Some(7), manual: true, offset: Some(-24) },
+            FolderLink { media_id: Some(7), manual: true, offset: Some(-24), ..Default::default() },
         );
         user.progress.insert("anilist:7".into(), LocalProgress { episode: 3, at: 99 });
         save_user_to(&path, &user).unwrap();
