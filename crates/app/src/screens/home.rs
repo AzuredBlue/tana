@@ -28,7 +28,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         if shelf.provisional || st.status.syncing {
             card::skeleton_rows(ui, view, 2);
         } else {
-            ui.text(view, "Nothing here yet.", &BODY.s, TEXT_2, Align::Center);
+            ui.text(view, "Nothing here yet.", &BODY.s, on_surface_variant(), Align::Center);
         }
         return;
     }
@@ -46,13 +46,13 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         if !filter.is_empty() {
             let hits: Vec<usize> = (0..shelf.shows.len()).filter(|&i| AppState::matches_filter(&shelf.shows[i], &filter)).collect();
             let b = ui.tx.baseline_in(y, PAGE_TITLE.lh, &PAGE_TITLE.s);
-            let tw = ui.tx.draw_ellipsis(ui.p, &format!("Results for \u{201c}{filter}\u{201d}"), GUTTER, b, w - 160.0, &PAGE_TITLE.s, TEXT);
+            let tw = ui.tx.draw_ellipsis(ui.p, &format!("Results for \u{201c}{filter}\u{201d}"), GUTTER, b, w - 160.0, &PAGE_TITLE.s, on_surface());
             let count = if hits.len() == shelf.shows.len() { hits.len().to_string() } else { format!("{} of {}", hits.len(), shelf.shows.len()) };
-            ui.tx.draw(ui.p, &count, GUTTER + tw + 12.0, b, &ROW_COUNT.s, TEXT_3);
+            ui.tx.draw(ui.p, &count, GUTTER + tw + 12.0, b, &ROW_COUNT.s, on_surface_variant());
             y += PAGE_TITLE.lh + 20.0;
             if hits.is_empty() {
                 let msg = Rect::new(0.0, y + 80.0, w, 24.0);
-                ui.text(msg, &format!("No shows match \u{201c}{filter}\u{201d}."), &BODY.s, TEXT_2, Align::Center);
+                ui.text(msg, &format!("No shows match \u{201c}{filter}\u{201d}."), &BODY.s, on_surface_variant(), Align::Center);
                 let btn = Button::new(id("clear-filter", 0), "Clear filter").variant(ButtonVariant::Filled).size(ButtonSize::S);
                 let bw = btn.width(ui);
                 if btn.show(ui, Rect::new((w - bw) / 2.0, y + 124.0, bw, 40.0)).clicked {
@@ -64,7 +64,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         }
 
         if !rows.iter().any(|r| r.key == 1 || r.key == 2) {
-            ui.text(Rect::new(GUTTER, y, w - 64.0, 24.0), "You're all caught up.", &BODY.s, TEXT_2, Align::Left);
+            ui.text(Rect::new(GUTTER, y, w - 64.0, 24.0), "You're all caught up.", &BODY.s, on_surface_variant(), Align::Left);
             y += 24.0 + 32.0;
         }
         let mut row_ys: Vec<f32> = Vec::new();
@@ -78,8 +78,8 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
 
             // header: heading and count share a baseline; See all and the arrows sit at the right
             let b = ui.tx.baseline_in(y, 40.0, &ROW_HEADING.s);
-            let tw = ui.tx.draw_ellipsis(ui.p, &row.title, GUTTER, b, w - 2.0 * GUTTER - 260.0, &ROW_HEADING.s, PRIMARY);
-            ui.tx.draw(ui.p, &n.to_string(), GUTTER + tw + 10.0, b, &ROW_COUNT.s, ON_SURFACE_VARIANT);
+            let tw = ui.tx.draw_ellipsis(ui.p, &row.title, GUTTER, b, w - 2.0 * GUTTER - 260.0, &ROW_HEADING.s, primary());
+            ui.tx.draw(ui.p, &n.to_string(), GUTTER + tw + 10.0, b, &ROW_COUNT.s, on_surface_variant());
             let mut right = w - GUTTER;
             if overflow {
                 ui.arrows(row.key, right, y + 4.0, s, page);

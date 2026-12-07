@@ -21,6 +21,7 @@ use crate::theme::*;
 
 /// One frame of the whole window.
 pub fn root(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
+    crate::theme::apply(ui, st.settings.theme_seed);
     let (w, h) = ui.size;
     st.size = (w, h);
     st.content = Rect::new(0.0, BAR_H, w, h - BAR_H);
@@ -115,8 +116,8 @@ pub fn sheet_frame(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, title:
 /// Placeholder body for pages not built yet: a heading and a Back button.
 pub fn stub_page(ui: &mut Ui, st: &AppState, out: &mut Vec<Action>, title: &str, note: &str) {
     let c = st.content;
-    ui.text(Rect::new(GUTTER, c.y + 24.0, c.w - 64.0, PAGE_TITLE.lh), title, &PAGE_TITLE.s, TEXT, Align::Left);
-    ui.text(Rect::new(GUTTER, c.y + 68.0, c.w - 64.0, 24.0), note, &BODY.s, TEXT_2, Align::Left);
+    ui.text(Rect::new(GUTTER, c.y + 24.0, c.w - 64.0, PAGE_TITLE.lh), title, &PAGE_TITLE.s, on_surface(), Align::Left);
+    ui.text(Rect::new(GUTTER, c.y + 68.0, c.w - 64.0, 24.0), note, &BODY.s, on_surface_variant(), Align::Left);
     if Button::new(id("stub-back", 0), "Back").icon(Icon::ChevronLeft).show_at(ui, GUTTER, c.y + 108.0).clicked {
         out.push(Action::Back);
     }

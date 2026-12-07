@@ -184,7 +184,7 @@ fn main() {
     r.ui.set_dt(1.0 / 60.0);
     let shot = |r: &mut Rig, name: &str, frames: usize, dialog: bool| {
         for _ in 0..frames {
-            r.buf.fill(SURFACE.0);
+            r.buf.fill(BG.0);
             let mut p = Painter::new(&mut r.buf, r.w, r.h, 1.0);
             let (f1, f2, f3, s) = (&mut r.field, &mut r.field2, &mut r.field3, &mut r.search);
             r.ui.frame((r.w as f32, r.h as f32), 1.0, &mut p, &mut r.tx, |ui| {

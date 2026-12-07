@@ -70,26 +70,26 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     // the step sequence: two dots, `primary` once reached (they move to the next, no text)
     for i in 0..2u8 {
         let dot = Rect::new(x + 4.0 + f32::from(i) * 16.0, y + 5.0, 8.0, 8.0);
-        ui.p.fill_rounded_rect(dot, 4.0, if i <= step { PRIMARY } else { OUTLINE_VARIANT });
+        ui.p.fill_rounded_rect(dot, 4.0, if i <= step { primary() } else { outline_variant() });
     }
     y += 26.0;
     let title = if step == 0 { "Where is your anime?" } else { "Your AniList username" };
-    ui.text(Rect::new(x, y, w, PAGE_TITLE.lh), title, &PAGE_TITLE.s, TEXT, Align::Left);
+    ui.text(Rect::new(x, y, w, PAGE_TITLE.lh), title, &PAGE_TITLE.s, on_surface(), Align::Left);
     y += PAGE_TITLE.lh + 12.0;
     let copy = if step == 0 {
         "Add every folder that holds shows. Subfolders such as Seasonal or Movies become libraries by themselves."
     } else {
         "tana matches your downloads with your AniList list, so it needs very few AniList requests. There is no login, and nothing is written to your account."
     };
-    let lines = ui.text_wrapped(Rect::new(x, y, w, 0.0), 4, BODY.lh, copy, &BODY.s, TEXT_2);
+    let lines = ui.text_wrapped(Rect::new(x, y, w, 0.0), 4, BODY.lh, copy, &BODY.s, on_surface_variant());
     y += lines as f32 * BODY.lh + 24.0;
 
     if step == 0 {
         let dirs = st.settings.library_dirs.clone();
         if dirs.is_empty() {
             let r = Rect::new(x, y, w, 96.0);
-            ui.p.fill_rounded_rect(r, 20.0, SURFACE_CONTAINER);
-            ui.text(r, "No folders yet", &BODY.s, TEXT_3, Align::Center);
+            ui.p.fill_rounded_rect(r, 20.0, surface_container());
+            ui.text(r, "No folders yet", &BODY.s, on_surface_variant(), Align::Center);
             y += 96.0 + 16.0;
         }
         let mut remove = None;
@@ -132,7 +132,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             st.onboarding.user_focused = true;
             ui.set_focus(Some(id("ob-user", 0)));
         }
-        let opts = FieldOpts::new(FieldKind::Outlined, "AniList username").error(error).ground(SURFACE);
+        let opts = FieldOpts::new(FieldKind::Outlined, "AniList username").error(error).ground(surface());
         if ui.text_field_m3(id("ob-user", 0), Rect::new(x, y, w, FIELD_H), &mut field, &opts) == FieldAction::Submit {
             finish = true;
         }
@@ -150,7 +150,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             } else {
                 "Checked when you press Enter or Finish.".to_string()
             };
-            let col = if shown_for_this_name && !checking { tone.color() } else { TEXT_3 };
+            let col = if shown_for_this_name && !checking { tone.color() } else { on_surface_variant() };
             y = forms::note(ui, x + 16.0, y, w - 16.0, &line, col);
         }
         y += 16.0;

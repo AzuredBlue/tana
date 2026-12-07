@@ -136,9 +136,9 @@ pub enum Tone {
 impl Tone {
     pub fn color(self) -> Color {
         match self {
-            Tone::Normal => TEXT_3,
-            Tone::Warn => WARN,
-            Tone::Error => BAD,
+            Tone::Normal => on_surface_variant(),
+            Tone::Warn => tertiary(),
+            Tone::Error => error(),
         }
     }
 }
@@ -191,11 +191,11 @@ pub fn status_line(st: &AppState) -> (String, Tone) {
 
 /// A section heading with an optional hint under it; returns the y below both.
 pub fn section(ui: &mut Ui, x: f32, y: f32, w: f32, title: &str, hint: Option<&str>) -> f32 {
-    ui.text(Rect::new(x + 4.0, y, w, SECTION.lh), title, &SECTION.s, PRIMARY, Align::Left);
+    ui.text(Rect::new(x + 4.0, y, w, SECTION.lh), title, &SECTION.s, primary(), Align::Left);
     let mut y = y + SECTION.lh;
     if let Some(h) = hint {
         let lines = ui.tx.wrap(h, w - 4.0, 3, &HINT.s).len().max(1);
-        ui.text_wrapped(Rect::new(x + 4.0, y + 2.0, w - 4.0, 0.0), 3, HINT.lh, h, &HINT.s, TEXT_3);
+        ui.text_wrapped(Rect::new(x + 4.0, y + 2.0, w - 4.0, 0.0), 3, HINT.lh, h, &HINT.s, on_surface_variant());
         y += 2.0 + lines as f32 * HINT.lh;
     }
     y + 12.0
@@ -220,7 +220,7 @@ pub fn folder_row(ui: &mut Ui, n: u32, count: usize, r: Rect, path: &Path, missi
     let text = path.to_string_lossy();
     let mut it = ListItem::new(id("folder-row", n), &text).leading(Icon::Folder).middle_ellipsis().action(Icon::Close, "Remove folder").connected(n as usize, count);
     if missing {
-        it = it.supporting("Folder not found").supporting_color(WARN).leading_color(WARN);
+        it = it.supporting("Folder not found").supporting_color(tertiary()).leading_color(tertiary());
     }
     ui.list_item(r, it).action.clicked
 }
@@ -264,13 +264,13 @@ pub fn manual_path(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, target
     if st.picker.manual.as_ref() != Some(target) {
         return y;
     }
-    let y = note(ui, x, y, w, "No file dialog found on this system. Type the path instead.", TEXT_3) + 16.0;
+    let y = note(ui, x, y, w, "No file dialog found on this system. Type the path instead.", on_surface_variant()) + 16.0;
     let fid = id("manual-path", 0);
     let add = Button::new(id("manual-add", 0), "Add").variant(ButtonVariant::Filled).size(ButtonSize::M);
     let aw = add.width(ui);
     let fr = Rect::new(x, y, w - aw - 8.0, FIELD_H);
     let mut submit = false;
-    let ground = if in_sheet { SURFACE_CONTAINER_LOW } else { SURFACE };
+    let ground = if in_sheet { surface_container_low() } else { surface() };
     let opts = FieldOpts::new(FieldKind::Outlined, if target.is_folder() { "Folder path" } else { "Program path" }).ground(ground);
     match ui.text_field_m3(fid, fr, st.picker.manual_field(), &opts) {
         FieldAction::Submit => submit = true,

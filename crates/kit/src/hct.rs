@@ -1,6 +1,6 @@
-//! A small HCT (CAM16 hue and chroma, L* tone) implementation, enough to build the accent roles
-//! of a Tonal Spot dark scheme from one seed colour. Surfaces are not generated here: the app
-//! keeps its own. No allocation, no tables.
+//! A small HCT (CAM16 hue and chroma, L* tone) implementation, enough to build a Tonal Spot dark
+//! scheme from one seed colour: the whole scheme (`tonal_spot_dark`) or only its accent roles
+//! (`Accents`, for per-show colour). No allocation, no tables.
 
 use crate::paint::Color;
 use crate::tokens::Palette;
@@ -232,9 +232,73 @@ impl Accents {
     }
 }
 
+/// The whole Tonal Spot dark scheme of `seed` (material-color-utilities SchemeTonalSpot, 2021
+/// spec, contrast 0): primary (hue, 36), secondary (hue, 16), tertiary (hue + 60, 24), neutral
+/// (hue, 6) and neutral variant (hue, 8) tonal palettes; error roles are the fixed M3 ones.
+pub fn tonal_spot_dark(seed: Color) -> Palette {
+    let px = seed.0;
+    let v = View::new();
+    let (hue, _) = v.hue_chroma([(px >> 16) as u8, (px >> 8) as u8, px as u8]);
+    let p = |h: f64, c: f64, t: f64| v.solve(h, c, t);
+    let th = (hue + 60.0).rem_euclid(360.0);
+    let n = |t: f64| p(hue, 6.0, t);
+    let nv = |t: f64| p(hue, 8.0, t);
+    Palette {
+        primary: p(hue, 36.0, 80.0),
+        on_primary: p(hue, 36.0, 20.0),
+        primary_container: p(hue, 36.0, 30.0),
+        on_primary_container: p(hue, 36.0, 90.0),
+        secondary: p(hue, 16.0, 80.0),
+        on_secondary: p(hue, 16.0, 20.0),
+        secondary_container: p(hue, 16.0, 30.0),
+        on_secondary_container: p(hue, 16.0, 90.0),
+        tertiary: p(th, 24.0, 80.0),
+        on_tertiary: p(th, 24.0, 20.0),
+        tertiary_container: p(th, 24.0, 30.0),
+        on_tertiary_container: p(th, 24.0, 90.0),
+        error: Color::rgb(0xFFB4AB),
+        on_error: Color::rgb(0x690005),
+        error_container: Color::rgb(0x93000A),
+        on_error_container: Color::rgb(0xFFDAD6),
+        surface: n(6.0),
+        on_surface: n(90.0),
+        on_surface_variant: nv(80.0),
+        surface_container_lowest: n(4.0),
+        surface_container_low: n(10.0),
+        surface_container: n(12.0),
+        surface_container_high: n(17.0),
+        surface_container_highest: n(22.0),
+        outline: nv(60.0),
+        outline_variant: nv(30.0),
+        inverse_surface: n(90.0),
+        inverse_on_surface: n(20.0),
+        inverse_primary: p(hue, 36.0, 40.0),
+        scrim: Color::rgb(0x000000),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_whole_scheme_of_the_app_seed() {
+        let s = tonal_spot_dark(Color::rgb(0x8DA2F5));
+        for (got, want) in [
+            (s.surface, 0x121318),
+            (s.surface_container_low, 0x1A1B21),
+            (s.surface_container, 0x1E1F25),
+            (s.surface_container_high, 0x292A2F),
+            (s.surface_container_highest, 0x34343A),
+            (s.on_surface, 0xE3E1E9),
+            (s.on_surface_variant, 0xC6C5D0),
+            (s.outline, 0x90909A),
+            (s.outline_variant, 0x45464F),
+            (s.primary, 0xB7C4FF),
+        ] {
+            assert!(near(got, want, 4), "{:06x} vs {want:06x}", got.0 & 0xFFFFFF);
+        }
+    }
 
     fn near(a: Color, b: u32, tol: i32) -> bool {
         let ch = |c: u32, s: u32| ((c >> s) & 0xFF) as i32;

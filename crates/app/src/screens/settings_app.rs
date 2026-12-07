@@ -63,7 +63,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         y = forms::section(ui, x, y, w, "Library folders", Some("Subfolders such as Seasonal or Movies become libraries by themselves."));
         let mut remove = None;
         if settings.library_dirs.is_empty() {
-            y = forms::note(ui, x, y, w, "No folders yet.", TEXT_3);
+            y = forms::note(ui, x, y, w, "No folders yet.", on_surface_variant());
         }
         for (i, dir) in settings.library_dirs.iter().enumerate() {
             let missing = st.shelf.missing_dirs.contains(dir);
@@ -132,7 +132,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             ui.circular_progress(tx + 20.0, y + 20.0, false, None);
             tx += 44.0;
         }
-        ui.text(Rect::new(tx, y, (x + w - tx).max(0.0), 40.0), &last, &HINT.s, TEXT_3, Align::Left);
+        ui.text(Rect::new(tx, y, (x + w - tx).max(0.0), 40.0), &last, &HINT.s, on_surface_variant(), Align::Left);
         y += 40.0 + 28.0;
 
         // ---- player
@@ -199,6 +199,15 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         }
         y += 40.0 + 28.0;
 
+        // ---- colour
+        y = forms::section(ui, x, y, w, "Colour", Some("Every colour in tana follows the one you pick."));
+        if let Some(seed) = swatches(ui, Rect::new(x, y, w, SWATCH + 24.0), settings.theme_seed) {
+            let mut s = settings.clone();
+            s.theme_seed = seed;
+            out.push(Action::SetSettings(Box::new(s)));
+        }
+        y += SWATCH + 24.0 + 28.0;
+
         // ---- motion
         y = forms::section(ui, x, y, w, "Motion", None);
         let on = settings.reduce_motion;
@@ -259,6 +268,70 @@ fn libraries_section(ui: &mut Ui, st: &AppState, out: &mut Vec<Action>, settings
         y += LIB_ROW_H + ROW_GAP;
     }
     y
+}
+
+/// A colour swatch's size and the gap between swatches.
+const SWATCH: f32 = 40.0;
+const SWATCH_GAP: f32 = 4.0;
+
+/// The primary, secondary and tertiary of each offered seed (worked out once).
+fn swatch_colours() -> [[tana_kit::Color; 3]; SEEDS.len()] {
+    thread_local! {
+        static C: std::cell::OnceCell<[[tana_kit::Color; 3]; SEEDS.len()]> = const { std::cell::OnceCell::new() };
+    }
+    C.with(|c| {
+        *c.get_or_init(|| {
+            SEEDS.map(|(_, seed)| {
+                let p = scheme_for(seed);
+                [p.primary, p.secondary, p.tertiary]
+            })
+        })
+    })
+}
+
+/// One row of seed swatches, the way Material You offers colours: each a 32 px dot split into
+/// the scheme's primary (top), secondary and tertiary (bottom halves) on a 40 px round
+/// container. The current one morphs to a rounded square on `secondary-container` with a check.
+/// Returns the seed clicked.
+fn swatches(ui: &mut Ui, area: Rect, current: u32) -> Option<u32> {
+    let colours = swatch_colours();
+    let mut chosen = None;
+    // one connected-row container, the swatches spread evenly inside it
+    ui.p.fill_rounded_rect(area, 20.0, surface_container());
+    let n = SEEDS.len() as f32;
+    let step = ((area.w - 24.0 - SWATCH) / (n - 1.0)).max(SWATCH + SWATCH_GAP);
+    for (i, &(name, seed)) in SEEDS.iter().enumerate() {
+        let r = Rect::new(area.x + 12.0 + i as f32 * step, area.y + 12.0, SWATCH, SWATCH);
+        let sid = id("sa-seed", i as u32);
+        let resp = ui.control(sid, r);
+        if resp.hovered {
+            ui.set_cursor(tana_kit::Cursor::Pointer);
+        }
+        ui.tooltip(&resp, name);
+        if resp.clicked && seed != current {
+            chosen = Some(seed);
+        }
+        let sel = seed == current;
+        let m = ui.animate(id("sa-seed-shape", i as u32), f32::from(sel), tana_kit::Motion::SPATIAL_FAST);
+        let radius = SWATCH / 2.0 - m * (SWATCH / 2.0 - 12.0);
+        let ground = surface_container_high().lerp(secondary_container(), m.clamp(0.0, 1.0));
+        ui.p.fill_rounded_rect(r, radius, ground);
+        ui.state_layer4(&resp, r, [radius; 4], on_surface());
+        ui.focus_ring(sid, r, radius);
+        let [p, s, t] = colours[i];
+        let d = r.centered(32.0, 32.0);
+        for (part, c) in [(Rect::new(d.x, d.y, 32.0, 16.0), p), (Rect::new(d.x, d.y + 16.0, 16.0, 16.0), s), (Rect::new(d.x + 16.0, d.y + 16.0, 16.0, 16.0), t)] {
+            ui.p.push_clip(part);
+            ui.p.fill_rounded_rect(d, 16.0, c);
+            ui.p.pop_clip();
+        }
+        if m > 0.01 {
+            let c = d.centered(20.0, 20.0);
+            ui.p.fill_rounded_rect(c, 10.0, on_primary_container().fade(m.clamp(0.0, 1.0)));
+            ui.icon_sized(c, Icon::Check, 16.0, primary_container().fade(m.clamp(0.0, 1.0)), false);
+        }
+    }
+    chosen
 }
 
 /// A library row has supporting text: 72 high.

@@ -41,6 +41,43 @@ pub struct Palette {
 }
 
 impl Palette {
+    /// Every role blended `t` of the way from `self` to `o` (a scheme change in progress).
+    pub fn lerp(&self, o: &Palette, t: f32) -> Palette {
+        let m = |a: Color, b: Color| a.lerp(b, t);
+        Palette {
+            primary: m(self.primary, o.primary),
+            on_primary: m(self.on_primary, o.on_primary),
+            primary_container: m(self.primary_container, o.primary_container),
+            on_primary_container: m(self.on_primary_container, o.on_primary_container),
+            secondary: m(self.secondary, o.secondary),
+            on_secondary: m(self.on_secondary, o.on_secondary),
+            secondary_container: m(self.secondary_container, o.secondary_container),
+            on_secondary_container: m(self.on_secondary_container, o.on_secondary_container),
+            tertiary: m(self.tertiary, o.tertiary),
+            on_tertiary: m(self.on_tertiary, o.on_tertiary),
+            tertiary_container: m(self.tertiary_container, o.tertiary_container),
+            on_tertiary_container: m(self.on_tertiary_container, o.on_tertiary_container),
+            error: m(self.error, o.error),
+            on_error: m(self.on_error, o.on_error),
+            error_container: m(self.error_container, o.error_container),
+            on_error_container: m(self.on_error_container, o.on_error_container),
+            surface: m(self.surface, o.surface),
+            on_surface: m(self.on_surface, o.on_surface),
+            on_surface_variant: m(self.on_surface_variant, o.on_surface_variant),
+            surface_container_lowest: m(self.surface_container_lowest, o.surface_container_lowest),
+            surface_container_low: m(self.surface_container_low, o.surface_container_low),
+            surface_container: m(self.surface_container, o.surface_container),
+            surface_container_high: m(self.surface_container_high, o.surface_container_high),
+            surface_container_highest: m(self.surface_container_highest, o.surface_container_highest),
+            outline: m(self.outline, o.outline),
+            outline_variant: m(self.outline_variant, o.outline_variant),
+            inverse_surface: m(self.inverse_surface, o.inverse_surface),
+            inverse_on_surface: m(self.inverse_on_surface, o.inverse_on_surface),
+            inverse_primary: m(self.inverse_primary, o.inverse_primary),
+            scrim: m(self.scrim, o.scrim),
+        }
+    }
+
     /// Every role the same colour (tests).
     pub fn flat(c: Color) -> Palette {
         Palette {

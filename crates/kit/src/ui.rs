@@ -545,11 +545,23 @@ pub struct MenuItem<'a> {
     pub enabled: bool,
     /// The current choice: drawn on `secondary-container` with a check.
     pub selected: bool,
+    /// The item starts a new group: a separate container under the previous one.
+    pub group: bool,
+    /// The item is the menu's main action: its icon and label take `primary`.
+    pub primary: bool,
 }
 
 impl<'a> MenuItem<'a> {
     pub fn new(label: &'a str) -> MenuItem<'a> {
-        MenuItem { label, icon: None, enabled: true, selected: false }
+        MenuItem { label, icon: None, enabled: true, selected: false, group: false, primary: false }
+    }
+    pub fn group(mut self) -> Self {
+        self.group = true;
+        self
+    }
+    pub fn primary(mut self) -> Self {
+        self.primary = true;
+        self
     }
     pub fn icon(mut self, i: Icon) -> Self {
         self.icon = Some(i);
@@ -1265,6 +1277,15 @@ impl Ui<'_, '_> {
 
     /// `menu`, with the left edges aligned instead of the right ones when `left` is set.
     pub fn menu_aligned(&mut self, key: &str, anchor: Rect, width: f32, items: &[MenuItem], left: bool) -> MenuResult {
+        self.menu_full(key, anchor, width, items, left, None)
+    }
+
+    /// `menu` with a header naming what it acts on: `title` and one line under it.
+    pub fn menu_headed(&mut self, key: &str, anchor: Rect, width: f32, header: (&str, &str), items: &[MenuItem]) -> MenuResult {
+        self.menu_full(key, anchor, width, items, false, Some(header))
+    }
+
+    fn menu_full(&mut self, key: &str, anchor: Rect, width: f32, items: &[MenuItem], left: bool, header: Option<(&str, &str)>) -> MenuResult {
         let pal = self.pal;
         let (ww, wh) = self.size;
         let scrim = self.interact(id(key, 0xFFFF), Rect::new(0.0, 0.0, ww, wh));
@@ -1281,13 +1302,20 @@ impl Ui<'_, '_> {
             };
             self.focus_by_key(id(key, to as u32));
         }
-        // M3 Expressive menu: a `surface-container-high` panel with 28 px corners and 8 px
-        // padding around connected 48 px items 2 px apart (20 px outer corners, 8 px inner, a
-        // chosen item is a 16 px shape of its own); it opens with a spatial slide and an effects
-        // fade. When an item is chosen, every item keeps a 32 px slot for its check.
+        // M3 Expressive segmented menu: groups of 48 px items 2 px apart, each group its own
+        // `surface-container-high` container (8 px padding) 4 px under the previous one; the
+        // menu's outer corners are 24, the corners between groups 8, an item's state layer is a
+        // 16 px shape. An optional header (title and a line) opens the first group. It opens
+        // with a spatial slide and an effects fade. When an item is chosen, every item keeps a
+        // 32 px slot for its check.
+        const PAD: f32 = 8.0;
+        const GROUP_GAP: f32 = 4.0;
+        const HEAD_H: f32 = 52.0;
         let n = items.len();
         let choice = items.iter().any(|it| it.selected);
-        let h = n as f32 * 48.0 + n.saturating_sub(1) as f32 * 2.0 + 16.0;
+        let groups = 1 + items.iter().skip(1).filter(|it| it.group).count();
+        let head_h = if header.is_some() { HEAD_H } else { 0.0 };
+        let h = n as f32 * 48.0 + (n - groups.min(n)) as f32 * 2.0 + groups as f32 * (2.0 * PAD) + (groups - 1) as f32 * GROUP_GAP + head_h;
         let mut y = anchor.bottom() + 4.0;
         let flip = y + h > wh;
         if flip {
@@ -1300,17 +1328,45 @@ impl Ui<'_, '_> {
         let x = if left { anchor.x } else { anchor.right() - width }.clamp(8.0, (ww - width - 8.0).max(8.0));
         let panel = Rect::new(x, y, width, h);
         self.interact(id(key, 0xFFFE), panel);
-        self.p.fill_rounded_rect(panel, shape::EXTRA_LARGE, pal.surface_container_high.fade(a));
+        // the group containers, top to bottom
+        let mut gy = y;
+        let mut start = 0;
+        for g in 0..groups {
+            let end = (start + 1..n).find(|&j| items[j].group).unwrap_or(n);
+            let k = (end - start) as f32;
+            let gh = k * 48.0 + (k - 1.0).max(0.0) * 2.0 + 2.0 * PAD + if g == 0 { head_h } else { 0.0 };
+            let radii = shape::connected(g, groups, shape::EXTRA_LARGE - 4.0, shape::SMALL);
+            self.p.fill_rounded_rect4(Rect::new(x, gy, width, gh), radii, pal.surface_container_high.fade(a));
+            gy += gh + GROUP_GAP;
+            start = end;
+        }
+        if let Some((title, line)) = header {
+            let tw = width - 2.0 * PAD - 32.0;
+            let b = self.tx.baseline_in(y + PAD + 8.0, 20.0, &ty::TITLE_SMALL.s);
+            self.tx.draw_ellipsis(self.p, title, x + PAD + 16.0, b, tw, &ty::TITLE_SMALL.s, pal.on_surface.fade(a));
+            let b = self.tx.baseline_in(y + PAD + 28.0, 16.0, &ty::BODY_SMALL.s);
+            self.tx.draw_ellipsis(self.p, line, x + PAD + 16.0, b, tw, &ty::BODY_SMALL.s, pal.on_surface_variant.fade(a));
+        }
         let ts = ty::BODY_LARGE.s;
         let mut out = MenuResult::Open;
+        let mut ry = y + PAD + head_h;
         for (i, it) in items.iter().enumerate() {
-            let row = Rect::new(x + 8.0, y + 8.0 + i as f32 * 50.0, width - 16.0, 48.0);
+            if i > 0 {
+                ry += if it.group { 48.0 + 2.0 * PAD + GROUP_GAP } else { 50.0 };
+            }
+            let row = Rect::new(x + PAD, ry, width - 2.0 * PAD, 48.0);
             let resp = if it.enabled { self.control(id(key, i as u32), row) } else { Response::default() };
             if resp.hovered {
                 self.set_cursor(Cursor::Pointer);
             }
-            let ink = if it.selected { pal.on_secondary_container } else { pal.on_surface };
-            let radii = if it.selected { [shape::LARGE; 4] } else { shape::connected(i, n, shape::LARGE_INCREASED, shape::SMALL) };
+            let ink = if it.selected {
+                pal.on_secondary_container
+            } else if it.primary {
+                pal.primary
+            } else {
+                pal.on_surface
+            };
+            let radii = [shape::LARGE; 4];
             if it.selected {
                 self.p.fill_rounded_rect(row, shape::LARGE, pal.secondary_container.fade(a));
             }
@@ -1328,7 +1384,7 @@ impl Ui<'_, '_> {
                 tx += 32.0;
             }
             if let Some(ic) = it.icon {
-                let ic_c = if it.enabled && !it.selected { pal.on_surface_variant.fade(a) } else { c };
+                let ic_c = if it.enabled && !it.selected && !it.primary { pal.on_surface_variant.fade(a) } else { c };
                 self.icon_sized(Rect::new(tx, row.y, 24.0, row.h), ic, 24.0, ic_c, false);
                 tx += 36.0;
             }

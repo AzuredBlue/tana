@@ -28,13 +28,13 @@ fn relative(at: i64) -> String {
 fn sync_text(st: &AppState) -> (String, Color) {
     let s = &st.status;
     if s.syncing {
-        ("Syncing\u{2026}".into(), TEXT_3)
+        ("Syncing\u{2026}".into(), on_surface_variant())
     } else if s.error.is_some() || s.unknown_user {
-        ("Sync failed".into(), BAD)
+        ("Sync failed".into(), error())
     } else if let Some(at) = s.last_synced {
-        (format!("Synced {}", relative(at)), TEXT_3)
+        (format!("Synced {}", relative(at)), on_surface_variant())
     } else {
-        ("Not synced yet".into(), TEXT_3)
+        ("Not synced yet".into(), on_surface_variant())
     }
 }
 
@@ -46,9 +46,9 @@ fn window_controls(ui: &mut Ui, st: &AppState, out: &mut Vec<Action>, x0: f32) {
         let r = Rect::new(x0 + i as f32 * 46.0, 0.0, 46.0, BAR_H);
         let resp = ui.interact(id("winctl", kind), r);
         if resp.hovered {
-            ui.p.fill_rect(r, if kind == 2 { CLOSE_HOVER } else { ON_SURFACE.fade(0.08) });
+            ui.p.fill_rect(r, if kind == 2 { error_container() } else { on_surface().fade(0.08) });
         }
-        ui.icon(r, ic, if resp.hovered { ON_SURFACE } else { ON_SURFACE_VARIANT }, false);
+        ui.icon(r, ic, if resp.hovered { on_surface() } else { on_surface_variant() }, false);
         if resp.clicked {
             out.push(match kind {
                 0 => Action::Minimize,
@@ -63,7 +63,7 @@ fn window_controls(ui: &mut Ui, st: &AppState, out: &mut Vec<Action>, x0: f32) {
 pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     let (w, _) = ui.size;
     let bar = Rect::new(0.0, 0.0, w, BAR_H);
-    ui.p.fill_rect(bar, SURFACE_CONTAINER);
+    ui.p.fill_rect(bar, surface_container());
 
     // drag area: registered first, so everything else is on top of it
     let drag = ui.interact(id("drag", 0), bar);
@@ -81,7 +81,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     if r.clicked {
         out.push(Action::Nav(Route::Home));
     }
-    ui.text(wm, "tana", &WORDMARK.s, TEXT, Align::Left);
+    ui.text(wm, "tana", &WORDMARK.s, on_surface(), Align::Left);
 
     let cx0 = w - 3.0 * 46.0;
     if st.route == Route::Onboarding {
@@ -120,7 +120,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             _ => {}
         }
         if st.filter.text().is_empty() && !ui.is_focused(fid) {
-            ui.text(Rect::new(fr.right() - 36.0, fr.y, 24.0, fr.h), "/", &LABEL_MEDIUM.s, ON_SURFACE_VARIANT, Align::Right);
+            ui.text(Rect::new(fr.right() - 36.0, fr.y, 24.0, fr.h), "/", &LABEL_MEDIUM.s, on_surface_variant(), Align::Right);
         }
     }
 

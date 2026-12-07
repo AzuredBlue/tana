@@ -9,6 +9,7 @@ key Tab shift
 snap last
 key Left
 key Left
+wait 400
 snap first
 expect_diff last 0 120 700 300
 # Left at the start stays; Right moves to Kaiju No. 8

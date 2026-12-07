@@ -159,6 +159,47 @@ impl<'a> FieldOpts<'a> {
     }
 }
 
+/// The M3 Expressive "soft burst" shape: a circle whose radius waves `lobes` times around,
+/// `r(θ) = r (1 + depth cos(lobes (θ - turn)))`, centred on `(cx, cy)` (logical px). Coverage is
+/// worked out per pixel from the shape's own distance field into a mask on the stack, so a
+/// frame draws it at any size, scale or turn without allocating; pixels well inside or outside
+/// skip the trigonometry.
+#[allow(clippy::too_many_arguments)]
+pub fn fill_burst(p: &mut crate::paint::Painter, cx: f32, cy: f32, r: f32, lobes: f32, depth: f32, turn: f32, c: Color) {
+    const MAX: usize = 192;
+    if r <= 0.0 || c.alpha() == 0 {
+        return;
+    }
+    let s = p.scale();
+    let (rp, pcx, pcy) = (r * s, cx * s, cy * s);
+    let outer = rp * (1.0 + depth.abs()) + 1.0;
+    let inner = rp * (1.0 - depth.abs()) - 1.0;
+    let size = ((outer * 2.0).ceil() as usize + 2).min(MAX);
+    let x0 = (pcx - size as f32 / 2.0).floor() as i32;
+    let y0 = (pcy - size as f32 / 2.0).floor() as i32;
+    let mut mask = [0u8; MAX * MAX];
+    for j in 0..size {
+        let dy = y0 as f32 + j as f32 + 0.5 - pcy;
+        for i in 0..size {
+            let dx = x0 as f32 + i as f32 + 0.5 - pcx;
+            let d = dx.hypot(dy);
+            let cov = if d <= inner {
+                1.0
+            } else if d >= outer {
+                0.0
+            } else {
+                let k = lobes * (dy.atan2(dx) - turn);
+                let edge = rp * (1.0 + depth * k.cos());
+                // the slope of the edge along the circle widens the antialiasing ramp
+                let slope = rp * depth * lobes * k.sin() / d.max(1.0);
+                ((edge - d) / (1.0 + slope * slope).sqrt() + 0.5).clamp(0.0, 1.0)
+            };
+            mask[j * size + i] = (cov * 255.0 + 0.5) as u8;
+        }
+    }
+    p.blit_a8(x0, y0, size, size, &mask[..size * size], c);
+}
+
 impl Ui<'_, '_> {
     /// An M3 switch whose track is `r` (52 x 32 is the M3 size). The handle grows from 16 to 24
     /// when on and to 28 while pressed; track and handle are rounded squares. Returns the click.

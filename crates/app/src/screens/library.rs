@@ -186,7 +186,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         if shelf.provisional {
             card::skeleton_rows(ui, view, 1);
         } else {
-            ui.text(view, &format!("Nothing in {name} yet."), &BODY.s, TEXT_2, Align::Center);
+            ui.text(view, &format!("Nothing in {name} yet."), &BODY.s, on_surface_variant(), Align::Center);
         }
         return;
     };
@@ -217,9 +217,9 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
 
         // title and count on one baseline, the sort button at the right
         let b = ui.tx.baseline_in(y, PAGE_TITLE.lh, &PAGE_TITLE.s);
-        let tw = ui.tx.draw_ellipsis(ui.p, &name, GUTTER, b, w - 2.0 * GUTTER - 260.0, &PAGE_TITLE.s, TEXT);
+        let tw = ui.tx.draw_ellipsis(ui.p, &name, GUTTER, b, w - 2.0 * GUTTER - 260.0, &PAGE_TITLE.s, on_surface());
         let count = if cache.shown == cache.total { cache.total.to_string() } else { format!("{} of {}", cache.shown, cache.total) };
-        ui.tx.draw(ui.p, &count, GUTTER + tw + 12.0, b, &ROW_COUNT.s, TEXT_3);
+        ui.tx.draw(ui.p, &count, GUTTER + tw + 12.0, b, &ROW_COUNT.s, on_surface_variant());
         y += PAGE_TITLE.lh + 16.0;
 
         // filter chips: All and one per named section (shown only when there are several)
@@ -259,13 +259,13 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         if cache.shown == 0 {
             let top = y + 80.0;
             if filter.is_empty() {
-                ui.text(Rect::new(0.0, top, w, 24.0), &format!("Nothing in {name} yet."), &BODY.s, TEXT_2, Align::Center);
+                ui.text(Rect::new(0.0, top, w, 24.0), &format!("Nothing in {name} yet."), &BODY.s, on_surface_variant(), Align::Center);
                 let root = st.settings.library_dirs.iter().find(|r| r.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(&name))).cloned();
                 if let Some(root) = root {
                     open_folder_button(ui, out, root, Rect::new(0.0, top + 44.0, w, 40.0));
                 }
             } else {
-                ui.text(Rect::new(0.0, top, w, 24.0), &format!("No shows match \u{201c}{filter}\u{201d}."), &BODY.s, TEXT_2, Align::Center);
+                ui.text(Rect::new(0.0, top, w, 24.0), &format!("No shows match \u{201c}{filter}\u{201d}."), &BODY.s, on_surface_variant(), Align::Center);
                 let btn = Button::new(id("clear-filter", 0), "Clear filter").variant(ButtonVariant::Filled).size(ButtonSize::S);
                 let bw = btn.width(ui);
                 if btn.show(ui, Rect::new((w - bw) / 2.0, top + 44.0, bw, 40.0)).clicked {
@@ -283,8 +283,8 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             }
             if headings && !sec.name.is_empty() {
                 let b = ui.tx.baseline_in(y, ROW_HEADING.lh, &ROW_HEADING.s);
-                let tw = ui.tx.draw_ellipsis(ui.p, &sec.name, GUTTER, b, w - 2.0 * GUTTER - 80.0, &ROW_HEADING.s, PRIMARY);
-                ui.tx.draw(ui.p, &sec.shows.len().to_string(), GUTTER + tw + 10.0, b, &ROW_COUNT.s, TEXT_3);
+                let tw = ui.tx.draw_ellipsis(ui.p, &sec.name, GUTTER, b, w - 2.0 * GUTTER - 80.0, &ROW_HEADING.s, primary());
+                ui.tx.draw(ui.p, &sec.shows.len().to_string(), GUTTER + tw + 10.0, b, &ROW_COUNT.s, on_surface_variant());
                 y += ROW_HEADING.lh + 12.0;
             }
             y += card::grid(ui, st, out, &shelf, &sec.shows, 0, (y, w));

@@ -76,7 +76,7 @@ fn details(m: &Media) -> String {
 
 /// A small poster from the cache (decoded at 40x60, dropped when the sheet closes).
 fn thumb(ui: &mut Ui, st: &mut AppState, r: Rect, show: &Show) {
-    ui.p.fill_rounded_rect(r, 6.0, SURFACE_CONTAINER_HIGH);
+    ui.p.fill_rounded_rect(r, 6.0, surface_container_high());
     let (Some(m), Some(path)) = (&show.media, &show.poster) else { return };
     let key = THUMB_KEY | m.id as u64;
     let (w, h) = ((40.0 * ui.scale).round() as u32, (60.0 * ui.scale).round() as u32);
@@ -95,7 +95,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     let body = sheet_frame(ui, st, out, "Show settings");
     let Some(Sheet::ShowSettings(key)) = st.sheet_shown().cloned() else { return };
     let Some(show) = st.show(&key).cloned() else {
-        ui.text(Rect::new(body.x + 24.0, body.y + 24.0, body.w - 48.0, 24.0), "This show is no longer on your shelf.", &BODY.s, TEXT_2, Align::Left);
+        ui.text(Rect::new(body.x + 24.0, body.y + 24.0, body.w - 48.0, 24.0), "This show is no longer on your shelf.", &BODY.s, on_surface_variant(), Align::Left);
         return;
     };
     let lang: TitleLanguage = st.settings.title_language;
@@ -126,11 +126,11 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
                 thumb(ui, st, Rect::new(x, y, 40.0, 60.0), &show);
                 let title = m.title(lang);
                 let lines = ui.tx.wrap(title, w - 56.0, 2, &UI_MED.s).len().max(1);
-                ui.text_wrapped(Rect::new(x + 56.0, y + 4.0, w - 56.0, 0.0), 2, UI_MED.lh, title, &UI_MED.s, TEXT);
-                ui.text(Rect::new(x + 56.0, y + 4.0 + lines as f32 * UI_MED.lh, w - 56.0, 18.0), &details(m), &HINT.s, TEXT_3, Align::Left);
+                ui.text_wrapped(Rect::new(x + 56.0, y + 4.0, w - 56.0, 0.0), 2, UI_MED.lh, title, &UI_MED.s, on_surface());
+                ui.text(Rect::new(x + 56.0, y + 4.0 + lines as f32 * UI_MED.lh, w - 56.0, 18.0), &details(m), &HINT.s, on_surface_variant(), Align::Left);
                 y += 60.0 + 12.0;
             }
-            None => y = forms::note(ui, x, y, w, "Not matched to an AniList entry.", TEXT_3) + 4.0,
+            None => y = forms::note(ui, x, y, w, "Not matched to an AniList entry.", on_surface_variant()) + 4.0,
         }
         if let Some(f) = &folder {
             let mut bx = x;
@@ -170,7 +170,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
                 match &st.search_results {
                     Some((rq, results)) if rq == q => {
                         if results.is_empty() {
-                            y = forms::note(ui, x, y, w, "No results.", TEXT_3);
+                            y = forms::note(ui, x, y, w, "No results.", on_surface_variant());
                         }
                         let mut picked = None;
                         let shown = results.len().min(8);
@@ -191,7 +191,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
                             search.clear();
                         }
                     }
-                    _ => y = forms::note(ui, x, y, w, "Searching AniList\u{2026}", TEXT_3),
+                    _ => y = forms::note(ui, x, y, w, "Searching AniList\u{2026}", on_surface_variant()),
                 }
             }
         }
@@ -203,10 +203,10 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         match &show.folder {
             Some(f) => {
                 let b = ui.tx.baseline_in(y, 20.0, &UI.s);
-                ui.tx.draw_middle_ellipsis(ui.p, &f.containing_dir().to_string_lossy(), x, b, w, &UI.s, TEXT_2);
+                ui.tx.draw_middle_ellipsis(ui.p, &f.containing_dir().to_string_lossy(), x, b, w, &UI.s, on_surface_variant());
                 y += 20.0 + 12.0;
             }
-            None => y = forms::note(ui, x, y, w, "No folder linked.", TEXT_3) + 4.0,
+            None => y = forms::note(ui, x, y, w, "No folder linked.", on_surface_variant()) + 4.0,
         }
         let mut bx = x;
         if let Some(f) = &show.folder {
@@ -225,7 +225,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             let cur = folder.clone();
             let unlinked: Vec<_> = st.shelf.unlinked_folders.iter().filter(|p| Some(*p) != cur.as_ref()).take(40).cloned().collect();
             if !unlinked.is_empty() {
-                y = forms::note(ui, x, y + 4.0, w, "Folders without an AniList entry", TEXT_2);
+                y = forms::note(ui, x, y + 4.0, w, "Folders without an AniList entry", on_surface_variant());
                 for (i, p) in unlinked.iter().enumerate() {
                     let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string_lossy().into_owned());
                     if ui.list_item(Rect::new(x, y, w, ROW_H), ListItem::new(id("ss-unlinked", i as u32), &name).leading(Icon::Folder).connected(i, unlinked.len())).row.clicked {
@@ -242,7 +242,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         if let Some(f) = &folder {
             y = forms::section(ui, x, y, w, "Episode numbering", None);
             let summary = numbering_summary(offset, show.offset_manual || st.settings_show.offset_local.is_some(), first_raw_number(&show));
-            y = forms::note(ui, x, y, w, &summary, TEXT_2);
+            y = forms::note(ui, x, y, w, &summary, on_surface_variant());
             let mut v = offset;
             if ui.stepper(id("ss-offset", 0), x, y + 4.0, &mut v, -999, 999) {
                 st.settings_show.offset_local = Some(v);

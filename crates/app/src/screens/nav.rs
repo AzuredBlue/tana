@@ -56,7 +56,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, x0: f32, x1: f3
         if ui.nav_item(id("tab-more", 0), r, "More", in_more).clicked {
             st.nav_more = !st.nav_more;
         }
-        let ink = if in_more { ON_SECONDARY_CONTAINER } else { ON_SURFACE_VARIANT };
+        let ink = if in_more { on_secondary_container() } else { on_surface_variant() };
         ui.icon_sized(Rect::new(head.right() - 12.0, r.y, 20.0, r.h), Icon::ChevronDown, 20.0, ink, false);
         if st.nav_more {
             return Some(MoreMenu { anchor: Rect::new(r.x, 0.0, r.w, BAR_H), tabs: tabs[fit..].to_vec(), current });

@@ -1,106 +1,171 @@
-//! Design tokens: the Material 3 dark scheme. Every colour below is Tonal Spot output for the
-//! seed #8DA2F5 (material-color-utilities SchemeTonalSpot, dark, contrast 0), the M3 type scale
-//! and the layout metrics. Components read roles through `palette()`; screens may use the
-//! constants directly.
+//! Design tokens: the Material 3 dark scheme, the M3 type scale and the layout metrics.
+//!
+//! The colour scheme is generated at runtime (Tonal Spot, dark) from the seed the user picks in
+//! the app settings. `apply` sets it at the start of every frame; screens read roles through the
+//! functions below (`primary()`, `on_surface()`, ...) and components through `ui.pal`. The
+//! constants are the scheme of the default seed `#8DA2F5`, for code that runs before any frame.
 
-use tana_kit::{Color, Palette};
+use std::cell::Cell;
+
+use tana_kit::hct::tonal_spot_dark;
+use tana_kit::ui::id;
+use tana_kit::{Color, Motion, Palette, Rect, Ui};
 pub use tana_kit::Ty;
 use tana_kit::{Weight, ty};
 
-// ---- colour roles ---------------------------------------------------------------------------
+// ---- the scheme ------------------------------------------------------------------------------
 
-pub const PRIMARY: Color = Color::rgb(0xB7C4FF);
-pub const ON_PRIMARY: Color = Color::rgb(0x1E2D61);
-pub const PRIMARY_CONTAINER: Color = Color::rgb(0x354479);
-pub const ON_PRIMARY_CONTAINER: Color = Color::rgb(0xDCE1FF);
-pub const SECONDARY: Color = Color::rgb(0xC2C5DD);
-pub const ON_SECONDARY: Color = Color::rgb(0x2B3042);
-pub const SECONDARY_CONTAINER: Color = Color::rgb(0x424659);
-pub const ON_SECONDARY_CONTAINER: Color = Color::rgb(0xDEE1F9);
-pub const TERTIARY: Color = Color::rgb(0xE3BADA);
-pub const ON_TERTIARY: Color = Color::rgb(0x43273F);
-pub const TERTIARY_CONTAINER: Color = Color::rgb(0x5B3D57);
-pub const ON_TERTIARY_CONTAINER: Color = Color::rgb(0xFFD7F5);
-pub const ERROR: Color = Color::rgb(0xFFB4AB);
-pub const ON_ERROR: Color = Color::rgb(0x690005);
-pub const ERROR_CONTAINER: Color = Color::rgb(0x93000A);
-pub const ON_ERROR_CONTAINER: Color = Color::rgb(0xFFDAD6);
+/// The default seed: kisetsu's periwinkle.
+pub const DEFAULT_SEED: u32 = 0x8DA2F5;
 
-/// Window and page ground (M3 `surface`, tinted towards kisetsu's ink).
-pub const SURFACE: Color = Color::rgb(0x121318);
-pub const SURFACE_DIM: Color = Color::rgb(0x121318);
-pub const SURFACE_BRIGHT: Color = Color::rgb(0x38393F);
-pub const SURFACE_CONTAINER_LOWEST: Color = Color::rgb(0x0D0E13);
-pub const SURFACE_CONTAINER_LOW: Color = Color::rgb(0x1A1B21);
-pub const SURFACE_CONTAINER: Color = Color::rgb(0x1E1F25);
-pub const SURFACE_CONTAINER_HIGH: Color = Color::rgb(0x292A2F);
-pub const SURFACE_CONTAINER_HIGHEST: Color = Color::rgb(0x34343A);
-pub const ON_SURFACE: Color = Color::rgb(0xE3E1E9);
-pub const ON_SURFACE_VARIANT: Color = Color::rgb(0xC6C5D0);
-pub const OUTLINE: Color = Color::rgb(0x90909A);
-pub const OUTLINE_VARIANT: Color = Color::rgb(0x45464F);
-pub const INVERSE_SURFACE: Color = Color::rgb(0xE3E1E9);
-pub const INVERSE_ON_SURFACE: Color = Color::rgb(0x2F3036);
-pub const INVERSE_PRIMARY: Color = Color::rgb(0x4D5C92);
-pub const SCRIM: Color = Color::rgb(0x000000);
+/// The seeds the app settings offer: (name, seed). Hues spread around the wheel, chroma high
+/// enough that Tonal Spot keeps the hue.
+pub const SEEDS: [(&str, u32); 8] = [
+    ("Periwinkle", DEFAULT_SEED),
+    ("Teal", 0x3FA796),
+    ("Green", 0x5F9E4A),
+    ("Sand", 0xC9A23A),
+    ("Persimmon", 0xE07B45),
+    ("Rose", 0xE06A86),
+    ("Orchid", 0xB86ACF),
+    ("Violet", 0x8C6FE8),
+];
 
-/// Warnings use the tertiary role; the window close hover uses error-container.
-pub const WARN: Color = TERTIARY;
-pub const CLOSE_HOVER: Color = ERROR_CONTAINER;
+/// The window ground of the default scheme (the window is cleared to it before a frame).
+pub const BG: Color = Color::rgb(0x121318);
 
-// Names the screens and the app shell use.
-pub const BG: Color = SURFACE;
-pub const TEXT: Color = ON_SURFACE;
-pub const TEXT_2: Color = ON_SURFACE_VARIANT;
-pub const TEXT_3: Color = ON_SURFACE_VARIANT;
-pub const AC_SOFT: Color = PRIMARY;
-pub const BAD: Color = ERROR;
+/// The default seed's scheme (material-color-utilities SchemeTonalSpot, dark, contrast 0).
+const DEFAULT: Palette = Palette {
+    primary: Color::rgb(0xB7C4FF),
+    on_primary: Color::rgb(0x1E2D61),
+    primary_container: Color::rgb(0x354479),
+    on_primary_container: Color::rgb(0xDCE1FF),
+    secondary: Color::rgb(0xC2C5DD),
+    on_secondary: Color::rgb(0x2B3042),
+    secondary_container: Color::rgb(0x424659),
+    on_secondary_container: Color::rgb(0xDEE1F9),
+    tertiary: Color::rgb(0xE3BADA),
+    on_tertiary: Color::rgb(0x43273F),
+    tertiary_container: Color::rgb(0x5B3D57),
+    on_tertiary_container: Color::rgb(0xFFD7F5),
+    error: Color::rgb(0xFFB4AB),
+    on_error: Color::rgb(0x690005),
+    error_container: Color::rgb(0x93000A),
+    on_error_container: Color::rgb(0xFFDAD6),
+    surface: BG,
+    on_surface: Color::rgb(0xE3E1E9),
+    on_surface_variant: Color::rgb(0xC6C5D0),
+    surface_container_lowest: Color::rgb(0x0D0E13),
+    surface_container_low: Color::rgb(0x1A1B21),
+    surface_container: Color::rgb(0x1E1F25),
+    surface_container_high: Color::rgb(0x292A2F),
+    surface_container_highest: Color::rgb(0x34343A),
+    outline: Color::rgb(0x90909A),
+    outline_variant: Color::rgb(0x45464F),
+    inverse_surface: Color::rgb(0xE3E1E9),
+    inverse_on_surface: Color::rgb(0x2F3036),
+    inverse_primary: Color::rgb(0x4D5C92),
+    scrim: Color::rgb(0x000000),
+};
+
+/// The scheme for `seed`: the exact default for the default seed, else generated.
+pub fn scheme_for(seed: u32) -> Palette {
+    if seed == DEFAULT_SEED { DEFAULT } else { tonal_spot_dark(Color::rgb(seed)) }
+}
+
+struct Live {
+    /// The scheme shown, the one a change starts from, the one it goes to, and its seed.
+    shown: Palette,
+    from: Palette,
+    to: Palette,
+    seed: u32,
+}
+
+thread_local! {
+    static LIVE: Cell<Option<Live>> = const { Cell::new(None) };
+}
+
+/// Sets this frame's scheme from `seed`: on a change the whole scheme crossfades from the one
+/// shown (slow effects spring, about 300 ms), so every surface and role moves together. Also
+/// paints the window ground when it is not the one the window was cleared to.
+pub fn apply(ui: &mut Ui, seed: u32) {
+    let mut live = LIVE.take().unwrap_or_else(|| {
+        let p = scheme_for(seed);
+        Live { shown: p, from: p, to: p, seed }
+    });
+    if live.seed != seed {
+        live.from = live.shown;
+        live.to = scheme_for(seed);
+        live.seed = seed;
+    }
+    let t = ui.animate_from(id("scheme", seed), 0.0, 1.0, Motion::EFFECTS_SLOW).clamp(0.0, 1.0);
+    if t >= 1.0 {
+        live.from = live.to;
+        live.shown = live.to;
+    } else {
+        live.shown = live.from.lerp(&live.to, t);
+    }
+    ui.pal = live.shown;
+    if live.shown.surface != BG {
+        let (w, h) = ui.size;
+        ui.p.fill_rect(Rect::new(0.0, 0.0, w, h), live.shown.surface);
+    }
+    LIVE.set(Some(live));
+}
+
+/// The scheme shown this frame.
+pub fn scheme() -> Palette {
+    LIVE.with(|l| {
+        let v = l.take();
+        let p = v.as_ref().map_or(DEFAULT, |v| v.shown);
+        l.set(v);
+        p
+    })
+}
+
+macro_rules! roles {
+    ($($name:ident),* $(,)?) => {
+        $(#[inline] pub fn $name() -> Color { scheme().$name })*
+    };
+}
+roles!(
+    primary,
+    on_primary,
+    primary_container,
+    on_primary_container,
+    secondary,
+    secondary_container,
+    on_secondary_container,
+    tertiary,
+    error,
+    error_container,
+    surface,
+    on_surface,
+    on_surface_variant,
+    surface_container_lowest,
+    surface_container_low,
+    surface_container,
+    surface_container_high,
+    surface_container_highest,
+    outline,
+    outline_variant,
+);
 
 /// `surface` at 80%: the ground of the gear control on posters.
 pub fn hud() -> Color {
-    SURFACE_DIM.fade(0.8)
+    surface().fade(0.8)
 }
 pub fn hud_hover() -> Color {
-    SURFACE_DIM.fade(0.95)
+    surface().fade(0.95)
 }
 /// White at 8%: the 1 px inner line on posters.
 pub fn edge() -> Color {
     Color::rgba(0xFFFFFF, 20)
 }
 
+/// The default scheme, for the kit's `UiState` before the first frame.
 pub fn palette() -> Palette {
-    Palette {
-        primary: PRIMARY,
-        on_primary: ON_PRIMARY,
-        primary_container: PRIMARY_CONTAINER,
-        on_primary_container: ON_PRIMARY_CONTAINER,
-        secondary: SECONDARY,
-        on_secondary: ON_SECONDARY,
-        secondary_container: SECONDARY_CONTAINER,
-        on_secondary_container: ON_SECONDARY_CONTAINER,
-        tertiary: TERTIARY,
-        on_tertiary: ON_TERTIARY,
-        tertiary_container: TERTIARY_CONTAINER,
-        on_tertiary_container: ON_TERTIARY_CONTAINER,
-        error: ERROR,
-        on_error: ON_ERROR,
-        error_container: ERROR_CONTAINER,
-        on_error_container: ON_ERROR_CONTAINER,
-        surface: SURFACE,
-        on_surface: ON_SURFACE,
-        on_surface_variant: ON_SURFACE_VARIANT,
-        surface_container_lowest: SURFACE_CONTAINER_LOWEST,
-        surface_container_low: SURFACE_CONTAINER_LOW,
-        surface_container: SURFACE_CONTAINER,
-        surface_container_high: SURFACE_CONTAINER_HIGH,
-        surface_container_highest: SURFACE_CONTAINER_HIGHEST,
-        outline: OUTLINE,
-        outline_variant: OUTLINE_VARIANT,
-        inverse_surface: INVERSE_SURFACE,
-        inverse_on_surface: INVERSE_ON_SURFACE,
-        inverse_primary: INVERSE_PRIMARY,
-        scrim: SCRIM,
-    }
+    DEFAULT
 }
 
 // ---- metrics -------------------------------------------------------------------------------
@@ -136,3 +201,24 @@ pub const SHOW_ALT_TITLE: Ty = ty::TITLE_MEDIUM;
 pub const SHOW_SYNOPSIS: Ty = ty::BODY_LARGE;
 pub const LABEL_MEDIUM: Ty = ty::LABEL_MEDIUM;
 pub const LABEL_LARGE: Ty = ty::LABEL_LARGE;
+/// The continue hero's title.
+pub const HERO_TITLE: Ty = Ty::new(Weight::Bold, 40.0, 48.0, 0.0);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_offered_seed_keeps_a_readable_scheme() {
+        for (name, seed) in SEEDS {
+            let s = scheme_for(seed);
+            let lum = |c: Color| {
+                let ch = |sh: u32| ((c.0 >> sh) & 0xFF) as f32 / 255.0;
+                0.2126 * ch(16) + 0.7152 * ch(8) + 0.0722 * ch(0)
+            };
+            assert!(lum(s.surface) < 0.12, "{name}: surface stays dark");
+            assert!(lum(s.on_surface) > 0.6, "{name}: text stays light");
+            assert!(lum(s.primary) > lum(s.on_primary) + 0.3, "{name}: on-primary contrasts");
+        }
+    }
+}

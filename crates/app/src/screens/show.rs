@@ -296,7 +296,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     let view = st.content;
     let shelf: Arc<Shelf> = st.shelf.clone();
     let Some(idx) = shelf.shows.iter().position(|s| s.key == key) else {
-        ui.text(view, "Looking through your folders\u{2026}", &BODY.s, TEXT_2, Align::Center);
+        ui.text(view, "Looking through your folders\u{2026}", &BODY.s, on_surface_variant(), Align::Center);
         return;
     };
     let show = &shelf.shows[idx];
@@ -367,7 +367,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     ui.vscroll(id("show-scroll", 0), view, &mut scroll, |ui, y0| draw(ui, st, out, &page, view, y0, &mut menu_anchor));
     st.show.scroll = scroll;
     if enter > 0.004 {
-        ui.p.fill_rect(view, SURFACE.fade(enter));
+        ui.p.fill_rect(view, surface().fade(enter));
     }
     ui.pal = base;
 
@@ -402,8 +402,8 @@ fn draw(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, view: 
     if let Some(img) = &pg.banner {
         let iw = img.w as f32 / st.scale;
         ui.p.draw_image(img, Rect::new((w - iw) / 2.0, y0, iw, BANNER_H), 0.0, 1.0, false);
-        ui.p.fill_rect(Rect::new(0.0, y0, w, BANNER_H), SURFACE.fade(0.35));
-        ui.p.fill_gradient_v(Rect::new(0.0, y0 + 40.0, w, BANNER_H - 40.0), SURFACE.fade(0.0), SURFACE);
+        ui.p.fill_rect(Rect::new(0.0, y0, w, BANNER_H), surface().fade(0.35));
+        ui.p.fill_gradient_v(Rect::new(0.0, y0 + 40.0, w, BANNER_H - 40.0), surface().fade(0.0), surface());
     }
     let accent = ui.pal;
     ui.pal = pg.base;
@@ -425,9 +425,9 @@ fn draw(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, view: 
     match &pg.poster {
         Some(img) => ui.p.draw_image(img, poster, COVER_RADIUS, if greyed { 0.45 } else { 1.0 }, greyed),
         None => {
-            ui.p.fill_rounded_rect(poster, COVER_RADIUS, SURFACE_CONTAINER);
+            ui.p.fill_rounded_rect(poster, COVER_RADIUS, surface_container());
             if media.is_none() {
-                ui.text_wrapped(Rect::new(poster.x + 14.0, poster.y + 14.0, CARD_W - 28.0, 0.0), 6, POSTER_NAME.lh, &show.title, &POSTER_NAME.s, TEXT);
+                ui.text_wrapped(Rect::new(poster.x + 14.0, poster.y + 14.0, CARD_W - 28.0, 0.0), 6, POSTER_NAME.lh, &show.title, &POSTER_NAME.s, on_surface());
             }
         }
     }
@@ -436,20 +436,20 @@ fn draw(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, view: 
     // title, facts and actions rise a little as the page comes in
     let ty = y0 + pg.lift;
     let text_w = (w - TEXT_X - GUTTER).max(100.0);
-    ui.text(Rect::new(TEXT_X, ty + 164.0, text_w, SHOW_TITLE.lh), &show.title, &SHOW_TITLE.s, TEXT, Align::Left);
+    ui.text(Rect::new(TEXT_X, ty + 164.0, text_w, SHOW_TITLE.lh), &show.title, &SHOW_TITLE.s, on_surface(), Align::Left);
     if let Some(alt) = alt_title(show) {
-        ui.text(Rect::new(TEXT_X, ty + 212.0, text_w, SHOW_ALT_TITLE.lh), &alt, &SHOW_ALT_TITLE.s, TEXT_3, Align::Left);
+        ui.text(Rect::new(TEXT_X, ty + 212.0, text_w, SHOW_ALT_TITLE.lh), &alt, &SHOW_ALT_TITLE.s, on_surface_variant(), Align::Left);
     }
     // the facts sit in one `surface-container-high` card, no separators
     let facts = facts(show);
     if !facts.is_empty() {
         let cols: Vec<f32> = facts.iter().map(|(label, value)| ui.measure(value, &LABEL_LARGE.s).max(ui.measure(label, &LABEL_MEDIUM.s))).collect();
         let cw = cols.iter().sum::<f32>() + 32.0 * (cols.len() - 1) as f32 + 40.0;
-        ui.p.fill_rounded_rect(Rect::new(TEXT_X, ty + 242.0, cw, 56.0), 20.0, SURFACE_CONTAINER_HIGH);
+        ui.p.fill_rounded_rect(Rect::new(TEXT_X, ty + 242.0, cw, 56.0), 20.0, surface_container_high());
         let mut x = TEXT_X + 20.0;
         for ((label, value), cw) in facts.iter().zip(&cols) {
-            ui.text(Rect::new(x, ty + 252.0, *cw, 16.0), label, &LABEL_MEDIUM.s, TEXT_3, Align::Left);
-            ui.text(Rect::new(x, ty + 268.0, *cw, 20.0), value, &LABEL_LARGE.s, TEXT, Align::Left);
+            ui.text(Rect::new(x, ty + 252.0, *cw, 16.0), label, &LABEL_MEDIUM.s, on_surface_variant(), Align::Left);
+            ui.text(Rect::new(x, ty + 268.0, *cw, 20.0), value, &LABEL_LARGE.s, on_surface(), Align::Left);
             x += cw + 32.0;
         }
     }
@@ -486,7 +486,7 @@ fn draw(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, view: 
                 }
                 *menu_anchor = Some(r);
                 ax = r.right() + 16.0;
-                ax += ui.text(Rect::new(ax, ay, text_w, 48.0), &text, &UI.s, TEXT_2, Align::Left) + 16.0;
+                ax += ui.text(Rect::new(ax, ay, text_w, 48.0), &text, &UI.s, on_surface_variant(), Align::Left) + 16.0;
             }
             Primary::LinkFolder => {
                 let items = [GroupButton::new("Link folder", ButtonVariant::Filled).icon(Icon::Link)];
@@ -500,7 +500,7 @@ fn draw(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, view: 
         }
     }
     if let Some(t) = watched_text(show) {
-        ui.text(Rect::new(ax, ay, (w - ax - GUTTER).max(0.0), 48.0), &t, &UI.s, TEXT_3, Align::Left);
+        ui.text(Rect::new(ax, ay, (w - ax - GUTTER).max(0.0), 48.0), &t, &UI.s, on_surface_variant(), Align::Left);
     }
 
     // synopsis
@@ -515,7 +515,7 @@ fn draw(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, view: 
         for (i, line) in lines.iter().take(shown).enumerate() {
             let cut = more && !st.show.synopsis_open && i + 1 == shown;
             let s = if cut { format!("{}\u{2026}", line.trim_end()) } else { line.clone() };
-            ui.text(Rect::new(TEXT_X, sy + i as f32 * SHOW_SYNOPSIS.lh, sw + 8.0, SHOW_SYNOPSIS.lh), &s, &SHOW_SYNOPSIS.s, TEXT_2, Align::Left);
+            ui.text(Rect::new(TEXT_X, sy + i as f32 * SHOW_SYNOPSIS.lh, sw + 8.0, SHOW_SYNOPSIS.lh), &s, &SHOW_SYNOPSIS.s, on_surface_variant(), Align::Left);
         }
         end = sy + shown as f32 * SHOW_SYNOPSIS.lh;
         if more {
@@ -540,7 +540,7 @@ fn episodes(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, vi
     let w = view.w;
     let Some(folder) = &show.folder else {
         if show.media.is_some() {
-            ui.text(Rect::new(GUTTER, y, w - 2.0 * GUTTER, 24.0), "No folder linked. Choose the folder this show is saved in.", &BODY.s, TEXT_2, Align::Left);
+            ui.text(Rect::new(GUTTER, y, w - 2.0 * GUTTER, 24.0), "No folder linked. Choose the folder this show is saved in.", &BODY.s, on_surface_variant(), Align::Left);
             let b = Button::new(id("episodes-link", 0), "Link folder").variant(ButtonVariant::Filled).size(ButtonSize::S);
             if b.show_at(ui, GUTTER, y + 40.0).clicked {
                 out.push(Action::OpenSheet(Sheet::ShowSettings(key.clone())));
@@ -555,7 +555,7 @@ fn episodes(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, vi
     let b = ui.tx.baseline_in(y, 40.0, &ROW_HEADING.s);
     let tw = ui.tx.draw(ui.p, "Episodes", GUTTER, b, &ROW_HEADING.s, ui.pal.primary);
     if !pg.provisional {
-        ui.tx.draw(ui.p, &rows.len().to_string(), GUTTER + tw + 10.0, b, &ROW_COUNT.s, TEXT_3);
+        ui.tx.draw(ui.p, &rows.len().to_string(), GUTTER + tw + 10.0, b, &ROW_COUNT.s, on_surface_variant());
     }
     let open = Button::new(id("open-folder", 0), "Open folder").icon(Icon::Folder).variant(ButtonVariant::Tonal).size(ButtonSize::S);
     let ow = open.width(ui);
@@ -568,15 +568,15 @@ fn episodes(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, vi
     let path = tidy_path(&folder.path);
     let pw = ui.measure(&path, &HINT.s).min(360.0).min((or.x - GUTTER - tw - 80.0).max(0.0));
     let pb = ui.tx.baseline_in(y, 40.0, &HINT.s);
-    ui.tx.draw_middle_ellipsis(ui.p, &path, or.x - 16.0 - pw, pb, pw, &HINT.s, TEXT_3);
+    ui.tx.draw_middle_ellipsis(ui.p, &path, or.x - 16.0 - pw, pb, pw, &HINT.s, on_surface_variant());
     y += 48.0;
 
     if pg.provisional {
-        ui.text(Rect::new(GUTTER, y + 16.0, w - 2.0 * GUTTER, 24.0), "Reading your folders\u{2026}", &BODY.s, TEXT_3, Align::Left);
+        ui.text(Rect::new(GUTTER, y + 16.0, w - 2.0 * GUTTER, 24.0), "Reading your folders\u{2026}", &BODY.s, on_surface_variant(), Align::Left);
         return y + 56.0;
     }
     if rows.is_empty() {
-        ui.text(Rect::new(GUTTER, y + 16.0, w - 2.0 * GUTTER, 24.0), "No video files in this folder yet.", &BODY.s, TEXT_2, Align::Left);
+        ui.text(Rect::new(GUTTER, y + 16.0, w - 2.0 * GUTTER, 24.0), "No video files in this folder yet.", &BODY.s, on_surface_variant(), Align::Left);
         y += 56.0;
     }
 
@@ -604,10 +604,10 @@ fn episodes(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, vi
                     // the last file of the last episode closes the list with round corners
                     let last = ri + 1 == count && i + 1 == ep.files.len();
                     let radii = if last { [4.0, 4.0, 16.0, 16.0] } else { [4.0; 4] };
-                    ui.p.fill_rounded_rect4(r, radii, SURFACE_CONTAINER_LOW);
-                    ui.state_layer4(&resp, r, radii, TEXT);
+                    ui.p.fill_rounded_rect4(r, radii, surface_container_low());
+                    ui.state_layer4(&resp, r, radii, on_surface());
                     ui.focus_ring_inset(rid, r, 4.0);
-                    file_cells(ui, f, Rect::new(r.x + 108.0, r.y, r.w - 108.0 - 16.0, r.h), TEXT_3);
+                    file_cells(ui, f, Rect::new(r.x + 108.0, r.y, r.w - 108.0 - 16.0, r.h), on_surface_variant());
                     if resp.hovered {
                         ui.set_cursor(Cursor::Pointer);
                     }
@@ -648,7 +648,7 @@ fn episodes(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, vi
 
 /// A file's name (middle ellipsis) and its size at the right.
 fn file_cells(ui: &mut Ui, f: &VideoFile, r: Rect, color: Color) {
-    ui.text(Rect::new(r.right() - 72.0, r.y, 72.0, r.h), &human_size(f.size), &LABEL_MEDIUM.s, TEXT_3, Align::Right);
+    ui.text(Rect::new(r.right() - 72.0, r.y, 72.0, r.h), &human_size(f.size), &LABEL_MEDIUM.s, on_surface_variant(), Align::Right);
     let b = ui.tx.baseline_in(r.y, r.h, &UI.s);
     ui.tx.draw_middle_ellipsis(ui.p, &f.file_name, r.x, b, (r.w - 72.0 - 12.0).max(0.0), &UI.s, color);
 }
@@ -669,19 +669,19 @@ fn episode_row(ui: &mut Ui, out: &mut Vec<Action>, pg: &Page, ep: &Episode, r: R
         if resp.hovered {
             ui.set_cursor(Cursor::Pointer);
         }
-        ui.state_layer4(&resp, r, radii, if up { pal.on_secondary_container } else { TEXT });
+        ui.state_layer4(&resp, r, radii, if up { pal.on_secondary_container } else { on_surface() });
         ui.focus_ring_inset(resp.id, r, radii[0]);
     }
     let a = if matches!(kind, RowKind::Watched | RowKind::Missing) { 0.6 } else { 1.0 };
-    let ink = if up { pal.on_secondary_container } else { TEXT };
-    let sub = if up { pal.on_secondary_container } else { TEXT_3 };
+    let ink = if up { pal.on_secondary_container } else { on_surface() };
+    let sub = if up { pal.on_secondary_container } else { on_surface_variant() };
 
     // number; a play icon under the pointer and on the next episode
     let num = Rect::new(r.x + 52.0, r.y, 40.0, r.h);
     if playable && (resp.hovered || up) {
         ui.icon(Rect::new(num.right() - 16.0, r.y, 16.0, r.h), Icon::Play, ink, false);
     } else {
-        ui.text(num, &n.to_string(), &CARD_TITLE.s, TEXT.fade(a), Align::Right);
+        ui.text(num, &n.to_string(), &CARD_TITLE.s, on_surface().fade(a), Align::Right);
     }
 
     // right side, from the edge inwards: size, files toggle, "Up next"
@@ -694,7 +694,7 @@ fn episode_row(ui: &mut Ui, out: &mut Vec<Action>, pg: &Page, ep: &Episode, r: R
         && let Some(t) = aired_label(show, n, tana_core::model::now())
     {
         // an aired episode without a file says when it aired, in the size column
-        ui.text(Rect::new(r.right() - 16.0 - 132.0, r.y, 132.0, r.h), &t, &LABEL_MEDIUM.s, TEXT_3.fade(a), Align::Right);
+        ui.text(Rect::new(r.right() - 16.0 - 132.0, r.y, 132.0, r.h), &t, &LABEL_MEDIUM.s, on_surface_variant().fade(a), Align::Right);
         right -= 60.0;
     }
     if ep.files.len() > 1 {
@@ -722,7 +722,7 @@ fn episode_row(ui: &mut Ui, out: &mut Vec<Action>, pg: &Page, ep: &Episode, r: R
             ui.tx.draw_middle_ellipsis(ui.p, &f.file_name, name.x, b, name.w, &UI.s, if up { ink } else { sub.fade(a) });
         }
         None => {
-            ui.text(name, "Not downloaded", &UI.s, TEXT_3.fade(a), Align::Left);
+            ui.text(name, "Not downloaded", &UI.s, on_surface_variant().fade(a), Align::Left);
         }
     }
 
