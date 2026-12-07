@@ -168,7 +168,7 @@ pub fn ensure_banner(agent: Option<&ureq::Agent>, media: &Media, dir: &Path) -> 
 fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     let tmp = path.with_extension("jpg.tmp");
     std::fs::write(&tmp, data).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("moving {}", path.display()))?;
+    crate::store::replace_file(&tmp, path).with_context(|| format!("moving {}", path.display()))?;
     Ok(())
 }
 

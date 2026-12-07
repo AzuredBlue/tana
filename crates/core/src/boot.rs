@@ -64,7 +64,7 @@ pub fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    crate::store::replace_file(&tmp, path)
 }
 
 /// Reads the boot file. One read and one parse; nothing else touches the disk.
