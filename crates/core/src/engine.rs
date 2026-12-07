@@ -33,7 +33,6 @@ const STARTUP_GAP: Duration = Duration::from_millis(60);
 /// Wait after a change before saving.
 const SAVE_DELAY: Duration = Duration::from_secs(1);
 const FULL_SYNC_EVERY: i64 = 24 * 3600;
-const FOCUS_STALE_SECS: i64 = 120;
 const MEDIA_REFRESH_EVERY: i64 = 3600;
 /// How long a walk of the search roots is reused: a download makes the watcher rescan every
 /// couple of seconds, and the walk can cover thousands of folders.
@@ -729,14 +728,6 @@ impl Engine {
                     self.search_dirs_cache = None;
                     self.start_watcher();
                     self.rescan_folders();
-                }
-                if focused
-                    && self.sync_retry.is_none()
-                    && self.has_user()
-                    && !self.status.unknown_user
-                    && now() - self.cache.list_synced_at > FOCUS_STALE_SECS
-                {
-                    self.sync_due = Some(now());
                 }
             }
             Command::SyncNow => {
@@ -1904,6 +1895,43 @@ mod tests {
         settle(&rx, &fake);
         assert_eq!(requests(&fake), first, "a relaunch and a refocus soon after");
         stop(handle, rx);
+    }
+
+    /// A launch or a return to the window syncs only once the sync interval (5 min) has passed
+    /// since the last sync, however long the window was closed or unfocused.
+    #[test]
+    fn a_launch_syncs_only_after_the_sync_interval() {
+        let tmp = TempDir::new();
+        let lib = tmp.0.join("lib");
+        std::fs::create_dir_all(lib.join(FRIEREN.0)).unwrap();
+        std::fs::write(lib.join(FRIEREN.0).join(FRIEREN.1), b"abc").unwrap();
+        let dirs = Dirs::under(&tmp.0);
+        let mut data = UserData::default();
+        data.settings.library_dirs = vec![lib.clone()];
+        data.settings.anilist_user = "me".into();
+        std::fs::create_dir_all(dirs.user_file.parent().unwrap()).unwrap();
+        store::save_user_to(&dirs.user_file, &data).unwrap();
+
+        let fake = frieren_fake();
+        let (handle, rx) = start_on(&dirs, &fake);
+        settle(&rx, &fake);
+        stop(handle, rx);
+        let first = requests(&fake);
+
+        let relaunch = |age: i64| {
+            let mut cache = store::load_cache_from(&dirs.cache_file);
+            cache.list_synced_at = now() - age;
+            store::save_cache_to(&dirs.cache_file, &cache).unwrap();
+            let (handle, rx) = start_on(&dirs, &fake);
+            settle(&rx, &fake);
+            handle.send(Command::SetFocused(true));
+            settle(&rx, &fake);
+            stop(handle, rx);
+            requests(&fake)
+        };
+        assert_eq!(relaunch(3 * 60), first, "3 min after a sync: no request");
+        let after = relaunch(5 * 60 + 10);
+        assert_eq!(after.list_full + after.list_light, first.list_full + first.list_light + 1, "past 5 min: one sync");
     }
 
     #[test]
