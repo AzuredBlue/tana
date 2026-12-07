@@ -53,6 +53,9 @@ fn fake_player(program: String) -> engine::Launcher {
     })
 }
 
+/// The longest exit waits for the engine to save.
+const SHUTDOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 #[derive(Default)]
 pub struct Link {
     handle: Option<EngineHandle>,
@@ -64,6 +67,16 @@ impl Link {
         match &self.handle {
             Some(h) => h.send(c),
             None => self.queued.push(c),
+        }
+    }
+
+    /// Stops the engine and waits (bounded) until it has saved. Call it on every exit path,
+    /// before the process ends: the save is otherwise delayed and never runs.
+    pub fn shutdown(&mut self) {
+        if let Some(h) = self.handle.take()
+            && !h.shutdown_and_join(SHUTDOWN_WAIT)
+        {
+            eprintln!("tana: the engine did not stop in time; leaving without waiting");
         }
     }
 

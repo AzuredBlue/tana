@@ -68,9 +68,15 @@ impl App for Tana {
                             cx.minimize();
                             self.st.exit_on_player_closed = true;
                         }
-                        AfterPlay::Close => cx.exit(),
+                        AfterPlay::Close => {
+                            self.st.link.shutdown();
+                            cx.exit();
+                        }
                     },
-                    EngineEvent::PlayerClosed if self.st.exit_on_player_closed => cx.exit(),
+                    EngineEvent::PlayerClosed if self.st.exit_on_player_closed => {
+                        self.st.link.shutdown();
+                        cx.exit();
+                    }
                     _ => {}
                 }
                 if self.st.on_engine(e) {
@@ -95,12 +101,17 @@ impl App for Tana {
                 self.st.set_scale(s);
                 cx.request_redraw();
             }
-            Event::CloseRequested => self.st.link.send(engine::Command::Shutdown),
+            Event::CloseRequested => self.st.link.shutdown(),
             Event::MouseDown { button: tana_kit::MouseButton::Back, .. } => {
                 action::apply(&mut self.st, cx, Action::Back);
                 cx.request_redraw();
             }
-            other => self.ui.event(cx, &other),
+            other => {
+                if let Event::Focus(f) = &other {
+                    self.st.link.send(engine::Command::SetFocused(*f));
+                }
+                self.ui.event(cx, &other);
+            }
         }
         self.flush_timer(cx);
     }

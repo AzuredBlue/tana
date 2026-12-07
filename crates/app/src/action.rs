@@ -139,7 +139,7 @@ fn apply_action(st: &mut AppState, cx: &mut Cx<Msg>, a: Action) {
             st.maximized = !st.maximized;
         }
         Action::Quit => {
-            st.link.send(Command::Shutdown);
+            st.link.shutdown();
             cx.exit();
         }
     }
