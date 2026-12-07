@@ -266,9 +266,16 @@ impl<A: App> Script<A> {
         if self.buf.len() != pw * ph {
             self.buf = vec![0; pw * ph];
         }
+        let trace = trace_frames();
+        let start = trace.then(Instant::now);
         let mut p = Painter::new(&mut self.buf, pw, ph, self.cx.scale);
         self.app.paint(&mut self.cx, &mut p);
-        self.frames += 1;
+        if let Some(start) = start {
+            self.frames += 1;
+            trace_frame(self.frames, Duration::ZERO, start.elapsed(), Duration::ZERO, 0, (pw, ph));
+        } else {
+            self.frames += 1;
+        }
         true
     }
 
@@ -673,6 +680,9 @@ impl<A: App> Script<A> {
             "mark" => {
                 self.settle(3);
                 self.mark = self.frames;
+                if trace_frames() {
+                    eprintln!("[mark] {}", self.frames);
+                }
             }
             "expect_frames" => {
                 let max = num(0).unwrap_or(0.0) as u64;

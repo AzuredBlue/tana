@@ -91,6 +91,46 @@ pub(crate) fn mul255(c: u32, f: u32) -> u32 {
     rb | ag
 }
 
+/// Fills a whole buffer. A frame starts with this: on x86-64 the pixels go out with streaming
+/// stores (SSE2, in the baseline), which skip reading every cache line first and leave the
+/// caches to the frame's own data; a full-window clear is 4 to 15 MB and was the largest single
+/// cost of a frame at large sizes.
+fn fill_stream(b: &mut [u32], c: u32) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        if b.len() >= 1 << 16 {
+            // SAFETY: SSE2 is part of x86-64; every store stays inside `b` (a head and a tail
+            // of plain stores bracket the aligned 64-byte blocks).
+            unsafe {
+                let p = b.as_mut_ptr();
+                let n = b.len();
+                let mut i = 0;
+                while i < n && (p.add(i) as usize) & 15 != 0 {
+                    *p.add(i) = c;
+                    i += 1;
+                }
+                let v = _mm_set1_epi32(c as i32);
+                while i + 16 <= n {
+                    let q = p.add(i) as *mut __m128i;
+                    _mm_stream_si128(q, v);
+                    _mm_stream_si128(q.add(1), v);
+                    _mm_stream_si128(q.add(2), v);
+                    _mm_stream_si128(q.add(3), v);
+                    i += 16;
+                }
+                while i < n {
+                    *p.add(i) = c;
+                    i += 1;
+                }
+                _mm_sfence();
+            }
+            return;
+        }
+    }
+    b.fill(c);
+}
+
 /// Source-over for premultiplied pixels.
 #[inline(always)]
 pub(crate) fn over(dst: u32, src: u32) -> u32 {
@@ -194,7 +234,7 @@ impl<'a> Painter<'a> {
     // ---- fills ----------------------------------------------------------------------------
 
     pub fn clear(&mut self, c: Color) {
-        self.buf.fill(c.0);
+        fill_stream(self.buf, c.0);
     }
 
     pub fn fill_rect(&mut self, r: Rect, c: Color) {

@@ -49,6 +49,23 @@ fn trace(what: &str) {
     }
 }
 
+/// `TANA_TRACE_FRAMES=1`: print one line per painted frame to stderr. One relaxed load when off.
+pub(crate) fn trace_frames() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("TANA_TRACE_FRAMES").is_some_and(|v| v == "1"))
+}
+
+/// One `[frames]` line: `acquire` is softbuffer's `buffer_mut` (it waits for the compositor to
+/// release a buffer), `paint` our software render, `present` the swap.
+pub(crate) fn trace_frame(frames: u64, acquire: Duration, paint: Duration, present: Duration, faults: u64, (w, h): (usize, usize)) {
+    eprintln!(
+        "[frames] {frames:6} acquire={:6.2} ms paint={:7.2} ms present={:7.2} ms faults={faults} {w}x{h}",
+        acquire.as_secs_f64() * 1000.0,
+        paint.as_secs_f64() * 1000.0,
+        present.as_secs_f64() * 1000.0
+    );
+}
+
 mod script;
 
 // ---- public types --------------------------------------------------------------------------
@@ -440,9 +457,26 @@ struct State<M: Send + 'static> {
     applied_cursor: Option<CursorIcon>,
     painted: (u32, u32),
     first_done: bool,
-    /// Address and byte length of the previous frame's buffer (the other softbuffer buffer).
+    /// Frames painted (the `TANA_TRACE_FRAMES` counter).
+    frames: u64,
+    /// Address and byte length of the last frame's buffer.
     prev_buf: Option<(usize, usize)>,
+    /// The other buffer's address and length.
+    other_buf: Option<(usize, usize)>,
+    last_frame: Instant,
+    /// An input event arrived: from now on frames keep their buffers (see `TOK_RELEASE`).
+    interacted: bool,
+    /// A `TOK_RELEASE` timer is in flight.
+    release_pending: bool,
+    /// The shm pages were dropped since the last frame.
+    released: bool,
 }
+
+/// Internal timer token (apps use small ones): drop the shm pages after this long without a frame.
+const TOK_RELEASE: u64 = u64::MAX;
+const RELEASE_AFTER: Duration = Duration::from_millis(1500);
+/// Largest buffer (bytes) whose pages are released when idle: 1920x1080 is 8.3 MB.
+const RELEASE_MAX_BUF: usize = 9 << 20;
 
 #[cfg(target_os = "linux")]
 fn release_pages((ptr, len): (usize, usize)) {
@@ -458,10 +492,6 @@ fn release_pages((ptr, len): (usize, usize)) {
 #[cfg(not(target_os = "linux"))]
 fn release_pages(_: (usize, usize)) {}
 
-/// Drops our page-table entries for the executable code of the binary and its libraries
-/// (read-only, executable, file-backed, private mappings: nothing in them is ever modified, so
-/// this loses no data). The pages stay in the page cache and come back as cheap minor faults
-/// for whatever code runs next, so an idle app only counts the code it keeps using.
 #[cfg(target_os = "linux")]
 fn release_code() {
     let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else { return };
@@ -480,6 +510,20 @@ fn release_code() {
 }
 #[cfg(not(target_os = "linux"))]
 fn release_code() {}
+
+/// Minor page faults of this thread so far (Linux; 0 elsewhere): `TANA_TRACE_FRAMES` prints the
+/// delta per frame, which is what the idle page-release tricks cost.
+fn minflt() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        // SAFETY: `ru` is a valid out pointer for the call.
+        unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut ru) };
+        ru.ru_minflt as u64
+    }
+    #[cfg(not(target_os = "linux"))]
+    0
+}
 
 struct Runner<A: App> {
     app: A,
@@ -593,11 +637,13 @@ impl<A: App> Runner<A> {
     }
 
     fn redraw(&mut self) {
-        // Code pages touched by the last frame are dropped before this one, so a burst of frames
-        // (an animation) never holds the code, the page tables of the two shm buffers and the
-        // buffers themselves at once. They fault back in as cheap minor faults (~0.1 ms per frame).
-        release_code();
         let Some(st) = self.st.as_mut() else { return };
+        if !st.interacted {
+            // Startup, before the first input: the code the previous frame touched is dropped
+            // before this one (a minor fault per page, about 0.7 ms), so the launch peak holds
+            // one frame's code, not all of startup's. Never once the user is interacting.
+            release_code();
+        }
         let size = st.cx.win().inner_size();
         let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
 
@@ -613,14 +659,19 @@ impl<A: App> Runner<A> {
         if first {
             trace("redraw requested");
         }
+        let timed = trace_frames();
+        let acq_start = timed.then(Instant::now);
+        let flt0 = if timed { minflt() } else { 0 };
         let Ok(mut buf) = st.surface.buffer_mut() else { return };
         if first {
             trace("buffer mapped");
         }
+        let paint_start = timed.then(Instant::now);
         {
             let mut p = Painter::new(&mut buf, size.width as usize, size.height as usize, st.cx.scale);
             self.app.paint(&mut st.cx, &mut p);
         }
+        let paint_done = timed.then(Instant::now);
         if first {
             trace("painted");
         }
@@ -629,18 +680,43 @@ impl<A: App> Runner<A> {
         // winit holds back every later redraw request (the UI freezes after the first frame).
         // softbuffer's own back-buffer release wait paces us instead.
         let cur = (buf.as_ptr() as usize, buf.len() * 4);
-        let _ = buf.present();
+        if let Err(e) = buf.present() {
+            // Once: a backend that cannot present would otherwise repeat this every frame.
+            static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!("tana-kit: presenting a frame failed: {e}");
+            }
+        }
+        if let (Some(acq), Some(start), Some(done)) = (acq_start, paint_start, paint_done) {
+            st.frames += 1;
+            let end = Instant::now();
+            trace_frame(st.frames, start - acq, done - start, end - done, minflt() - flt0, (size.width as usize, size.height as usize));
+        }
 
         // softbuffer keeps two shm buffers and we repaint every pixel each frame, so their
-        // contents are dead once presented. When going idle, drop our page-table entries for
-        // both (the compositor has its own mapping; the data stays in the shm object) so they
-        // don't count towards our RSS. They fault back in, zero cost, on the next paint.
-        let idle = !(st.cx.redraw || st.wheel.active);
-        release_pages(cur);
-        if let Some(prev) = st.prev_buf {
-            release_pages(prev);
+        // contents are dead once presented. Dropping our page-table entries for them saves
+        // their RSS, but then every frame faults them back in (about 1000 faults and 0.7 ms per
+        // 4 MB, measured), so it is done only once the app has been idle for a while
+        // (`TOK_RELEASE`), never between the frames of an animation or a hover.
+        if st.prev_buf != Some(cur) {
+            st.other_buf = st.prev_buf;
+            st.prev_buf = Some(cur);
         }
-        st.prev_buf = Some(cur);
+        if !st.interacted {
+            // Startup, before the first input: nobody can feel a refault, and this keeps the
+            // launch peak (two buffers plus the engine starting) low.
+            release_pages(cur);
+            if let Some(other) = st.other_buf {
+                release_pages(other);
+            }
+        }
+        st.last_frame = Instant::now();
+        st.released = false;
+        let idle = !(st.cx.redraw || st.wheel.active);
+        if idle && !st.release_pending {
+            st.release_pending = true;
+            st.cx.after(RELEASE_AFTER, TOK_RELEASE);
+        }
 
         if !st.first_done {
             st.first_done = true;
@@ -650,9 +726,6 @@ impl<A: App> Runner<A> {
                 println!("FIRST_FRAME_NS={ns}");
                 let _ = std::io::stdout().flush();
             }
-        }
-        if idle {
-            release_code();
         }
         if st.cx.redraw || st.wheel.active {
             st.cx.redraw = false;
@@ -686,13 +759,21 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
         };
         trace("window created");
         let window = Rc::new(window);
-        let Ok(ctx) = Context::new(window.clone()) else {
-            el.exit();
-            return;
+        let ctx = match Context::new(window.clone()) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("tana-kit: no display backend can present (softbuffer context): {e}");
+                el.exit();
+                return;
+            }
         };
-        let Ok(surface) = Surface::new(&ctx, window.clone()) else {
-            el.exit();
-            return;
+        let surface = match Surface::new(&ctx, window.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("tana-kit: no display backend can present (softbuffer surface): {e}");
+                el.exit();
+                return;
+            }
         };
         trace("surface ready");
         let scale = window.scale_factor() as f32;
@@ -727,12 +808,42 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
             applied_cursor: None,
             painted: (0, 0),
             first_done: false,
+            frames: 0,
             prev_buf: None,
+            other_buf: None,
+            last_frame: Instant::now(),
+            interacted: false,
+            release_pending: false,
+            released: false,
         });
         self.flush(el);
     }
 
     fn user_event(&mut self, el: &ActiveEventLoop, ev: UserEvent<A::Msg>) {
+        if let UserEvent::Timer(TOK_RELEASE) = ev {
+            if let Some(st) = self.st.as_mut() {
+                st.release_pending = false;
+                let since = st.last_frame.elapsed();
+                if since < RELEASE_AFTER {
+                    st.release_pending = true;
+                    st.cx.after(RELEASE_AFTER - since, TOK_RELEASE);
+                } else if !st.released {
+                    st.released = true;
+                    // Code that ran once (startup, a sync) stops counting; what the next frame
+                    // needs comes back as about ten minor faults.
+                    release_code();
+                    // Both softbuffer buffers: the last one drawn and the one before it. The
+                    // first frame after this faults one of them back in, 0.7 ms per 4 MB, so
+                    // only up to 1080p; bigger buffers stay resident rather than add a stall.
+                    for b in [st.prev_buf, st.other_buf].into_iter().flatten() {
+                        if b.1 <= RELEASE_MAX_BUF {
+                            release_pages(b);
+                        }
+                    }
+                }
+            }
+            return;
+        }
         self.dispatch(match ev {
             UserEvent::Msg(m) => Event::User(m),
             UserEvent::Timer(t) => Event::Timer(t),
@@ -744,6 +855,12 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, ev: WindowEvent) {
         let Some(st) = self.st.as_mut() else { return };
         let scale = st.cx.scale;
+        if matches!(
+            ev,
+            WindowEvent::CursorMoved { .. } | WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } | WindowEvent::KeyboardInput { .. }
+        ) {
+            st.interacted = true;
+        }
         match ev {
             WindowEvent::CloseRequested => {
                 self.dispatch(Event::CloseRequested);
@@ -979,6 +1096,14 @@ pub fn run<A: App>(app: A, opts: WindowOpts) {
     trace("event loop created");
     el.set_control_flow(ControlFlow::Wait);
     let proxy = Proxy { inner: ProxyInner::Loop(Arc::new(Mutex::new(el.create_proxy()))) };
+    // `TANA_WINDOW_SIZE=WxH` (logical px): frame measurements at other desktop sizes.
+    let mut opts = opts;
+    if let Some((w, h)) = std::env::var("TANA_WINDOW_SIZE").ok().and_then(|v| {
+        let (w, h) = v.split_once('x')?;
+        Some((w.parse::<f64>().ok()?, h.parse::<f64>().ok()?))
+    }) {
+        opts.size = (w, h);
+    }
     let mut r = Runner { app, opts, proxy, st: None };
     let _ = el.run_app(&mut r);
 }
