@@ -1328,7 +1328,11 @@ impl Ui<'_, '_> {
         let x = if left { anchor.x } else { anchor.right() - width }.clamp(8.0, (ww - width - 8.0).max(8.0));
         let panel = Rect::new(x, y, width, h);
         self.interact(id(key, 0xFFFE), panel);
-        // the group containers, top to bottom
+        // the group containers, top to bottom, on the menu's own darker container (what shows
+        // between groups, rather than whatever is under the menu)
+        if groups > 1 {
+            self.p.fill_rounded_rect(panel, shape::EXTRA_LARGE - 4.0, pal.surface_container_lowest.fade(a));
+        }
         let mut gy = y;
         let mut start = 0;
         for g in 0..groups {
