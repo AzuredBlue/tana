@@ -39,7 +39,8 @@ pub struct ParsedName {
 /// A bare "1-2" is left out on purpose, since "Ranma 1-2 (2024)" is a title.
 static RANGES: LazyLock<[Regex; 8]> = LazyLock::new(|| {
     [
-        r"(?i)\bS\d{1,2}E(\d{1,4})\s*-\s*E?(\d{1,4})\b",
+        // "S01E01-E12" and "S01E01-12", but not "S01E05 - 100 Years Later" (an episode title).
+        r"(?i)\bS\d{1,2}E(\d{1,4})(?:\s*-\s*E|-)(\d{1,4})\b",
         r"(?i)[\[(]\s*(?:EP?\s*)?(\d{1,4})\s*[-~]\s*(?:EP?\s*)?(\d{1,4})\s*[\])]",
         r"\b(\d{1,4})\s*~\s*(\d{1,4})\b",
         r"(?i)(?:^|\s)EP?(\d{1,4})-(?:EP?)?(\d{1,4})(?:\s|$)",
@@ -145,6 +146,16 @@ static DASH_EP: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\s-\s#?(\d{1,4})(?:v(\d))?(?:\s|$)").unwrap());
 static WORD_EP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:episode|episodio|ep|e)\s?\.?\s?(\d{1,4})(?:v(\d))?\b").unwrap()
+});
+/// "01 - The Beginning", "12. The Last Day": a file named by its number and the episode's title,
+/// with no show name. The number must be followed by a dash or a dot, so "86 Eighty Six" stays a
+/// title.
+static LEADING_EP: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(\d{1,3})(?:v(\d))?(?:\s+-\s+|\.\s+)\S").unwrap());
+/// "x264-GROUP", "BluRay-GROUP": the scene group that closes a dotted release name.
+static SCENE_GROUP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b([xh]\.?26[45]|hevc|avc|av1|web[ .-]?dl|webrip|blu[ .-]?ray|bdrip|remux|aac|flac|ddp?)-[a-z0-9]+\s*$")
+        .unwrap()
 });
 static BARE_NUM: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(\d{1,4})(?:v(\d))?\b").unwrap());
@@ -298,7 +309,8 @@ fn parse_stem(stem: &str, version: u32) -> ParsedName {
     // like episode numbers.
     let bare = BRACKETS.replace_all(stem, " ");
     let had_spaces = bare.trim().contains(' ') && !bare.contains('_');
-    let stem = TECH_DIGITS.replace_all(stem, " ");
+    let stem = SCENE_GROUP.replace(stem, "$1");
+    let stem = TECH_DIGITS.replace_all(&stem, " ");
     // "12.5": a recap between episodes. Kept as 12 so the title is read normally, then marked an
     // extra. "2.22" (a film's numbering) has two decimals and stays a title.
     let recap = DECIMAL_RECAP.is_match(&stem);
@@ -368,6 +380,10 @@ fn parse_stem(stem: &str, version: u32) -> ParsedName {
         parsed.episode = Some(value);
         parsed.version = version;
         title_end = Some(at);
+    } else if let Some(caps) = LEADING_EP.captures(spaced) {
+        parsed.episode = caps[1].parse().ok().filter(|&n| n > 0);
+        parsed.version = caps.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(1);
+        title_end = Some(0);
     } else {
         // A bare number: the last one that is not a resolution, codec, year, season or part of a
         // numbered title ("Steins;Gate 0", "Yamato 2199").
