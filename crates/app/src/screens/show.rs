@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use tana_core::engine::Command;
 use tana_core::library::{Episode, Shelf, Show, ShowKey};
-use tana_core::model::now;
+use crate::clock::now;
 use tana_core::scan::VideoFile;
 use tana_kit::ui::id;
 use tana_kit::{
@@ -482,8 +482,15 @@ fn draw(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, view: 
     // actions: a connected group, the main one filled with the show's primary
     let mut ax = TEXT_X;
     let ay = ty + 316.0;
-    if !pg.provisional {
-        match primary(show, now()) {
+    // Before the first scan the saved shelf still knows the next episode, so Play is there at
+    // once (it plays as soon as the folders are read); "up to date" needs the episode list.
+    let known = match primary(show, now()) {
+        p @ (Primary::Play(..) | Primary::LinkFolder) => Some(p),
+        p if !pg.provisional => Some(p),
+        _ => None,
+    };
+    if let Some(p) = known {
+        match p {
             Primary::Play(ep, movie) => {
                 let label = if movie { "Play movie".to_string() } else { format!("Play episode {ep}") };
                 let items = [
@@ -598,8 +605,17 @@ fn episodes(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, vi
     y += 48.0;
 
     if pg.provisional {
-        ui.text(Rect::new(GUTTER, y + 16.0, w - 2.0 * GUTTER, 24.0), "Reading your folders\u{2026}", &BODY.s, on_surface_variant(), Align::Left);
-        return y + 56.0;
+        // Placeholder rows where the episodes will be, about as many as the saved shelf
+        // expects, so the list fills in place instead of pushing the page about.
+        let expect = (show.progress + show.unwatched_downloaded).clamp(1, 12) as usize;
+        let rect = |i: usize| Rect::new(GUTTER, y + i as f32 * (ROW_H + ROW_GAP), w - 2.0 * GUTTER, ROW_H);
+        for i in 0..expect {
+            let r = rect(i);
+            if ui.visible(r) {
+                ui.p.fill_rounded_rect4(r, shape::connected(i, expect, 16.0, 4.0), surface_container_low());
+            }
+        }
+        return y + expect as f32 * (ROW_H + ROW_GAP);
     }
     if rows.is_empty() {
         ui.text(Rect::new(GUTTER, y + 16.0, w - 2.0 * GUTTER, 24.0), "No video files in this folder yet.", &BODY.s, on_surface_variant(), Align::Left);
@@ -717,7 +733,7 @@ fn episode_row(ui: &mut Ui, out: &mut Vec<Action>, pg: &Page, ep: &Episode, r: R
     }
     right -= 72.0 + 12.0;
     if ep.files.is_empty()
-        && let Some(t) = aired_label(show, n, tana_core::model::now())
+        && let Some(t) = aired_label(show, n, now())
     {
         // an aired episode without a file says when it aired, in the size column
         ui.text(Rect::new(r.right() - 16.0 - 132.0, r.y, 132.0, r.h), &t, &LABEL_MEDIUM.s, on_surface_variant().fade(a), Align::Right);
