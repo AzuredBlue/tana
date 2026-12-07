@@ -1,0 +1,26 @@
+# "Close tana" after playing: tana exits as soon as the player has started.
+engine on
+wait_for provisional false
+click 1118 24
+wait 1500
+move 1080 400
+wheelpx 1400
+wait 600
+# the "Close tana" switch
+click 1080 322
+# (the engine saves one second after the change)
+wait_real 1500
+expect_file $TANA_ROOT/config/user.json "after_play": "Close"
+key Escape
+wait 800
+expect sheet none
+expect_no_file $TANA_FAKE_OUT
+click 307 24
+click 122 262
+expect_route show:Dandadan
+wait 800
+# "Play episode 1"
+click 315 384
+expect_exit
+wait_real 800
+expect_file $TANA_FAKE_OUT Dandadan - 01

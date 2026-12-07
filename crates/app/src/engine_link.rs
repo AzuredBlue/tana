@@ -44,8 +44,8 @@ impl AniListApi for Offline {
     }
 }
 
-/// `TANA_FAKE_PLAYER=<program>`: Play runs `<program> <episode file>` (timed, like a real
-/// player) whatever player the settings choose.
+/// `TANA_FAKE_PLAYER=<program>`: Play runs `<program> <episode file>` whatever player the
+/// settings choose.
 fn fake_player(program: String) -> engine::Launcher {
     Arc::new(move |_, file| {
         let choice = PlayerChoice::Command { name: "Fake player".into(), program: program.clone(), args: vec!["{file}".into()] };

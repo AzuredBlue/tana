@@ -91,26 +91,10 @@ impl App for Tana {
                 cx.request_redraw();
             }
             Event::User(Msg::Engine(e)) => {
-                match &e {
-                    EngineEvent::Playing { timed } => match self.st.settings.after_play {
-                        AfterPlay::Stay => {}
-                        AfterPlay::Minimize => cx.minimize(),
-                        // The window stays in the kit, so a timed player minimises it and tana
-                        // leaves once the player closed and the engine counted the episode.
-                        AfterPlay::Close if *timed => {
-                            cx.minimize();
-                            self.st.exit_on_player_closed = true;
-                        }
-                        AfterPlay::Close => {
-                            self.st.link.shutdown();
-                            cx.exit();
-                        }
-                    },
-                    EngineEvent::PlayerClosed if self.st.exit_on_player_closed => {
-                        self.st.link.shutdown();
-                        cx.exit();
-                    }
-                    _ => {}
+                if matches!(e, EngineEvent::Playing) && self.st.settings.after_play == AfterPlay::Close {
+                    // The player runs on its own: nothing is left to wait for.
+                    self.st.link.shutdown();
+                    cx.exit();
                 }
                 if self.st.on_engine(e) {
                     cx.request_redraw();

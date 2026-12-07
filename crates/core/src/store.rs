@@ -164,6 +164,16 @@ mod tests {
     }
 
     #[test]
+    fn the_old_minimise_setting_loads_as_stay() {
+        let dir = TempDir::new();
+        let path = dir.0.join("user.json");
+        std::fs::write(&path, r#"{"settings":{"anilist_user":"me","after_play":"Minimize"}}"#).unwrap();
+        let settings = load_user_from(&path).settings;
+        assert_eq!(settings.anilist_user, "me");
+        assert_eq!(settings.after_play, crate::model::AfterPlay::Stay);
+    }
+
+    #[test]
     fn a_link_with_the_old_remembered_offset_still_loads() {
         let dir = TempDir::new();
         let path = dir.0.join("user.json");

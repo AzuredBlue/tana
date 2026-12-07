@@ -2,7 +2,6 @@
 
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
@@ -28,17 +27,13 @@ pub fn detect_players() -> Vec<DetectedPlayer> {
     players
 }
 
-/// Blocks until the player process exits and returns how long it was open.
-pub type Waiter = Box<dyn FnOnce() -> Duration + Send>;
-
-/// Opens `file` with the chosen player and returns the means to time it, or `None` when the
-/// launch cannot be timed (the system's opener handed the file to another process).
-pub fn launch(choice: &PlayerChoice, file: &Path) -> Result<Option<Waiter>> {
+/// Opens `file` with the chosen player. The player runs on its own: nothing waits for it.
+pub fn launch(choice: &PlayerChoice, file: &Path) -> Result<()> {
     match choice {
         PlayerChoice::SystemDefault => launch_default(file),
         PlayerChoice::Command { name, program, args } => {
             let cmd = build_command(name, program, args, file)?;
-            spawn_timed(cmd).map(Some).with_context(|| format!("Could not start {name}"))
+            spawn_detached(cmd).with_context(|| format!("Could not start {name}"))
         }
     }
 }
@@ -67,65 +62,25 @@ fn build_command(name: &str, program: &str, args: &[String], file: &Path) -> Res
     Ok(cmd)
 }
 
-/// The system's default program, run as a process of our own so it can be timed.
+/// The system's default program for the file.
 #[cfg(windows)]
-fn launch_default(file: &Path) -> Result<Option<Waiter>> {
-    use std::os::windows::process::CommandExt;
-
-    // `start /wait` returns when the program the file is associated with exits.
-    let Some(args) = cmd_start_args(&file.to_string_lossy()) else {
-        // A name cmd.exe would mangle (`%`): open it untimed instead.
-        open_with_default(file)?;
-        return Ok(None);
-    };
-    let mut cmd = Command::new("cmd");
-    cmd.raw_arg(args);
-    spawn_timed(cmd).map(Some).context("Could not open the file with the system's default program")
+fn launch_default(file: &Path) -> Result<()> {
+    open_with_default(file)
 }
 
-/// The arguments for `cmd`: `/c start "" /wait "<file>"`, with the path in quotes so spaces,
-/// brackets, `&`, `^` and parentheses stay literal. `None` for a path that quotes cannot protect:
-/// `%` is expanded by cmd even inside quotes, and `"` cannot be quoted.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn cmd_start_args(file: &str) -> Option<String> {
-    if file.contains(['%', '"', '\r', '\n']) {
-        return None;
-    }
-    Some(format!("/c start \"\" /wait \"{file}\""))
-}
-
-/// The default handler's `Exec` is resolved and run directly; when that fails, `xdg-open` runs
-/// and the launch is not timed.
+/// The default handler's `Exec` is resolved and run directly (no `xdg-open` script in between);
+/// when that fails, `xdg-open` runs.
 #[cfg(not(windows))]
-fn launch_default(file: &Path) -> Result<Option<Waiter>> {
+fn launch_default(file: &Path) -> Result<()> {
     #[cfg(unix)]
     if let Some(entry) = default_handler(file) {
-        let launched = build_command(&entry.name, &entry.program, &entry.args, file)
-            .and_then(|cmd| spawn_timed(cmd).map_err(Into::into));
+        let launched = build_command(&entry.name, &entry.program, &entry.args, file).and_then(spawn_detached);
         match launched {
-            Ok(waiter) => return Ok(Some(waiter)),
+            Ok(()) => return Ok(()),
             Err(e) => log::warn!("default player {} did not start: {e:#}", entry.name),
         }
     }
-    open_with_default(file)?;
-    Ok(None)
-}
-
-/// Starts the command with no console or input and hands back its waiter.
-fn spawn_timed(mut cmd: Command) -> std::io::Result<Waiter> {
-    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW: no console flashes up for `cmd` or a console player.
-        cmd.creation_flags(0x0800_0000);
-    }
-    let mut child = cmd.spawn()?;
-    let started = Instant::now();
-    Ok(Box::new(move || {
-        let _ = child.wait();
-        started.elapsed()
-    }))
+    open_with_default(file)
 }
 
 /// Opens `file` with whatever the system uses for it: `xdg-open` on Linux, the shell's `open`
@@ -148,6 +103,8 @@ pub fn open_with_default(file: &Path) -> Result<()> {
     spawn_detached(cmd).context("Could not open the file with the system's default program")
 }
 
+/// Starts the command with no console or input, independent of tana: it keeps running when
+/// tana exits.
 fn spawn_detached(mut cmd: Command) -> Result<()> {
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     #[cfg(windows)]
@@ -514,16 +471,6 @@ fn detect_platform() -> Vec<DetectedPlayer> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn cmd_start_quotes_tricky_names() {
-        let file = r"C:\Anime\Ao Ashi S2\[SubsPlease] Ao Ashi S2 - 01 (1080p) [6DCF3E95].mkv";
-        assert_eq!(cmd_start_args(file).unwrap(), format!("/c start \"\" /wait \"{file}\""));
-        let amp = r"C:\Anime\Tom & Jerry ^ (2024)\Tom & Jerry - 01.mkv";
-        assert!(cmd_start_args(amp).unwrap().ends_with(&format!("/wait \"{amp}\"")));
-        assert_eq!(cmd_start_args(r"C:\Anime\100%\a.mkv"), None);
-        assert_eq!(cmd_start_args("C:\\a\"b.mkv"), None);
-    }
-
     const MPV: &str = "[Desktop Entry]
 Type=Application
 Name=mpv Media Player
@@ -656,11 +603,15 @@ MimeType=video/x-matroska;
         let choice = PlayerChoice::Command {
             name: "sh".into(),
             program: "sh".into(),
-            args: vec!["-c".into(), "printf %s \"$1\" > \"$0\"".into(), out.to_string_lossy().into_owned()],
+            // Written aside and renamed, so a half-written file is never read.
+            args: vec!["-c".into(), "printf %s \"$1\" > \"$0.part\" && mv \"$0.part\" \"$0\"".into(), out.to_string_lossy().into_owned()],
         };
         // `$0` is the out path; the file is appended after it as `$1`.
-        let waiter = launch(&choice, Path::new("/x/ep 1.mkv")).unwrap().expect("a command is timed");
-        waiter();
+        launch(&choice, Path::new("/x/ep 1.mkv")).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !out.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         let text = std::fs::read_to_string(&out).unwrap_or_default();
         let _ = std::fs::remove_file(&out);
         assert_eq!(text, "/x/ep 1.mkv");
@@ -668,15 +619,15 @@ MimeType=video/x-matroska;
 
     #[cfg(unix)]
     #[test]
-    fn the_waiter_measures_how_long_the_player_stayed_open() {
+    fn launch_does_not_wait_for_the_player() {
         let choice = PlayerChoice::Command {
             name: "sh".into(),
             program: "sh".into(),
-            args: vec!["-c".into(), "sleep 0.4".into()],
+            args: vec!["-c".into(), "sleep 2".into()],
         };
-        let waiter = launch(&choice, Path::new("/x/ep 1.mkv")).unwrap().unwrap();
-        let open = waiter();
-        assert!(open >= Duration::from_millis(400) && open < Duration::from_secs(5), "{open:?}");
+        let t = std::time::Instant::now();
+        launch(&choice, Path::new("/x/ep 1.mkv")).unwrap();
+        assert!(t.elapsed() < std::time::Duration::from_secs(1), "{:?}", t.elapsed());
     }
 
     #[test]

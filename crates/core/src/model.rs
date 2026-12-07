@@ -127,13 +127,14 @@ pub enum TitleLanguage {
     Romaji,
 }
 
-/// What tana's window does once an episode has launched.
+/// What tana does once an episode has launched.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum AfterPlay {
+    /// The window stays as it is. (`Minimize`, an option that no longer exists, reads as this.)
     #[default]
+    #[serde(alias = "Minimize")]
     Stay,
-    Minimize,
-    /// The window goes away; tana exits once a timed player has closed.
+    /// tana exits as soon as the player has started.
     Close,
 }
 

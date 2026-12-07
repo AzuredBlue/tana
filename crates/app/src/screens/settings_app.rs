@@ -36,15 +36,6 @@ pub fn commit_user(st: &mut AppState) {
     }
 }
 
-/// After playing as two switches: at most one is on.
-pub fn after_play_with(current: AfterPlay, which: AfterPlay, on: bool) -> AfterPlay {
-    match (which, on) {
-        (w, true) => w,
-        (w, false) if current == w => AfterPlay::Stay,
-        _ => current,
-    }
-}
-
 #[inline(never)]
 pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     let body = sheet_frame(ui, st, out, "Settings");
@@ -173,19 +164,16 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         y = forms::manual_path(ui, st, out, &Target::Program, x, y, w, true);
         y += 20.0;
 
-        // ---- after playing: two switches, at most one on
+        // ---- after playing: one switch
         y = forms::section(ui, x, y, w, "After playing", None);
-        for (n, (label, which)) in [("Minimise tana", AfterPlay::Minimize), ("Close tana", AfterPlay::Close)].into_iter().enumerate() {
-            let on = settings.after_play == which;
-            let r = ui.list_item(Rect::new(x, y, w, ROW_H), ListItem::new(id("sa-after", n as u32), label).trailing(Trailing::Switch(on)).connected(n, 2));
-            if r.row.clicked {
-                let mut s = settings.clone();
-                s.after_play = after_play_with(settings.after_play, which, !on);
-                out.push(Action::SetSettings(Box::new(s)));
-            }
-            y += ROW_H + ROW_GAP;
+        let on = settings.after_play == AfterPlay::Close;
+        let r = ui.list_item(Rect::new(x, y, w, ROW_H), ListItem::new(id("sa-after", 0), "Close tana").trailing(Trailing::Switch(on)).connected(0, 1));
+        if r.row.clicked {
+            let mut s = settings.clone();
+            s.after_play = if on { AfterPlay::Stay } else { AfterPlay::Close };
+            out.push(Action::SetSettings(Box::new(s)));
         }
-        y += 28.0;
+        y += ROW_H + ROW_GAP + 28.0;
 
         // ---- titles
         y = forms::section(ui, x, y, w, "Titles", None);
@@ -362,16 +350,6 @@ fn pending_user_from(field: &TextField, settings: &Settings) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn after_play_switches_are_exclusive() {
-        use AfterPlay::*;
-        assert_eq!(after_play_with(Stay, Minimize, true), Minimize);
-        assert_eq!(after_play_with(Minimize, Close, true), Close);
-        assert_eq!(after_play_with(Close, Close, false), Stay);
-        // turning off the one that is not on changes nothing
-        assert_eq!(after_play_with(Close, Minimize, false), Close);
-    }
 
     #[test]
     fn a_new_name_is_pending_only_when_different_and_not_empty() {

@@ -140,7 +140,6 @@ pub struct AppState {
     /// Bumped on every route change: keys the page transitions.
     pub route_gen: u32,
     pub pending_play: Option<(ShowKey, u32)>,
-    pub exit_on_player_closed: bool,
     /// Paths "opened" in a scripted run (the system opener is not started there).
     pub opened: Vec<PathBuf>,
     pub link: Link,
@@ -194,7 +193,6 @@ impl AppState {
             flight: None,
             route_gen: 0,
             pending_play: None,
-            exit_on_player_closed: false,
             opened: Vec::new(),
             link: Link::default(),
             force_hover: std::env::var("TANA_HOVER").ok().and_then(|v| v.parse().ok()),
@@ -442,7 +440,7 @@ impl AppState {
                 self.rebuild();
                 self.check_onboarding();
             }
-            Event::Playing { .. } | Event::PlayerClosed => {}
+            Event::Playing => {}
         }
         redraw
     }
