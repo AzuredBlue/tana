@@ -134,9 +134,26 @@ static NOISE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 static EXTRA: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(nc(?:op|ed)\d*|op\d*|ed\d*|opening|ending|pv\d*|preview|trailer|teaser|menu\d*|cm\d*|sp\d*|special|ova|oad|recap)\b")
+    Regex::new(r"(?i)\b(nc(?:op|ed)\d*|op\d*|ed\d*|creditless|pv\d*|preview|trailer|teaser|menu\d*|cm\d*|sp\d*|special|oad|recap)\b")
         .unwrap()
 });
+static PROMO_OR_MENU: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:\b(?:nc(?:op|ed)\d*|pv\d*|preview\d*|trailer\d*|teaser\d*|menu\d*|cm\d*|op\d+|ed\d+|creditless)\b|(?:^|[\s._-])(?:op|ed)\b)",
+    )
+    .unwrap()
+});
+
+/// Whether a file name explicitly marks itself as an opening, ending, promo, trailer or menu
+/// (and therefore cannot be the main feature of a single-feature folder).
+pub fn is_promo_or_menu(name: &str) -> bool {
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
+    let stripped = BRACKETS.replace_all(stem, " ");
+    PROMO_OR_MENU.is_match(&stripped)
+}
 static ORDINAL_END: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b\d{1,2}(?:st|nd|rd|th)\s*$").unwrap());
 static SEASON_IN_TITLE:LazyLock<Regex> = LazyLock::new(|| {
@@ -492,5 +509,15 @@ mod tests {
         assert!(parse_file_name("[Group] Title - NCOP1 [1080p].mkv").extra);
         assert!(parse_file_name("[Group] Title NCED.mkv").extra);
         assert!(!parse_file_name("[SubsPlease] Title - 05 (1080p).mkv").extra);
+
+        let ova_ep = parse_file_name("[Group] Slime OVA - 01 [1080p].mkv");
+        assert!(!ova_ep.extra);
+        assert_eq!(ova_ep.episode, Some(1));
+
+        assert!(!parse_file_name("Re:Zero - Memory Snow OVA.mkv").extra);
+        assert!(!parse_file_name("Happy Ending.mkv").extra);
+        let happy_ep = parse_file_name("Happy Ending - 05.mkv");
+        assert!(!happy_ep.extra);
+        assert_eq!(happy_ep.episode, Some(5));
     }
 }

@@ -690,15 +690,26 @@ fn make_show(
         .unwrap_or_default();
     let offset = link.and_then(|l| l.offset).unwrap_or_else(|| auto_offset(&numbered, media));
 
-    // A film or one-episode special has no number in its file name: its only feature file is
-    // episode 1, whatever the name seems to say.
-    let feature = folder.filter(|_| media.is_some_and(Media::is_single_feature)).and_then(|f| {
-        let mut direct = f.files.iter().filter(|v| !v.in_subfolder && !v.parsed.extra);
+    // A film, one-episode entry, or unmatched single-feature folder has its lone video file as
+    // episode 1, unless that file is explicitly an OP/ED/PV/trailer/menu.
+    let lone_feature = folder.and_then(|f| {
+        let mut direct = f
+            .files
+            .iter()
+            .filter(|v| !v.in_subfolder && !crate::parse::is_promo_or_menu(&v.file_name));
         match (direct.next(), direct.next()) {
-            (Some(only), None) => Some(only.path.as_path()),
+            (Some(only), None) => Some(only),
             _ => None,
         }
     });
+    let feature = lone_feature
+        .filter(|only| {
+            media.is_some_and(Media::is_single_feature)
+                || (media.is_none()
+                    && only.parsed.episode.is_none()
+                    && only.parsed.range.is_none())
+        })
+        .map(|only| only.path.as_path());
 
     let mut by_number: BTreeMap<u32, Vec<VideoFile>> = BTreeMap::new();
     let mut extras = Vec::new();
@@ -1167,6 +1178,58 @@ mod tests {
         let show = &build_shelf(&[f], &cache, &user, 1).shows[0];
         assert_eq!(show.next_episode, Some(1));
         assert_eq!(show.extras.len(), 1);
+    }
+
+    #[test]
+    fn ova_series_and_single_ova_or_unmatched_film_play() {
+        // 1. OVA series episodes ("Slime OVA - 01") are episodes, not extras.
+        let ova_series = folder(
+            "Slime OVA",
+            &[("[Group] Slime OVA - 01 [1080p].mkv", 1), ("[Group] Slime OVA - 02 [1080p].mkv", 2)],
+        );
+        let mut m_ova = media(100, "Tensei shitara Slime Datta Ken OVA", None);
+        m_ova.format = Some("OVA".into());
+        m_ova.episodes = Some(5);
+        let cache = cache_with(vec![m_ova], vec![]);
+        let mut user = UserData::default();
+        user.links.insert(link_key(&ova_series.path), FolderLink { media_id: Some(100), ..Default::default() });
+        let show = &build_shelf(&[ova_series], &cache, &user, 1).shows[0];
+        assert_eq!(show.episodes.len(), 2);
+        assert_eq!(show.next_episode, Some(1));
+        assert!(show.extras.is_empty());
+
+        // 2. Single-episode OVA ("Re:Zero - Memory Snow OVA.mkv") and film ("Happy Ending.mkv")
+        //    play as episode 1 even alongside promo/menu files.
+        let memory_snow = folder(
+            "ReZero Memory Snow",
+            &[("Re:Zero - Memory Snow OVA.mkv", 1), ("Re:Zero - Memory Snow PV.mkv", 2)],
+        );
+        let mut m_snow = media(101, "Re:Zero: Memory Snow", None);
+        m_snow.format = Some("OVA".into());
+        m_snow.episodes = Some(1);
+        let happy = folder("Happy Ending", &[("Happy Ending.mkv", 1), ("Happy Ending - Menu.mkv", 2)]);
+        let mut m_happy = media(102, "Happy Ending", None);
+        m_happy.format = Some("MOVIE".into());
+        let cache2 = cache_with(vec![m_snow, m_happy], vec![]);
+        let mut user2 = UserData::default();
+        user2.links.insert(link_key(&memory_snow.path), FolderLink { media_id: Some(101), ..Default::default() });
+        user2.links.insert(link_key(&happy.path), FolderLink { media_id: Some(102), ..Default::default() });
+        let shelf2 = build_shelf(&[memory_snow, happy], &cache2, &user2, 1);
+        for show in &shelf2.shows {
+            assert_eq!(show.next_episode, Some(1), "{}", show.title);
+            assert_eq!(show.extras.len(), 1, "{}", show.title);
+        }
+
+        // 3. Unmatched movie folder with no list entry and no episode number plays its feature.
+        let unmatched_movie = folder("Your Name (2016)", &[("Your Name (2016).mkv", 1)]);
+        let unmatched_promo_only = folder("Trailer Only", &[("Trailer Only - NCOP1.mkv", 1)]);
+        let shelf3 = build_shelf(&[unmatched_movie, unmatched_promo_only], &Cache::default(), &UserData::default(), 1);
+        let movie_show = shelf3.shows.iter().find(|s| s.title == "Your Name (2016)").unwrap();
+        assert_eq!(movie_show.next_episode, Some(1));
+        assert!(movie_show.extras.is_empty());
+        let promo_show = shelf3.shows.iter().find(|s| s.title == "Trailer Only").unwrap();
+        assert_eq!(promo_show.next_episode, None);
+        assert_eq!(promo_show.extras.len(), 1);
     }
 
     #[test]
