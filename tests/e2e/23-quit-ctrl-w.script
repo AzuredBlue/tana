@@ -1,0 +1,5 @@
+# Ctrl+W quits, even with the filter focused.
+key /
+type dan
+key w ctrl
+expect_exit

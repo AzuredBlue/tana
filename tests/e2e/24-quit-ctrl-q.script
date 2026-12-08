@@ -1,0 +1,5 @@
+# Ctrl+Q quits, even with a sheet open.
+key , ctrl
+expect sheet settings
+key q ctrl
+expect_exit

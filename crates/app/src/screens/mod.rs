@@ -127,6 +127,10 @@ fn global_keys(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     if ui.key(Key::Char(','), true, false) && st.route != Route::Onboarding && st.sheet.is_none() {
         out.push(Action::OpenSheet(Sheet::AppSettings));
     }
+    // One window, so closing it quits.
+    if ui.key(Key::Char('w'), true, false) || ui.key(Key::Char('q'), true, false) {
+        out.push(Action::Quit);
+    }
 }
 
 /// Bottom-left, newest on top, 3 at most.
