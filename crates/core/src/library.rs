@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::matcher::{CONFIDENT, IMPLAUSIBLE_PENALTY, TitleKey, best_match, best_match_with, is_season_only, score_media, title_key};
+use crate::matcher::{CONFIDENT, IMPLAUSIBLE_PENALTY, TitleKey, best_match, best_match_with, is_season_only, media_titles, score_media, title_key};
 use crate::model::{Cache, FolderLink, ListEntry, ListStatus, LocalProgress, Media, Settings, UserData};
 use crate::scan::{CandidateDir, FolderScan, VideoFile, dir_key};
 
@@ -28,17 +28,71 @@ fn key_for(path: &str, windows: bool) -> String {
 // Matching
 // ---------------------------------------------------------------------------------------------
 
+/// A folder named twice, once outside and once inside parentheses ("Kono Subarashii Sekai ni
+/// Shukufuku o! (Konosuba God's Blessing on This Wonderful World!) (Season 3)"): each title on its
+/// own. Empty unless a parenthesis holds a title (two words or more), not a tag, a year or a season.
+fn parenthesised_names(name: &str) -> Vec<String> {
+    let (mut outside, mut inside, mut depth) = (String::new(), Vec::new(), 0usize);
+    for c in name.chars() {
+        match c {
+            '(' => {
+                depth += 1;
+                if depth == 1 {
+                    inside.push(String::new());
+                    outside.push(' ');
+                    continue;
+                }
+            }
+            ')' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        match (depth, inside.last_mut()) {
+            (0, _) => outside.push(c),
+            (_, Some(inner)) => inner.push(c),
+            _ => {}
+        }
+    }
+    let titles: Vec<String> = inside
+        .into_iter()
+        .filter(|inner| {
+            let key = title_key(inner);
+            !is_season_only(inner) && key.base.split_whitespace().count() >= 2 && key.base.chars().any(char::is_alphabetic)
+        })
+        .collect();
+    if titles.is_empty() {
+        return titles;
+    }
+    let mut names = vec![outside];
+    names.extend(titles);
+    names
+}
+
 /// The names a folder goes by: its own, then the titles of its first one or two episodes.
 /// A file title that names no season or year takes the folder's ("Frieren Season 2" holding
 /// "Sousou no Frieren - 01" is season 2, not season 1).
 pub fn folder_name_keys(folder: &FolderScan) -> Vec<TitleKey> {
     let folder_key = title_key(&folder.name);
     let (season, part, year) = (folder_key.season, folder_key.part, folder_key.year);
-    let mut keys = vec![folder_key];
+    let mut keys = vec![folder_key.clone()];
+    for name in parenthesised_names(&folder.name) {
+        let mut key = title_key(&name);
+        key.season = key.season.or(season);
+        key.part = key.part.or(part);
+        key.year = key.year.or(year);
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
     let from_files = folder
         .files
         .iter()
-        .filter(|f| !f.in_subfolder && !f.parsed.extra && !f.parsed.title.is_empty())
+        // Season 0 files carry the show's name, not the OVA's.
+        .filter(|f| !f.in_subfolder && !f.parsed.extra && f.parsed.season != Some(0) && !f.parsed.title.is_empty())
         .take(2);
     for file in from_files {
         let mut key = title_key(&file.parsed.title);
@@ -108,7 +162,8 @@ pub fn match_locally(scans: &[FolderScan], cache: &Cache, user: &mut UserData) {
         let numbers = episode_numbers(scan);
         let plausible = |m: &Media| episodes_fit(&numbers, m);
         let from_list = best_match_with(&names, list_media.iter().copied(), CONFIDENT, plausible)
-            .map(|(m, score)| (m.id, score));
+            .map(|(m, score)| (m.id, score))
+            .or_else(|| sequel_by_subtitle(&names, &list_media, plausible).map(|id| (id, CONFIDENT + 0.01)));
         // Judged by the list alone: an earlier link (an old config, an older matcher) is no evidence.
         // An earlier automatic link is scored like a candidate, so a better one replaces it at
         // the next scan (no request: the list is already in the cache).
@@ -168,6 +223,35 @@ pub fn match_locally(scans: &[FolderScan], cache: &Cache, user: &mut UserData) {
             }
         }
     }
+}
+
+/// A later season that AniList names with a subtitle instead of a number ("Clannad S02" is
+/// "CLANNAD: After Story"): the one list entry whose title starts with the folder's name and
+/// names no season of its own. Only for a folder that names a season after the first, and only
+/// when a single entry (not a film, and one the folder's episodes can fit) qualifies.
+fn sequel_by_subtitle(
+    names: &[TitleKey],
+    list_media: &[&Media],
+    plausible: impl Fn(&Media) -> bool,
+) -> Option<i32> {
+    let disk = names.iter().find(|k| k.season.is_some_and(|s| s >= 2))?;
+    let prefix = format!("{} ", disk.base);
+    // The first season, which the folder's plain name is, must be on the list as well: a title
+    // that merely extends the name ("Grand Blue Dreaming" for "Grand Blue") is that season itself.
+    let named = |m: &Media| media_titles(m).into_iter().any(|t| title_key(t).base == disk.base);
+    let first_season = list_media.iter().filter(|m| named(m)).filter_map(|m| m.season_year.or(m.start_year)).min()?;
+    let mut found = list_media.iter().filter(|m| {
+        !m.is_single_feature()
+            && !named(m)
+            && m.season_year.or(m.start_year) > Some(first_season)
+            && plausible(m)
+            && media_titles(m).into_iter().any(|t| {
+                let k = title_key(t);
+                k.season.is_none() && k.part.is_none() && k.base.starts_with(&prefix)
+            })
+    });
+    let first = found.next()?;
+    found.next().is_none().then_some(first.id)
 }
 
 /// Search roots to walk for list shows that have no folder in `library_dirs`.
@@ -2149,6 +2233,57 @@ mod tests {
         );
         assert_eq!(titles_in(&shelf, ShelfSection::UpNext), ["Blue Box Season 2"]);
         assert_eq!(titles_in(&shelf, ShelfSection::UpToDate), ["Aoashi 2nd Season"]);
+    }
+
+    /// Prints what the scan and the list-only matcher make of a real library, one line per
+    /// folder, with no network: `TANA_TEST_LIBRARY=<dir> TANA_TEST_CACHE=<cache.json>
+    /// TANA_TEST_USER=<list owner> cargo test -p tana-core -- --ignored --nocapture
+    /// library_dump`. (Not named `real_`, so the `real_` runs do not need these variables.)
+    #[test]
+    #[ignore]
+    fn library_dump() {
+        let var = |name: &str| std::env::var_os(name).unwrap_or_else(|| panic!("set {name}"));
+        let root = PathBuf::from(var("TANA_TEST_LIBRARY"));
+        let cache = crate::store::load_cache_from(Path::new(&var("TANA_TEST_CACHE")));
+        let mut user = user_with_list(var("TANA_TEST_USER").to_str().unwrap());
+        let scans = crate::scan::scan_library(&[root.clone()]);
+        match_locally(&scans, &cache, &mut user);
+        let shelf = build_shelf(&scans, &cache, &user, 0);
+        for show in shelf.shows.iter().filter(|s| s.folder.is_some()) {
+            let folder = show.folder.as_ref().unwrap();
+            let rel = folder.path.strip_prefix(&root).unwrap_or(&folder.path).display();
+            let id = match &show.key {
+                ShowKey::Media(id) => id.to_string(),
+                ShowKey::Folder(_) => "-".into(),
+            };
+            let have: Vec<u32> =
+                show.episodes.iter().filter(|e| !e.files.is_empty()).map(|e| e.number).collect();
+            println!(
+                "{rel}\t{id}\t{}\toffset {}\tfiles {}\textras {}\teps {:?}..{:?} ({} on disk)\ttotal {:?}",
+                show.title,
+                show.offset,
+                folder.files.len(),
+                show.extras.len(),
+                have.first(),
+                have.last(),
+                have.len(),
+                show.total_episodes,
+            );
+            if id == "-" {
+                // What the folder came closest to, to see why it was not taken.
+                let names = folder_name_keys(folder);
+                let mut near: Vec<(f64, &Media)> = cache
+                    .list
+                    .iter()
+                    .filter_map(|e| cache.media.get(&e.media_id))
+                    .map(|m| (score_media(&names, m), m))
+                    .collect();
+                near.sort_by(|a, b| b.0.total_cmp(&a.0));
+                for (score, m) in near.iter().take(3) {
+                    println!("    near {score:.2} {} {} ({:?} eps)", m.id, m.title_romaji, m.episodes);
+                }
+            }
+        }
     }
 
     /// Shelf order against goanime's, on real data, with no network.

@@ -335,3 +335,90 @@ fn a_film_folder_with_credits_and_menus_plays_the_feature() {
     assert_eq!(episodes, [(1, 1)]);
     assert_eq!(extras, 3);
 }
+
+/// Folders from a real library that used to stay unmatched, against titles as AniList spells them.
+#[test]
+fn release_tags_and_alternate_names_do_not_hide_the_title() {
+    let fire_force = vec![
+        media(105, "Enen no Shouboutai", Some("Fire Force"), None, 2019, 24),
+        media(106, "Enen no Shouboutai: Ni no Shou", Some("Fire Force Season 2"), None, 2020, 24),
+        with_synonyms(media(107, "Enen no Shouboutai: San no Shou", Some("Fire Force Season 3"), None, 2025, 12), &["Enen no Shouboutai 3rd Season"]),
+        with_synonyms(media(108, "Enen no Shouboutai: San no Shou Part 2", Some("Fire Force Season 3 Part 2"), None, 2026, 13), &["Enen no Shouboutai 3rd Season Part 2"]),
+    ];
+    let konosuba = vec![
+        media(110, "Kono Subarashii Sekai ni Shukufuku wo!", Some("KONOSUBA -God's blessing on this wonderful world!"), None, 2016, 10),
+        media(111, "Kono Subarashii Sekai ni Shukufuku wo! 3", Some("KONOSUBA -God's blessing on this wonderful world! 3"), None, 2024, 11),
+    ];
+    let uma = vec![
+        media(120, "Uma Musume: Pretty Derby", Some("Umamusume: Pretty Derby"), None, 2018, 13),
+        {
+            let mut m = media(121, "Uma Musume: BNW no Chikai", None, None, 2018, 3);
+            m.format = Some("OVA".into());
+            m
+        },
+        movie(122, "Uma Musume: Pretty Derby - ROAD TO THE TOP Movie", "Uma Musume: Pretty Derby - ROAD TO THE TOP Movie", 2024),
+    ];
+    let kizumonogatari = vec![
+        media(130, "Bakemonogatari", Some("Bakemonogatari"), None, 2009, 15),
+        movie(131, "Kizumonogatari I: Tekketsu-hen", "Kizumonogatari Part 1: Tekketsu", 2016),
+        movie(132, "Kizumonogatari II: Nekketsu-hen", "Kizumonogatari Part 2: Nekketsu", 2016),
+        movie(133, "Kizumonogatari III: Reiketsu-hen", "Kizumonogatari Part 3: Reiketsu", 2017),
+    ];
+    let nekomonogatari = vec![
+        media(140, "Nekomonogatari (Kuro)", Some("Nekomonogatari Black"), None, 2012, 4),
+        media(141, "Bakemonogatari", Some("Bakemonogatari"), None, 2009, 15),
+        media(142, "Monogatari Series: Second Season", Some("Monogatari Series Second Season"), None, 2013, 26),
+    ];
+    let clannad = vec![
+        media(150, "CLANNAD", Some("Clannad"), None, 2007, 23),
+        media(151, "CLANNAD: After Story", Some("Clannad: After Story"), None, 2008, 24),
+        movie(152, "CLANNAD", "Clannad: The Motion Picture", 2007),
+    ];
+    let sing = vec![movie(160, "Ai no Utagoe wo Kikasete", "Sing a Bit of Harmony", 2021)];
+    let bebop = vec![media(170, "Cowboy Bebop", Some("Cowboy Bebop"), None, 1998, 26)];
+    let grand_blue = vec![media(180, "Grand Blue", Some("Grand Blue Dreaming"), None, 2018, 12)];
+    let blue_lock = vec![{
+        let mut m = media(190, "Blue Lock", Some("BLUE LOCK"), None, 2022, 24);
+        m.synonyms = vec!["BLUE LOCK ขังดวลแข้ง".into()];
+        m
+    }];
+
+    let ep: &'static [&'static str] = &["Show - 01.mkv", "Show - 02.mkv"];
+    #[rustfmt::skip]
+    let rows = vec![
+        // "10 bits DD" and "Dual Audio" are release tags, not words of the title.
+        row("Fire Force S01 1080p Dual Audio BDRip 10 bits DD x265-EMBER", &[], fire_force.clone(), Some(105)),
+        row("Fire Force S02 1080p Dual Audio BDRip 10 bits DD x265-EMBER", &[], fire_force.clone(), Some(106)),
+        row("Enen no Shouboutai S03 1080p WEBRip DD+ x265-EMBER", &["[EMBER] Enen no Shouboutai S3 - 01.mkv", "[EMBER] Enen no Shouboutai S3 - 02.mkv"], fire_force.clone(), Some(107)),
+        // "pt.2" is a part, and tells the two halves of the season apart.
+        row("[Judas] Enen no Shouboutai (Fire Force) (Season 03 pt.2) [1080p][HEVC x265 10bit][Dual-Audio][Multi-Subs]v2", &[], fire_force, Some(108)),
+        // The folder names the title twice; the sequel is numbered in AniList's title.
+        row("[Judas] Kono Subarashii Sekai ni Shukufuku o! (Konosuba God`s Blessing on This Wonderful World!) (Season 3) [1080p][HEVC x265 10bit][Dual-Audio][Multi-Subs]", &[], konosuba, Some(111)),
+        // A franchise name in front of an OVA's own title.
+        row("[Okay-Subs] Uma Musume Pretty Derby - BNW no Chikai (BD 1080p)", &[], uma.clone(), Some(121)),
+        row("[Okay-Subs] Uma Musume Pretty Derby S1 (BD 1080p)", ep, uma.clone(), Some(120)),
+        row("[Okay-Subs] Uma Musume Pretty Derby - Road to the Top! (2024) (BD 1080p) [28B885B4]", &[], uma, Some(122)),
+        // Films split in parts name the part; AniList adds a subtitle.
+        row("[MTBB] Kizumonogatari Part I [1AA860BA]", &[], kizumonogatari.clone(), Some(131)),
+        row("[MTBB] Kizumonogatari Part II [6370AE37]", &[], kizumonogatari.clone(), Some(132)),
+        row("[MTBB] Kizumonogatari Part III [F4F480CC]", &[], kizumonogatari, Some(133)),
+        row("Nekomonogatari (Black)", &["[MTBB] Nekomonogatari (Black) - 01v2 [9AD4CBD1].mkv"], nekomonogatari, Some(140)),
+        row("Sing.a.Bit.of.Harmony.Movie.1080p.Dual.Audio.BDRip.10.bits.DD.x265-EMBER", &[], sing, Some(160)),
+        row("[YakuboEncodes] Cowboy Bebop - 01 ~ 26 + Movie [BD 1080p 10bit][x265 HEVC][Dual Audio 5.1]", &["[YakuboEncodes] Cowboy Bebop - 01 [BD 1080p 10bit][x265 HEVC][Dual Audio 5.1].mkv"], bebop, Some(170)),
+        // A later season AniList names with a subtitle.
+        row("Clannad.2007.S02.1080p.BluRay.Opus2.0.H.265-ChucksMux", &["Clannad.2007.S02E01.1080p.BluRay.Opus2.0.H.265-ChucksMux.mkv", "Clannad.2007.S02E24.1080p.BluRay.Opus2.0.H.264-ChucksMux.mkv", "Clannad.Episode.49.OVA2.Another.World.Kyou.Chapter.1080p.BluRay.Opus2.0.H.265-ChucksMux.mkv"], clannad.clone(), Some(151)),
+        row("Clannad.2007.S01.1080p.BluRay.Opus2.0.H.265-ChucksMux", &["Clannad.2007.S01E01.1080p.BluRay.Opus2.0.H.265-ChucksMux.mkv", "Clannad.2007.S01E02.1080p.BluRay.Opus2.0.H.265-ChucksMux.mkv"], clannad, Some(150)),
+        // ... but a season whose first season is the entry with the longer title is not found that way.
+        row("Grand Blue Season 3", ep, grand_blue, None),
+        row("[Trix] Blue Lock S02 - WEB AV1", &["[Trix] Blue Lock S02E01 v2 (WEB 1080p AV1 E-AC3) [6242D362].mkv"], blue_lock, None),
+    ];
+    let mut failures = 0;
+    for r in &rows {
+        let got = link_of(&folder(r.folder, r.files), &r.list);
+        if got != r.expect {
+            failures += 1;
+            println!("FAILURE {:?}: expected {:?}, got {got:?}", r.folder, r.expect);
+        }
+    }
+    assert_eq!(failures, 0);
+}

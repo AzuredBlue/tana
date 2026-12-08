@@ -71,7 +71,11 @@ impl FolderScan {
 
 fn is_hidden(name: &str) -> bool {
     // The recycle bin and volume folders sit at the top of a drive that is used as a search root.
-    name.starts_with('.') || name == "$RECYCLE.BIN" || name.eq_ignore_ascii_case("System Volume Information")
+    name.starts_with('.')
+        || name == "$RECYCLE.BIN"
+        || name.eq_ignore_ascii_case("System Volume Information")
+        // What the user set aside to throw away is not part of the library.
+        || name.eq_ignore_ascii_case("To Delete")
 }
 
 fn name_of(path: &Path) -> String {
@@ -139,7 +143,22 @@ fn sort_files(files: &mut [VideoFile]) {
     });
 }
 
+/// A folder whose only numbered files are season 0 ("S00E01") holds an OVA or a special on its own:
+/// those files are its episodes, not extras of some other show.
+fn promote_specials(files: &mut [VideoFile]) {
+    let has_episodes = files.iter().any(|f| !f.in_subfolder && !f.parsed.extra && f.parsed.episode.is_some());
+    if has_episodes {
+        return;
+    }
+    for file in files.iter_mut().filter(|f| !f.in_subfolder && f.parsed.special.is_some()) {
+        file.parsed.episode = file.parsed.special.take();
+        file.parsed.extra = false;
+        file.parsed.version = file.parsed.version.max(1);
+    }
+}
+
 fn make_scan(path: PathBuf, name: String, mut files: Vec<VideoFile>) -> FolderScan {
+    promote_specials(&mut files);
     sort_files(&mut files);
     let modified = files.iter().map(|f| f.modified).max().unwrap_or(0);
     FolderScan { path, name, files, modified, category: String::new() }
@@ -316,21 +335,35 @@ fn should_split_films(dir: &Path, direct: &[VideoFile], depth: usize) -> bool {
         && subdirs(dir).iter().any(|s| dir_has_show_videos(s, depth + 1))
 }
 
+/// "01 - Bakemonogatari" as "Bakemonogatari": a leading number of up to three digits and a dash
+/// or dot, followed by a space.
+fn strip_ordinal(name: &str) -> Option<&str> {
+    let rest = name.trim_start_matches(|c: char| c.is_ascii_digit());
+    let digits = name.len() - rest.len();
+    if !(1..=3).contains(&digits) {
+        return None;
+    }
+    let rest = rest.trim_start().strip_prefix(['-', '.'])?;
+    let title = rest.strip_prefix(' ')?.trim();
+    (!title.is_empty()).then_some(title)
+}
+
 fn scan_dir(dir: &Path, name: String, depth: usize, out: &mut Vec<FolderScan>) {
     let mut files = Vec::new();
     collect_videos(dir, false, 0, false, &mut files);
     if files.is_empty() {
         // A pack or a category: its subfolders are the shows.
         if depth < MAX_NEST {
-            for sub in subdirs(dir) {
-                // "Specials/" and "Extras/" beside "Season 1/" and "Season 2/" are no shows.
-                if is_extras_subdir(&sub) {
-                    continue;
-                }
+            let subs: Vec<PathBuf> = subdirs(dir).into_iter().filter(|s| !is_extras_subdir(s)).collect();
+            // "01 - Bakemonogatari", "02 - Kizumonogatari": a pack that numbers its parts. The
+            // number orders them and is no part of the title.
+            let numbered = subs.len() >= 2 && subs.iter().all(|s| strip_ordinal(&name_of(s)).is_some());
+            for sub in subs {
                 // A show is named by its own folder ("Kaiju No. 8"), never by the category or
                 // section folders above it (those are `FolderScan::category`). Only a bare
                 // "Season 2" folder needs its parent to say which show it is.
                 let own = name_of(&sub);
+                let own = if numbered { strip_ordinal(&own).unwrap_or(&own).to_string() } else { own };
                 let display = if crate::matcher::is_season_only(&own) { format!("{} / {own}", name_of(dir)) } else { own };
                 scan_dir(&sub, display, depth + 1, out);
             }
@@ -861,5 +894,54 @@ mod tests {
         assert_eq!(scans3[0].files.len(), 2);
         assert_eq!(scans3[0].files.iter().filter(|f| f.in_subfolder).count(), 1);
         assert_eq!(scans3[0].files.iter().filter(|f| !f.in_subfolder).count(), 1);
+    }
+
+    #[test]
+    fn a_pack_that_numbers_its_parts_names_them_without_the_number() {
+        let dir = TempDir::new();
+        let pack = dir.0.join("[MTBB] Monogatari Series (BD 1080p)");
+        touch(&pack.join("04 - Nekomonogatari (Black)/[MTBB] Nekomonogatari (Black) - 01v2 [9AD4CBD1].mkv"), 1);
+        touch(&pack.join("13 - Owarimonogatari S1/[MTBB] Owarimonogatari S1 - 01 [03068297].mkv"), 1);
+        touch(&pack.join("hueg5ujz8qc51.png"), 1);
+        let names: Vec<_> = scan_library(&[dir.0.clone()]).into_iter().map(|s| s.name).collect();
+        assert_eq!(names, ["Nekomonogatari (Black)", "Owarimonogatari S1"]);
+        assert_eq!(strip_ordinal("01 - Bakemonogatari"), Some("Bakemonogatari"));
+        assert_eq!(strip_ordinal("86 - Eighty Six"), Some("Eighty Six"));
+        assert_eq!(strip_ordinal("86 Eighty Six"), None);
+        assert_eq!(strip_ordinal("2001-A Space Odyssey"), None);
+        // One numbered folder among others is not a numbered pack.
+        let lone = dir.0.join("Lone");
+        touch(&lone.join("01 - Part/[G] Lone - 01.mkv"), 1);
+        touch(&lone.join("Sequel/[G] Lone Sequel - 01.mkv"), 1);
+        let names: Vec<_> = scan_folder(&lone, None).into_iter().map(|s| s.name).collect();
+        assert_eq!(names, ["01 - Part", "Sequel"]);
+    }
+
+    #[test]
+    fn a_folder_of_season_zero_files_holds_their_episodes() {
+        let dir = TempDir::new();
+        let ova = dir.0.join("[Okay-Subs] Uma Musume Pretty Derby - BNW no Chikai (BD 1080p)");
+        for n in 1..=3 {
+            touch(&ova.join(format!("[Okay-Subs] Uma Musume Pretty Derby - S00E0{n} (BD 1080p) [276A20D2].mkv")), 1);
+        }
+        let scans = scan_library(&[dir.0.clone()]);
+        let eps: Vec<_> = scans[0].files.iter().map(|f| (f.parsed.episode, f.parsed.extra)).collect();
+        assert_eq!(eps, [(Some(1), false), (Some(2), false), (Some(3), false)]);
+
+        // Beside the show's own episodes they stay extras.
+        let show = dir.0.join("Show");
+        touch(&show.join("Show - S01E01.mkv"), 1);
+        touch(&show.join("Show - S00E01.mkv"), 1);
+        let scan = &scan_folder(&show, None)[0];
+        assert_eq!(scan.files.iter().filter(|f| f.parsed.extra).count(), 1);
+    }
+
+    #[test]
+    fn the_to_delete_folder_is_not_a_show() {
+        let dir = TempDir::new();
+        touch(&dir.0.join("To Delete/Eva30thanim-subbed.mkv"), 1);
+        touch(&dir.0.join("Nichijou/Nichijou - 01.mkv"), 1);
+        let names: Vec<_> = scan_library(&[dir.0.clone()]).into_iter().map(|s| s.name).collect();
+        assert_eq!(names, ["Nichijou"]);
     }
 }

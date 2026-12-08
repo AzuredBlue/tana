@@ -33,6 +33,10 @@ pub struct ParsedName {
     /// The file names a span of episodes ("01-12", "S01E01-E12", "(01~24)"). A span of more than
     /// two is not one episode (`episode` is `None`); a double episode ("01-02") keeps the first.
     pub range: Option<(u32, u32)>,
+    /// The number of a season-0 file ("S00E02"): an extra beside a show's episodes, but the
+    /// episode itself in a folder that holds nothing else (an OVA released as "S00E01..03").
+    #[serde(default)]
+    pub special: Option<u32>,
 }
 
 /// Episode ranges, as in kisetsu's batch detection: groups 1 and 2 are the first and last number.
@@ -71,7 +75,7 @@ static REPACK: LazyLock<Regex> =
 static TECH_DIGITS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?ix)\b(?:
-            (?:ddp?|dd\+|eac3|ac3|aac|flac|opus|truehd|lpcm|pcm|dts(?:-hd)?(?:\s*ma)?)\s*\d\.\d
+            (?:ddp?|dd\+|eac3|ac3|aac|flac|opus|truehd|lpcm|pcm|dts(?:-hd)?(?:\s*ma)?|audio)\s*\d\.\d
           | [xh]\.?26[45]
           | \d+(?:\.\d+)?\s?fps
           | \d{1,2}\s?-?bits?
@@ -163,8 +167,8 @@ static NOISE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?ix)\b(
             \d{3,4}p | \d{3,4}x\d{3,4} | [xh]\.?26[45] | hevc | avc | av1 | 10\s?bits? | 8\s?bits? |
-            web(?:[ .-]?dl|[ .-]?rip)? | bd(?:rip)? | blu[ .-]?ray | dvd(?:rip)? | hdtv | remux |
-            aac(?:\d\.\d)? | ddp?\s?\d\.\d | ddp | flac | opus | ac3 | eac3 | dts | dual(?:[ .-]audio)? | multi[ .-]?subs? | msubs |
+            web(?:[\s.-]?dl|[\s.-]?rip)? | bd(?:rip)? | blu[\s.-]?ray | dvd(?:rip)? | hdtv | remux |
+            aac(?:\d\.\d)? | ddp?\s?\d\.\d | ddp | flac | opus | ac3 | eac3 | dts | dual(?:[\s.-]audio)? | multi[\s.-]?subs? | msubs |
             nf | amzn | cr | dsnp | hidive | adn | jpn | eng | uncensored | uncut | batch | complete
         )\b",
     )
@@ -200,7 +204,7 @@ static SEASON_IN_TITLE: LazyLock<Regex> = LazyLock::new(|| {
         r"(?ix)
         \b(?:s|season\s?|temporada\s?|staffel\s?)(\d{1,2})\b
       | \b(\d{1,2})(?:st|nd|rd|th)\s*(?:[-–&+]|and|to)\s*(\d{1,2})(?:st|nd|rd|th)\s+(?:season|stage|part|cour)s?\b
-      | \b(?:part|cour)\s*(\d{1,2})\b
+      | \b(?:part|cour|pt\.?)\s*(\d{1,2})\b
       | \b(\d{1,2})(?:st|nd|rd|th)\s+(?:season|stage|part|cour)\b
       | \b(ii|iii|iv|v|vi)[\s\-]*$",
     )
@@ -209,6 +213,10 @@ static SEASON_IN_TITLE: LazyLock<Regex> = LazyLock::new(|| {
 /// A year in parentheses, which marks a film title and is kept there.
 static PAREN_YEAR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\(\s*(?:19|20)\d{2}\s*\)").unwrap());
+/// A number followed by "OVA" ("Episode 24 OVA Another World", "- 03 OAD").
+static OVA_AFTER_NUMBER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\s*(?:-\s*)?(?:episode|episodio|ep|e)?\s?\.?\s?#?\d{1,4}(?:v\d)?\s+(?:ova|oad)\d?\b").unwrap()
+});
 /// "OVA", "OAD", "ONA": a kind of release, not part of the show's name.
 static OVA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:ova|oad|ona)\b").unwrap());
 
@@ -313,7 +321,8 @@ fn parse_stem(stem: &str, version: u32) -> ParsedName {
     let stem = TECH_DIGITS.replace_all(&stem, " ");
     // "12.5": a recap between episodes. Kept as 12 so the title is read normally, then marked an
     // extra. "2.22" (a film's numbering) has two decimals and stays a title.
-    let recap = DECIMAL_RECAP.is_match(&stem);
+    // Tags in brackets hold decimals too ("[Dual Audio 5.1]"): only the name itself counts.
+    let recap = DECIMAL_RECAP.is_match(&BRACKETS.replace_all(&stem, " "));
     let stem = DECIMAL_RECAP
         .replace_all(&stem, |caps: &regex_lite::Captures| caps[1].to_string())
         .into_owned();
@@ -457,12 +466,19 @@ fn parse_stem(stem: &str, version: u32) -> ParsedName {
         .split(|c: char| c.is_whitespace() || c == '-')
         .rfind(|w| !w.is_empty())
         .unwrap_or("");
+    // "Clannad Episode 24 OVA Another World": an OVA numbered on from the series is no episode of it.
+    let ova_numbered = parsed.episode.is_some()
+        && title_end.is_some_and(|end| OVA_AFTER_NUMBER.is_match(&spaced[end..]));
     let named_extra = !SXXEYY.is_match(spaced) && EXTRA.is_match(last_word) && head.trim() != last_word;
     if named_extra
+        || ova_numbered
         || (parsed.episode.is_none() && EXTRA.is_match(spaced))
         || recap
         || parsed.season == Some(0)
     {
+        if parsed.season == Some(0) {
+            parsed.special = parsed.episode;
+        }
         parsed.extra = true;
         parsed.episode = None;
     }
@@ -779,6 +795,36 @@ mod tests {
             }
         }
         assert!(seen > 0);
+    }
+
+    #[test]
+    fn audio_layouts_in_tags_are_no_recaps() {
+        // "5.1" in the tags read as a decimal recap number and made every episode an extra.
+        let p = parse_file_name("[YakuboEncodes] Cowboy Bebop - 01 [BD 1080p 10bit][x265 HEVC][Dual Audio 5.1].mkv");
+        assert_eq!((p.title.as_str(), p.episode, p.extra), ("Cowboy Bebop", Some(1), false));
+        let p = parse_file_name("Cowboy Bebop - 12 Dual Audio 5.1.mkv");
+        assert_eq!((p.episode, p.extra), (Some(12), false));
+    }
+
+    #[test]
+    fn season_zero_keeps_its_number_for_folders_of_specials() {
+        let p = parse_file_name("[Okay-Subs] Uma Musume Pretty Derby - S00E02 (BD 1080p) [875DA935].mkv");
+        assert!(p.extra);
+        assert_eq!((p.episode, p.special), (None, Some(2)));
+    }
+
+    #[test]
+    fn an_ova_numbered_on_from_the_series_is_an_extra() {
+        let p = parse_file_name("Clannad.Episode.24.OVA.Another.World.Tomoyo.Chapter.1080p.BluRay.Opus2.0.H.265-ChucksMux.mkv");
+        assert!(p.extra && p.episode.is_none());
+        let p = parse_file_name("Clannad.2007.S01E23.1080p.BluRay.Opus2.0.H.265-ChucksMux.mkv");
+        assert_eq!(p.episode, Some(23));
+    }
+
+    #[test]
+    fn pt_is_a_part() {
+        let p = parse_file_name("[Judas] Fire Force (Season 03 pt.2) - 13.mkv");
+        assert_eq!(p.episode, Some(13));
     }
 
     #[test]

@@ -33,12 +33,13 @@ static RELEASE_NOISE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?ix)
         \b(?:ddp?|dd|eac3|ac3|aac|flac|opus|dts(?:-hd)?(?:\s*ma)?)\s*\d\.\d\b
+      | \b\d{1,2}[\s.]?bits?[\s.]+ddp?\b
       | \b(?:
             \d{3,4}p | 4k | \d{3,4}x\d{3,4} | [xh]\.?26[45] | hevc | avc | av1 |
             hi10p? | 10\s?bits? | 8\s?bits? |
-            web(?:[ .-]?dl|[ .-]?rip)? | bd(?:rip)? | blu[ .-]?ray | uhd | dvd(?:rip)? | hdtv | remux |
+            web(?:[\s.-]?dl|[\s.-]?rip)? | bd(?:rip)? | blu[\s.-]?ray | uhd | dvd(?:rip)? | hdtv | remux |
             aac | ddp | flac | opus | ac3 | eac3 | dts(?:-hd)? | truehd | lpcm |
-            dual(?:[ .-]audio)? | multi[ .-]?subs? | msubs | uncensored | uncut | batch | complete |
+            dual[\s.-]audio | dual | multi[\s.-]?subs? | msubs | uncensored | uncut | batch | complete |
             repack\d* | proper\d* | nf | amzn | dsnp | hidive | adn | cr | jpn
         )\b",
     )
@@ -56,8 +57,10 @@ static BATCH_SPAN: LazyLock<Regex> = LazyLock::new(|| {
 static EMPTY_PARENS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\(\s*\)").unwrap());
 static YEAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\((\d{4})\)|\b((?:19|20)\d{2})\b").unwrap());
 static PART: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:part|cour)\s*(\d{1,2})\b|\b(\d{1,2})(?:st|nd|rd|th)\s+(?:part|cour)\b")
-        .unwrap()
+    Regex::new(
+        r"(?i)\b(?:part|cour|pt\.?)\s*(\d{1,2})\b|\b(\d{1,2})(?:st|nd|rd|th)\s+(?:part|cour)\b|\bpart\s+(i{1,3}|iv|v|vi)\b",
+    )
+    .unwrap()
 });
 static SEASON: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -90,6 +93,14 @@ fn roman(s: &str) -> Option<u32> {
         "vi" => 6,
         _ => return None,
     })
+}
+
+/// "I" to "VI" after "Part": films split in parts number them in roman ("Kizumonogatari Part II").
+fn roman_part(s: &str) -> Option<u32> {
+    match s.to_ascii_lowercase().as_str() {
+        "i" => Some(1),
+        other => roman(other),
+    }
 }
 
 /// The plain letter of an accented Latin one ("Pokémon" is "Pokemon", "Ōoku" is "Ooku").
@@ -205,7 +216,9 @@ fn strip_title_with(title: &str, drop_brackets: bool) -> Stripped {
     let mut part: Option<u32> = None;
     let without_part = PART
         .replace_all(&without_range, |caps: &regex_lite::Captures| {
-            let found = (1..=2).find_map(|i| caps.get(i).and_then(|m| m.as_str().parse().ok()));
+            let found = (1..=2)
+                .find_map(|i| caps.get(i).and_then(|m| m.as_str().parse().ok()))
+                .or_else(|| caps.get(3).and_then(|m| roman_part(m.as_str())));
             if part.is_none() {
                 part = found;
             }
@@ -236,7 +249,14 @@ fn strip_title_with(title: &str, drop_brackets: bool) -> Stripped {
             (s, p) => (s, None, p, false),
         },
     };
-    Stripped { base: simplify(&without_season), season, season_end, part, year, exact, bare_part }
+    let mut base = simplify(&without_season);
+    // "Sing a Bit of Harmony Movie" and "Sing a Bit of Harmony" are one title.
+    if let Some(head) = base.strip_suffix(" movie")
+        && head.split_whitespace().count() >= 2
+    {
+        base = head.to_string();
+    }
+    Stripped { base, season, season_end, part, year, exact, bare_part }
 }
 
 pub fn title_key(title: &str) -> TitleKey {
@@ -322,6 +342,18 @@ pub(crate) fn contained_words(short: &str, long: &str) -> bool {
     long.split_whitespace().collect::<Vec<_>>().windows(short.len()).any(|w| w == short.as_slice())
 }
 
+/// Whether the words of `short` (at least three) appear in order in `long`, not necessarily next
+/// to each other, and make up most of it.
+fn ordered_cover(short: &str, long: &str) -> bool {
+    let short: Vec<&str> = short.split_whitespace().collect();
+    let long: Vec<&str> = long.split_whitespace().collect();
+    if short.len() < 3 || short.len() * 10 < long.len() * 6 {
+        return false;
+    }
+    let mut rest = long.iter();
+    short.iter().all(|w| rest.any(|l| l == w))
+}
+
 /// How well a name found on disk fits one AniList title, from 0 to about 1.1.
 pub fn score_keys(disk: &TitleKey, title: &TitleKey) -> f64 {
     let mut score = similarity(&disk.base, &title.base);
@@ -341,6 +373,14 @@ pub fn score_keys(disk: &TitleKey, title: &TitleKey) -> f64 {
         if contained_words(short, long) {
             // Close enough to find in search, never close enough to be taken without asking.
             score = score.clamp(0.78, 0.8);
+            // "Kizumonogatari Part 2" in "Kizumonogatari Part 2: Nekketsu": both name the same part.
+            if disk.bare_part && title.bare_part && disk.season == title.season {
+                score += 0.05;
+            }
+        } else if ordered_cover(short, long) {
+            // A folder that adds the franchise to the title ("Uma Musume Pretty Derby - BNW no
+            // Chikai" for "Uma Musume: BNW no Chikai"): most of the longer name, in order.
+            score = score.max(0.88);
         }
     }
     // Sequel markers tell titles apart: "2nd - 3rd STAGE" is not "1st STAGE", an exact span wins.
@@ -405,20 +445,30 @@ pub fn score_media(disk_names: &[TitleKey], media: &Media) -> f64 {
     let mut best = f64::MIN;
     for title in media_titles(media) {
         let key = title_key(title);
+        // "Konosuba 3": the sequel number may be the season a folder names.
+        let numbered = key.trailing_number_as_season();
         for disk in disk_names {
-            let mut s = score_keys(disk, &key);
-            // The folder names a year the title does not: compare with the show's own year.
-            if disk.year.is_some() && key.year.is_none() {
-                if disk.year == year {
-                    s += 0.03;
-                } else if year.is_some() {
-                    s -= 0.1;
-                }
+            if let Some(key) = &numbered {
+                best = best.max(score_one(disk, key, year));
             }
-            best = best.max(s);
+            best = best.max(score_one(disk, &key, year));
         }
     }
     best
+}
+
+/// One name found on disk against one title of a media (`year`: the media's own year).
+fn score_one(disk: &TitleKey, key: &TitleKey, year: Option<i32>) -> f64 {
+    let mut s = score_keys(disk, key);
+    // The folder names a year the title does not: compare with the show's own year.
+    if disk.year.is_some() && key.year.is_none() {
+        if disk.year == year {
+            s += 0.03;
+        } else if year.is_some() {
+            s -= 0.1;
+        }
+    }
+    s
 }
 
 /// A score this high is taken without asking.
