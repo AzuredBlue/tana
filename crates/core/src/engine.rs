@@ -1129,12 +1129,15 @@ impl Engine {
     /// Fetches the media still missing, after a rematch or a failed attempt.
     fn step_missing(&mut self) {
         self.missing_check = false;
-        self.fetch_missing();
+        let fetched = self.fetch_missing();
         if self.missing_check {
             return; // failed; retry later
         }
-        // The list is complete now: judge the links against it.
-        self.relink();
+        // The list is complete now: judge the links against it. Nothing new in the cache means
+        // the last match already saw this list.
+        if fetched {
+            self.relink();
+        }
     }
 
     /// Searches AniList for the folders the list does not explain, one batch per call, at normal
@@ -1163,8 +1166,8 @@ impl Engine {
         }
     }
 
-    /// Fetches media the list or a link names that the cache lacks.
-    fn fetch_missing(&mut self) {
+    /// Fetches media the list or a link names that the cache lacks. True when any was stored.
+    fn fetch_missing(&mut self) -> bool {
         let mut ids: Vec<i32> = self
             .cache
             .list
@@ -1178,18 +1181,21 @@ impl Engine {
         ids.sort_unstable();
         ids.dedup();
         if ids.is_empty() {
-            return;
+            return false;
         }
         match self.api.fetch_media(&ids) {
             Ok(found) => {
                 self.missing_tried.extend(ids);
+                let fetched = !found.is_empty();
                 self.store_media(found);
                 self.on_ok(false);
+                fetched
             }
             Err(e) => {
                 let retry = self.on_error(&e, false);
                 self.missing_retry_at = retry.unwrap_or(now() + 900);
                 self.missing_check = true;
+                false
             }
         }
     }
