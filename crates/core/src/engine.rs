@@ -6,8 +6,9 @@
 //! Commands are always read before background work, so a slow or rate-limited AniList never
 //! blocks the UI's requests.
 //!
-//! AniList is only asked about the user's own list: tana never searches it by itself, and without
-//! a username nothing is requested in the background.
+//! AniList is asked about the user's own list. With a complete list, the folders it does not
+//! explain are searched once each, in batches at normal priority, and the answers are cached (so
+//! a relaunch costs nothing). Without a username nothing is requested in the background.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -147,6 +148,8 @@ pub trait AniListApi: Send {
     fn fetch_media(&self, ids: &[i32]) -> crate::anilist::Result<Vec<Media>>;
     /// One search the user typed.
     fn search_by_hand(&self, query: &str) -> crate::anilist::Result<Vec<Media>>;
+    /// Searches made for folders the list does not explain: one answer per query, in order.
+    fn search_batch(&self, queries: &[String]) -> crate::anilist::Result<Vec<Vec<Media>>>;
 }
 
 impl AniListApi for AniList {
@@ -161,6 +164,9 @@ impl AniListApi for AniList {
     }
     fn search_by_hand(&self, query: &str) -> crate::anilist::Result<Vec<Media>> {
         AniList::search_by_hand(self, query)
+    }
+    fn search_batch(&self, queries: &[String]) -> crate::anilist::Result<Vec<Vec<Media>>> {
+        AniList::search_batch(self, queries)
     }
 }
 
@@ -387,12 +393,7 @@ impl ImagePool {
 
 /// Query text AniList searches are cached under.
 fn simplify_query(q: &str) -> String {
-    let spaced: String = q
-        .to_lowercase()
-        .chars()
-        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
-        .collect();
-    spaced.split_whitespace().collect::<Vec<_>>().join(" ")
+    library::simplify_query(q)
 }
 
 fn retry_delay(fails: u32) -> i64 {
@@ -446,6 +447,9 @@ struct Engine {
     sync_retry: Option<i64>,
     last_attempt: Option<i64>,
     missing_retry_at: i64,
+    /// Folders the list does not explain still have searches to make.
+    search_pending: bool,
+    search_retry_at: i64,
     save_at: Option<Instant>,
     last_emit: Option<Instant>,
     /// When the work that can wait for the UI's first paint starts (watcher, sync, refresh).
@@ -524,6 +528,8 @@ impl Engine {
             sync_retry: None,
             last_attempt: None,
             missing_retry_at: 0,
+            search_pending: false,
+            search_retry_at: 0,
             save_at: None,
             last_emit: None,
             startup_at: None,
@@ -617,6 +623,9 @@ impl Engine {
         if self.wants_missing() {
             best = min_opt(best, secs_until(self.missing_retry_at, now_s));
         }
+        if self.wants_searches() {
+            best = min_opt(best, secs_until(self.search_retry_at, now_s));
+        }
         if self.shelf_dirty {
             let at = self.last_emit.map_or(Instant::now(), |t| t + EMIT_GAP);
             best = min_opt(best, at.saturating_duration_since(Instant::now()));
@@ -649,6 +658,9 @@ impl Engine {
         if self.wants_missing() && now() >= self.missing_retry_at {
             self.step_missing();
         }
+        if self.wants_searches() && now() >= self.search_retry_at {
+            self.step_searches();
+        }
         if self.shelf_dirty && self.last_emit.is_none_or(|t| t.elapsed() >= EMIT_GAP) {
             self.emit_shelf();
         }
@@ -664,6 +676,11 @@ impl Engine {
 
     fn wants_missing(&self) -> bool {
         self.has_user() && self.missing_check
+    }
+
+    /// Searches wait for the media the list names (they would be judged against half a list).
+    fn wants_searches(&self) -> bool {
+        self.has_user() && self.search_pending && !self.missing_check
     }
 
     // ---- commands ----
@@ -715,6 +732,7 @@ impl Engine {
                     self.sync_due = Some(now());
                 }
                 self.missing_retry_at = 0;
+                self.search_retry_at = 0;
                 self.rematch();
             }
             Command::Rescan => {
@@ -961,6 +979,7 @@ impl Engine {
         }
 
         library::match_locally(&scans, &self.cache, &mut self.user);
+        library::match_by_search(&scans, &self.cache, &mut self.user);
 
         // For watching list entries still missing a folder, walk the wider search roots by name.
         let missing = library::missing_watching_media(&scans, &self.cache, &self.user);
@@ -999,6 +1018,7 @@ impl Engine {
             }
         }
 
+        self.search_pending = !library::searches_wanted(&scans, &self.cache, &self.user).is_empty();
         self.scans = scans;
         if self.user.links != before || self.user.progress != before_progress {
             self.mark_user();
@@ -1115,6 +1135,32 @@ impl Engine {
         }
         // The list is complete now: judge the links against it.
         self.relink();
+    }
+
+    /// Searches AniList for the folders the list does not explain, one batch per call, at normal
+    /// priority (the governor's reserve stays for the user's own searches). Every query is
+    /// cached, found or not, so it is never asked twice.
+    fn step_searches(&mut self) {
+        let wanted = library::searches_wanted(&self.scans, &self.cache, &self.user);
+        let batch: Vec<String> = wanted.into_iter().take(crate::anilist::SEARCH_BATCH).collect();
+        if batch.is_empty() {
+            self.search_pending = false;
+            return;
+        }
+        match self.api.search_batch(&batch) {
+            Ok(answers) if answers.len() == batch.len() => {
+                for (query, found) in batch.into_iter().zip(answers) {
+                    self.store_search(query, &found);
+                }
+                self.on_ok(false);
+                self.relink();
+            }
+            Ok(_) => self.search_retry_at = now() + 900,
+            Err(e) => {
+                let retry = self.on_error(&e, false);
+                self.search_retry_at = retry.unwrap_or(now() + 900);
+            }
+        }
     }
 
     /// Fetches media the list or a link names that the cache lacks.
@@ -1399,6 +1445,8 @@ mod tests {
         media: HashMap<i32, Media>,
         searches: HashMap<String, Vec<Media>>,
         search_log: Vec<String>,
+        /// The queries of each `search_batch` call.
+        batch_log: Vec<Vec<String>>,
         full_calls: u32,
         light_calls: u32,
         /// The ids of each `fetch_media` call.
@@ -1440,6 +1488,11 @@ mod tests {
             let mut s = self.state.lock().unwrap();
             s.search_log.push(query.to_string());
             Ok(s.searches.get(&query.to_lowercase()).cloned().unwrap_or_default())
+        }
+        fn search_batch(&self, queries: &[String]) -> crate::anilist::Result<Vec<Vec<Media>>> {
+            let mut s = self.state.lock().unwrap();
+            s.batch_log.push(queries.to_vec());
+            Ok(queries.iter().map(|q| s.searches.get(q).cloned().unwrap_or_default()).collect())
         }
     }
 
@@ -1826,7 +1879,7 @@ mod tests {
     }
 
     #[test]
-    fn with_a_username_nothing_is_searched_automatically_but_manual_search_works() {
+    fn with_a_username_folders_are_searched_once_and_manual_search_still_works() {
         let h = Harness::start("me", &[FRIEREN, UNKNOWN], frieren_fake());
         // The list is in (Frieren linked); the other folder stays unmatched.
         let shelf = h.wait_shelf(|s| s.shows.iter().any(|s| s.key == ShowKey::Media(10) && s.folder.is_some()));
@@ -1835,12 +1888,99 @@ mod tests {
         h.handle.send(Command::Rescan);
         h.handle.send(Command::ResetLink { folder: h.lib.join("Unknown Thing") });
         settle(&h.rx, &h.fake);
-        assert_eq!(h.searches(), 0, "no automatic search");
+        assert_eq!(h.searches(), 0, "the user's own search is not used");
+        assert_eq!(h.fake.state.lock().unwrap().batch_log, [["unknown thing"]], "one folder, one search, asked once");
 
         // The user's own search still goes out (once, then cached).
-        h.handle.send(Command::Search { query: "Unknown Thing".into() });
+        h.handle.send(Command::Search { query: "Another Thing".into() });
         h.wait(|e| matches!(e, Event::SearchResults { .. }).then_some(()));
         assert_eq!(h.searches(), 1);
+    }
+
+    fn batches(fake: &Fake) -> Vec<usize> {
+        fake.state.lock().unwrap().batch_log.iter().map(Vec::len).collect()
+    }
+
+    #[test]
+    fn a_folder_off_the_list_is_found_by_one_cached_search_and_shown() {
+        let fake = frieren_fake();
+        fake.state.lock().unwrap().searches.insert(
+            "unknown thing".into(),
+            vec![media(30, "Some Other Show"), media(31, "Unknown Thing")],
+        );
+        let tmp = TempDir::new();
+        let lib = tmp.0.join("lib");
+        for (folder, file) in [FRIEREN, UNKNOWN] {
+            std::fs::create_dir_all(lib.join(folder)).unwrap();
+            std::fs::write(lib.join(folder).join(file), b"abc").unwrap();
+        }
+        let dirs = Dirs::under(&tmp.0);
+        let mut data = UserData::default();
+        data.settings.library_dirs = vec![lib.clone()];
+        data.settings.anilist_user = "me".into();
+        store::save_user_to(&dirs.user_file, &data).unwrap();
+
+        let (handle, rx) = start_on(&dirs, &fake);
+        let mut last = None;
+        loop {
+            match rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(Event::Shelf(s)) => last = Some(s),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        let shelf = last.expect("a shelf");
+        let found = shelf.shows.iter().find(|s| s.key == ShowKey::Media(31)).expect("the folder is found");
+        assert!(found.folder.is_some() && found.list_status.is_none(), "downloaded, not on the list");
+        let first = requests(&fake);
+        assert_eq!((first.batch, first.search), (1, 0), "one batch, no hand search");
+        stop(handle, rx);
+
+        // Relaunch: the answer is cached, the link kept, nothing asked.
+        let (handle, rx) = start_on(&dirs, &fake);
+        settle(&rx, &fake);
+        assert_eq!(requests(&fake).batch, 1, "a relaunch asks nothing");
+        stop(handle, rx);
+        let user = store::load_user_from(&dirs.user_file);
+        let link = &user.links[&library::link_key(&lib.join(UNKNOWN.0))];
+        assert!(link.found && !link.manual && link.media_id == Some(31));
+    }
+
+    #[test]
+    fn a_weak_answer_links_nothing_and_is_not_asked_again() {
+        let fake = frieren_fake();
+        fake.state.lock().unwrap().searches.insert("unknown thing".into(), vec![media(30, "Something Else Entirely")]);
+        let tmp = TempDir::new();
+        let lib = tmp.0.join("lib");
+        std::fs::create_dir_all(lib.join(UNKNOWN.0)).unwrap();
+        std::fs::write(lib.join(UNKNOWN.0).join(UNKNOWN.1), b"abc").unwrap();
+        let dirs = Dirs::under(&tmp.0);
+        let mut data = UserData::default();
+        data.settings.library_dirs = vec![lib];
+        data.settings.anilist_user = "me".into();
+        store::save_user_to(&dirs.user_file, &data).unwrap();
+        for _ in 0..2 {
+            let (handle, rx) = start_on(&dirs, &fake);
+            settle(&rx, &fake);
+            stop(handle, rx);
+        }
+        assert_eq!(requests(&fake).batch, 1);
+        let user = store::load_user_from(&dirs.user_file);
+        assert!(user.links.values().all(|l| l.media_id.is_none()));
+    }
+
+    #[test]
+    fn fifteen_unmatched_folders_go_out_in_batches_of_six() {
+        let names: Vec<(&'static str, &'static str)> = (0..15)
+            .map(|i| {
+                let name: &'static str = Box::leak(format!("Quiet Show {}", ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel", "India", "Juliet", "Kilo", "Lima", "Mike", "November", "Oscar"][i]).into_boxed_str());
+                let file: &'static str = Box::leak(format!("[G] {name} - 01 [1080p].mkv").into_boxed_str());
+                (name, file)
+            })
+            .collect();
+        let h = Harness::start("me", &names, frieren_fake());
+        settle(&h.rx, &h.fake);
+        assert_eq!(batches(&h.fake), [6, 6, 3]);
     }
 
     #[test]
@@ -2121,6 +2261,7 @@ mod tests {
     #[derive(Debug, Clone, Copy, Default, PartialEq)]
     struct Requests {
         search: usize,
+        batch: usize,
         media: usize,
         list_full: u32,
         list_light: u32,
@@ -2130,6 +2271,7 @@ mod tests {
         let s = fake.state.lock().unwrap();
         Requests {
             search: s.search_log.len(),
+            batch: s.batch_log.len(),
             media: s.media_log.iter().map(|n| n.div_ceil(50)).sum(),
             list_full: s.full_calls,
             list_light: s.light_calls,

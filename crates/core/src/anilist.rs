@@ -24,6 +24,8 @@ const MAX_ANSWER_BYTES: u64 = 32 * 1024 * 1024;
 /// Entries per chunk of a list request (AniList's maximum).
 const PER_CHUNK: u32 = 500;
 const MEDIA_PAGE: usize = 50;
+/// Searches aliased into one request.
+pub const SEARCH_BATCH: usize = 6;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AniListError {
@@ -208,6 +210,37 @@ impl AniList {
         );
         let data = self.post("search", true, &request, json!({ "search": query }))?;
         Ok(parse_media_array(&data["Page"]["media"]))
+    }
+
+    /// Several searches in one request (aliased), for folders the list does not explain. It
+    /// takes a normal governor turn, never the reserve kept for the user's own searches. One
+    /// answer per query, in order; at most [`SEARCH_BATCH`] queries per call.
+    pub fn search_batch(&self, queries: &[String]) -> Result<Vec<Vec<Media>>> {
+        let queries = &queries[..queries.len().min(SEARCH_BATCH)];
+        if queries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let declared: Vec<String> = (0..queries.len()).map(|i| format!("$s{i}: String")).collect();
+        let aliased: Vec<String> = (0..queries.len())
+            .map(|i| {
+                format!("  q{i}: Page(perPage: 6) {{ media(search: $s{i}, type: ANIME, sort: SEARCH_MATCH) {{ ...MediaFields }} }}")
+            })
+            .collect();
+        let request = format!("query({}) {{\n{}\n}}\n{MEDIA_FRAGMENT}", declared.join(", "), aliased.join("\n"));
+        let variables: serde_json::Map<String, Value> =
+            queries.iter().enumerate().map(|(i, q)| (format!("s{i}"), json!(q))).collect();
+        let data = self.post("search-batch", false, &request, Value::Object(variables))?;
+        (0..queries.len())
+            .map(|i| {
+                let page = &data[format!("q{i}")];
+                // A missing answer must not be taken for "nothing found" (it would be cached).
+                if page["media"].is_array() {
+                    Ok(parse_media_array(&page["media"]))
+                } else {
+                    Err(AniListError::Api("AniList left a search unanswered".into()))
+                }
+            })
+            .collect()
     }
 
     fn mono(&self) -> f64 {

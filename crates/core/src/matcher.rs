@@ -47,7 +47,7 @@ static RELEASE_NOISE: LazyLock<Regex> = LazyLock::new(|| {
 });
 /// The scene group that closes a dotted release name ("x264-GROUP", "WEB-DL-GROUP").
 static SCENE_GROUP: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b([xh]\.?26[45]|hevc|avc|av1|web[ .-]?dl|webrip|blu[ .-]?ray|bdrip|remux|aac|flac|ddp?)-[a-z0-9]+\s*$")
+    Regex::new(r"(?i)\b([xh]\.?26[45]|hevc|avc|av1|web[ .-]?dl|webrip|blu[ .-]?ray|bdrip|remux|aac|flac|opus|ddp?)-[a-z0-9]+\s*$")
         .unwrap()
 });
 /// "(01-12)", "(S01-S03)", "(1~24)": the episodes or seasons a batch folder holds.

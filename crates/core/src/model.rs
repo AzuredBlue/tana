@@ -219,6 +219,10 @@ pub struct FolderLink {
     /// manual. Files written by older versions do not have it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub also: Vec<i32>,
+    /// `media_id` came from an AniList search because the user's list does not hold the show.
+    /// Never set together with `manual`; the list takes over once it holds the show.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub found: bool,
 }
 
 impl FolderLink {
@@ -228,6 +232,7 @@ impl FolderLink {
             self.seen = None;
             self.also.clear();
         }
+        self.found = false;
         self.media_id = media_id;
     }
 

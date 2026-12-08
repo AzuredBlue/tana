@@ -159,12 +159,9 @@ pub fn match_locally(scans: &[FolderScan], cache: &Cache, user: &mut UserData) {
         cache.list.iter().filter_map(|e| cache.media.get(&e.media_id)).collect();
 
     // With a username and a complete list for it, the list decides every non-manual link.
-    let user_name = user.settings.anilist_user.trim();
-    let from_list_only = !user_name.is_empty()
-        && cache.list_user == user_name
-        && !cache.list.is_empty()
-        && list_media.len() == cache.list.len();
+    let from_list_only = list_is_complete(cache, user);
 
+    let on_list: HashSet<i32> = cache.list.iter().map(|e| e.media_id).collect();
     let manual_ids: HashSet<i32> = scans
         .iter()
         .filter_map(|s| user.links.get(&link_key(&s.path)))
@@ -253,7 +250,10 @@ pub fn match_locally(scans: &[FolderScan], cache: &Cache, user: &mut UserData) {
         scans.iter().map(|s| (link_key(&s.path), s.path.as_path())).collect();
     for (key, (id, also)) in winners {
         let link = user.links.entry(key.clone()).or_default();
+        // A link a search found stays one while this pass keeps it (the list may be incomplete).
+        let found = link.found && link.media_id == Some(id) && !on_list.contains(&id);
         link.set_media(Some(id));
+        link.found = found;
         link.also = also;
         if let Some(path) = scan_paths.get(&key) {
             migrate_folder_progress(user, path, id);
@@ -272,8 +272,161 @@ pub fn match_locally(scans: &[FolderScan], cache: &Cache, user: &mut UserData) {
                 && !link.manual
                 && link.media_id.is_some()
                 && !won.contains(&key)
+                // A link a search found is judged by `match_by_search`, unless the list holds it now.
+                && !(link.found && link.media_id.is_some_and(|id| !on_list.contains(&id)))
             {
                 link.set_media(None);
+            }
+        }
+    }
+}
+
+/// Whether the cache holds the whole list of the user named in the settings, with every entry's
+/// media: only then does the list alone decide a folder's link (and a search may be tried).
+pub fn list_is_complete(cache: &Cache, user: &UserData) -> bool {
+    let user_name = user.settings.anilist_user.trim();
+    !user_name.is_empty()
+        && cache.list_user == user_name
+        && !cache.list.is_empty()
+        && cache.list.iter().all(|e| cache.media.contains_key(&e.media_id))
+}
+
+/// Query text AniList searches are cached under.
+pub fn simplify_query(q: &str) -> String {
+    let spaced: String = q.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
+    spaced.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// What AniList is asked about a folder, most likely first: the title its name gives, then the
+/// other names it goes by (a parenthesised alternative, the first episodes' title), without
+/// season, part or year (the matcher judges those on the results). At most three, each with a
+/// real word in it. A later one is only asked when the earlier answers did not settle the folder.
+pub fn search_queries(scan: &FolderScan) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for key in folder_name_keys(scan) {
+        let query = simplify_query(&key.base);
+        if query.chars().filter(|c| c.is_alphabetic()).count() >= 3 && !out.contains(&query) {
+            out.push(query);
+        }
+    }
+    out.truncate(3);
+    out
+}
+
+/// The least score a search result needs for a folder that names no season or part. A season
+/// ("S2") or part is only taken from a result that names it too, at the list's `CONFIDENT`.
+const SEARCH_MIN: f64 = 0.72;
+
+/// The media the cached searches of a folder confidently found, bar the ones in `exclude`.
+/// Music videos are never taken, nor an entry far shorter than the folder.
+fn search_found<'a>(scan: &FolderScan, cache: &'a Cache, exclude: &HashSet<i32>) -> Option<(&'a Media, f64)> {
+    let mut ids: Vec<i32> = Vec::new();
+    for query in search_queries(scan) {
+        for &id in cache.searches.get(&query).into_iter().flatten() {
+            if !ids.contains(&id) && !exclude.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    let names = folder_name_keys(scan);
+    let numbers = episode_numbers(scan);
+    let found = ids
+        .iter()
+        .filter_map(|id| cache.media.get(id))
+        .filter(|m| m.format.as_deref() != Some("MUSIC"))
+        .filter(|m| m.episodes.is_none_or(|total| numbers.len() as u32 <= total + 2));
+    let seasoned = names.iter().any(|k| k.season.is_some_and(|s| s >= 2) || k.part.is_some());
+    let threshold = if seasoned { CONFIDENT } else { SEARCH_MIN };
+    best_match_with(&names, found, threshold, |m| episodes_fit(&numbers, m))
+}
+
+/// The folders a search may link: not manual, and not linked from the list (a link a search made
+/// earlier is kept under review).
+fn search_candidates<'a>(scans: &'a [FolderScan], user: &UserData) -> Vec<(String, &'a FolderScan)> {
+    scans
+        .iter()
+        .filter_map(|s| {
+            let key = link_key(&s.path);
+            let link = user.links.get(&key);
+            let open = link.is_none_or(|l| !l.manual && (l.media_id.is_none() || l.found));
+            open.then_some((key, s))
+        })
+        .collect()
+}
+
+/// The searches still to make: for each folder the list does not explain and the searches made so
+/// far do not settle, its first query that is not in `cache.searches`. Empty unless the list is
+/// complete. Each query appears once.
+pub fn searches_wanted(scans: &[FolderScan], cache: &Cache, user: &UserData) -> Vec<String> {
+    if !list_is_complete(cache, user) {
+        return Vec::new();
+    }
+    let on_list: HashSet<i32> = cache.list.iter().map(|e| e.media_id).collect();
+    let mut out: Vec<String> = Vec::new();
+    for (key, scan) in search_candidates(scans, user) {
+        // A search link whose media the list holds now is the list's to judge.
+        let on_list_now = user.links.get(&key).is_some_and(|l| l.media_id.is_some_and(|id| on_list.contains(&id)));
+        if on_list_now || search_found(scan, cache, &on_list).is_some() {
+            continue;
+        }
+        if let Some(query) = search_queries(scan).into_iter().find(|q| !cache.searches.contains_key(q))
+            && !out.contains(&query)
+        {
+            out.push(query);
+        }
+    }
+    out
+}
+
+/// Links the folders the list left unexplained to the media a cached search found for them, when
+/// the match is as confident as a list match and the episodes fit. Never touches a manual link or
+/// one the list made, never takes a media the list or another folder holds, and makes no
+/// request: `cache.searches` is filled by the engine. Run it after `match_locally`.
+pub fn match_by_search(scans: &[FolderScan], cache: &Cache, user: &mut UserData) {
+    if !list_is_complete(cache, user) {
+        return;
+    }
+    let on_list: HashSet<i32> = cache.list.iter().map(|e| e.media_id).collect();
+    let candidates = search_candidates(scans, user);
+    let open: HashSet<&str> = candidates.iter().map(|(k, _)| k.as_str()).collect();
+    // What the other folders hold, and the list.
+    let mut taken: HashSet<i32> = on_list;
+    taken.extend(
+        scans
+            .iter()
+            .map(|s| link_key(&s.path))
+            .filter(|k| !open.contains(k.as_str()))
+            .filter_map(|k| user.links.get(&k))
+            .flat_map(FolderLink::media_ids),
+    );
+    let mut proposals: Vec<(f64, String, i32)> = candidates
+        .iter()
+        .filter_map(|(key, scan)| search_found(scan, cache, &taken).map(|(m, score)| (score, key.clone(), m.id)))
+        .collect();
+    proposals.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut won: HashMap<String, i32> = HashMap::new();
+    for (_, key, id) in proposals {
+        if taken.insert(id) {
+            won.insert(key, id);
+        }
+    }
+    for (key, _) in candidates {
+        match won.get(&key) {
+            Some(&id) => {
+                let link = user.links.entry(key.clone()).or_default();
+                let same = link.media_id == Some(id);
+                link.set_media(Some(id));
+                link.found = true;
+                if !same && let Some(scan) = scans.iter().find(|s| link_key(&s.path) == key) {
+                    migrate_folder_progress(user, &scan.path, id);
+                }
+            }
+            None => {
+                if let Some(link) = user.links.get_mut(&key)
+                    && link.found
+                {
+                    link.set_media(None);
+                }
             }
         }
     }
@@ -1310,6 +1463,179 @@ mod tests {
 
     fn linked(user: &UserData, f: &FolderScan) -> Option<i32> {
         user.links.get(&link_key(&f.path)).and_then(|l| l.media_id)
+    }
+
+    // ---- folders the list does not explain: cached searches ----
+
+    /// The cache of a user whose list holds one show (id 1), plus what a search answered.
+    fn searched(list: Vec<Media>, answers: &[(&str, Vec<Media>)]) -> (Cache, UserData) {
+        let mut cache = all_listed(list);
+        cache.list_user = "someone".into();
+        for (query, found) in answers {
+            cache.searches.insert((*query).into(), found.iter().map(|m| m.id).collect());
+            for m in found {
+                cache.media.insert(m.id, m.clone());
+            }
+        }
+        let mut user = UserData::default();
+        user.settings.anilist_user = "someone".into();
+        (cache, user)
+    }
+
+    fn shimoneta_files() -> Vec<(&'static str, i64)> {
+        vec![("[Group] Shimoneta - 01 (1080p).mkv", 1), ("[Group] Shimoneta - 02 (1080p).mkv", 2)]
+    }
+
+    #[test]
+    fn a_confident_search_result_links_a_folder_off_the_list() {
+        let f = folder("Shimoneta", &shimoneta_files());
+        let found = Media { episodes: Some(12), ..media(10, "Shimoneta to Iu Gainen ga Sonzai Shinai Taikutsu na Sekai", Some("Shimoneta")) };
+        let (cache, mut user) = searched(vec![media(1, "Other Show", None)], &[("shimoneta", vec![found])]);
+        assert_eq!(searches_wanted(&[f.clone()], &cache, &user), Vec::<String>::new(), "cached: nothing to ask");
+        match_locally(&[f.clone()], &cache, &mut user);
+        match_by_search(&[f.clone()], &cache, &mut user);
+        assert_eq!(linked(&user, &f), Some(10));
+        let link = &user.links[&link_key(&f.path)];
+        assert!(link.found && !link.manual);
+        // Stable: matching again changes nothing.
+        let before = user.links.clone();
+        match_locally(&[f.clone()], &cache, &mut user);
+        match_by_search(&[f.clone()], &cache, &mut user);
+        assert_eq!(user.links, before);
+        let shelf = build_shelf(&[f.clone()], &cache, &user, 0);
+        assert!(shelf.shows[0].media.as_ref().is_some_and(|m| m.id == 10) && shelf.shows[0].list_status.is_none());
+    }
+
+    #[test]
+    fn an_unwanted_search_is_asked_once_and_only_with_a_complete_list() {
+        let f = folder("Shimoneta", &shimoneta_files());
+        let (mut cache, user) = searched(vec![media(1, "Other Show", None)], &[]);
+        assert_eq!(searches_wanted(&[f.clone()], &cache, &user), ["shimoneta"]);
+        cache.searches.insert("shimoneta".into(), Vec::new());
+        assert!(searches_wanted(&[f.clone()], &cache, &user).is_empty(), "an empty answer is cached too");
+        let (mut cache, mut user) = searched(vec![media(1, "Other Show", None)], &[]);
+        user.settings.anilist_user = String::new();
+        assert!(searches_wanted(&[f.clone()], &cache, &user).is_empty(), "no username, no search");
+        user.settings.anilist_user = "someone".into();
+        cache.list.clear();
+        assert!(searches_wanted(&[f], &cache, &user).is_empty(), "no list yet");
+    }
+
+    #[test]
+    fn a_low_score_or_a_non_anime_result_is_not_linked() {
+        let f = folder("The Lord of the Rings The Fellowship of the Ring (2001)", &[("The.Lord.of.the.Rings.The.Fellowship.of.the.Ring.2001.mkv", 1)]);
+        let wrong = Media { format: Some("MOVIE".into()), episodes: Some(1), ..media(20, "The Lord of the Rings: The War of the Rohirrim", None) };
+        let vague = media(21, "Ring ni Kakero", None);
+        let (cache, mut user) = searched(vec![media(1, "Other Show", None)], &[("the lord of the rings the fellowship of the ring", vec![wrong, vague])]);
+        match_locally(&[f.clone()], &cache, &mut user);
+        match_by_search(&[f.clone()], &cache, &mut user);
+        assert_eq!(linked(&user, &f), None);
+    }
+
+    #[test]
+    fn a_season_the_search_lacks_is_not_taken_for_another() {
+        let f = folder("Shimoneta S2", &[("[Group] Shimoneta S2 - 01.mkv", 1)]);
+        let (cache, mut user) = searched(vec![media(1, "Other Show", None)], &[("shimoneta", vec![media(10, "Shimoneta", None)])]);
+        match_by_search(&[f.clone()], &cache, &mut user);
+        assert_eq!(linked(&user, &f), None);
+    }
+
+    #[test]
+    fn the_list_and_manual_links_win_over_a_search() {
+        // The list matches the folder: no search link.
+        let f = folder("Shimoneta", &shimoneta_files());
+        let list_show = media(5, "Shimoneta", None);
+        let found = media(10, "Shimoneta", None);
+        let (cache, mut user) = searched(vec![list_show], &[("shimoneta", vec![found.clone()])]);
+        match_locally(&[f.clone()], &cache, &mut user);
+        match_by_search(&[f.clone()], &cache, &mut user);
+        assert_eq!(linked(&user, &f), Some(5));
+        assert!(!user.links[&link_key(&f.path)].found);
+        // A manual link (even an unlink) is never replaced.
+        let (cache, mut user) = searched(vec![media(1, "Other Show", None)], &[("shimoneta", vec![found.clone()])]);
+        user.links.insert(link_key(&f.path), FolderLink { media_id: Some(99), manual: true, ..Default::default() });
+        match_by_search(&[f.clone()], &cache, &mut user);
+        assert_eq!(linked(&user, &f), Some(99));
+        user.links.insert(link_key(&f.path), FolderLink { media_id: None, manual: true, ..Default::default() });
+        match_by_search(&[f.clone()], &cache, &mut user);
+        assert_eq!(linked(&user, &f), None);
+        // A media the list holds is never a search result for a folder the list rejected.
+        let (cache, mut user) = searched(vec![media(10, "Shimoneta", None)], &[("shimoneta", vec![found])]);
+        match_by_search(&[f.clone()], &cache, &mut user);
+        assert_eq!(linked(&user, &f), None);
+    }
+
+    #[test]
+    fn a_show_added_to_the_list_later_is_taken_over_by_the_list() {
+        let f = folder("Shimoneta", &shimoneta_files());
+        let found = media(10, "Shimoneta", None);
+        let (mut cache, mut user) = searched(vec![media(1, "Other Show", None)], &[("shimoneta", vec![found.clone()])]);
+        match_locally(&[f.clone()], &cache, &mut user);
+        match_by_search(&[f.clone()], &cache, &mut user);
+        assert!(user.links[&link_key(&f.path)].found);
+        cache.list.push(entry(10, ListStatus::Current, 1, 5));
+        match_locally(&[f.clone()], &cache, &mut user);
+        match_by_search(&[f.clone()], &cache, &mut user);
+        assert_eq!(linked(&user, &f), Some(10));
+        assert!(!user.links[&link_key(&f.path)].found, "now a list link");
+    }
+
+    #[test]
+    fn two_folders_never_share_a_search_result() {
+        let a = folder("Shimoneta", &shimoneta_files());
+        let b = folder("Shimoneta (BD)", &[("Shimoneta - 01.mkv", 1)]);
+        let found = media(10, "Shimoneta", None);
+        let (cache, mut user) = searched(
+            vec![media(1, "Other Show", None)],
+            &[("shimoneta", vec![found])],
+        );
+        match_by_search(&[a.clone(), b.clone()], &cache, &mut user);
+        let linked_count = [&a, &b].iter().filter(|f| linked(&user, f) == Some(10)).count();
+        assert_eq!(linked_count, 1);
+    }
+
+    #[test]
+    fn a_music_video_never_ties_with_the_film() {
+        let f = folder("[Trix] Paprika (BD 1080p AV1)", &[("[Trix] Paprika (BD 1080p AV1).mkv", 1)]);
+        let film = Media { format: Some("MOVIE".into()), episodes: Some(1), ..media(1943, "Paprika", None) };
+        let clip = Media { format: Some("MUSIC".into()), episodes: Some(1), ..media(111362, "Paprika", None) };
+        let (cache, mut user) = searched(vec![media(1, "Other Show", None)], &[("paprika", vec![film, clip])]);
+        match_by_search(&[f.clone()], &cache, &mut user);
+        assert_eq!(linked(&user, &f), Some(1943));
+    }
+
+    #[test]
+    fn a_folder_named_by_the_start_of_a_long_title_is_found() {
+        let f = folder("[YURI] Shimoneta (Dual Audio) [BD 1080p]", &[("[YURI] SHIMONETA S01E01 [BD 1080p].mkv", 1), ("[YURI] SHIMONETA S01E02 [BD 1080p].mkv", 2)]);
+        let long = Media { episodes: Some(12), ..media(20910, "Shimoneta to Iu Gainen ga Sonzai Shinai Taikutsu na Sekai", None) };
+        let (cache, mut user) = searched(vec![media(1, "Other Show", None)], &[("shimoneta", vec![long])]);
+        match_by_search(&[f.clone()], &cache, &mut user);
+        assert_eq!(linked(&user, &f), Some(20910));
+    }
+
+    #[test]
+    fn a_second_query_is_asked_only_when_the_first_found_nothing() {
+        let f = folder(
+            "[Judas] Jigokuraku (Hell's Paradise) (Season 02) [1080p]",
+            &[("[Judas] Jigokuraku - S02E01v2.mkv", 1), ("[Judas] Jigokuraku - S02E02v2.mkv", 2)],
+        );
+        let queries = search_queries(&f);
+        assert_eq!(queries[..2], ["jigokuraku hells paradise", "jigokuraku"]);
+        let season_two = Media { episodes: Some(12), ..media(30, "Jigokuraku 2nd Season", None) };
+        let (mut cache, mut user) = searched(vec![media(1, "Jigokuraku", None)], &[("jigokuraku hells paradise", vec![])]);
+        assert_eq!(searches_wanted(&[f.clone()], &cache, &user), ["jigokuraku"]);
+        cache.searches.insert("jigokuraku".into(), vec![1, 30]);
+        cache.media.insert(30, season_two);
+        assert!(searches_wanted(&[f.clone()], &cache, &user).is_empty(), "settled: no third query");
+        match_locally(&[f.clone()], &cache, &mut user);
+        match_by_search(&[f.clone()], &cache, &mut user);
+        assert_eq!(linked(&user, &f), Some(30), "season 2 is not the listed season 1");
+    }
+
+    #[test]
+    fn a_group_after_the_audio_tag_is_not_part_of_the_title() {
+        let k = title_key("Nausicaa.of.the.Valley.of.the.Wind.1984.BluRay.1080p.AV1.Opus-nAV1gator");
+        assert_eq!(k.base, "nausicaa of the valley of the wind");
     }
 
     // ---- matching ----

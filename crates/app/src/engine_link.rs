@@ -42,6 +42,9 @@ impl AniListApi for Offline {
     fn search_by_hand(&self, _: &str) -> AniResult<Vec<Media>> {
         Err(AniListError::Network("offline test run".into()))
     }
+    fn search_batch(&self, _: &[String]) -> AniResult<Vec<Vec<Media>>> {
+        Err(AniListError::Network("offline test run".into()))
+    }
 }
 
 /// `TANA_FAKE_PLAYER=<program>`: Play runs `<program> <episode file>` whatever player the
