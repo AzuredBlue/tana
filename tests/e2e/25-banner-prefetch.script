@@ -1,0 +1,12 @@
+# Hovering a card must stay cheap: the banner request is a one-off channel send, and a fixture
+# show with no AniList match asks for nothing. Only the hover fade paints.
+engine on
+wait_for provisional false
+wait 800
+move 120 262
+wait_idle
+mark
+move 130 266
+move 120 262
+move 130 266
+expect_frames 12

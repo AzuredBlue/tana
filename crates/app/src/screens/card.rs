@@ -1,5 +1,6 @@
 //! The poster card, the justified grid and the gear menu.
 
+use tana_core::engine::Command;
 use tana_core::library::{Shelf, Show};
 use crate::clock::now;
 use tana_kit::ui::id;
@@ -217,6 +218,15 @@ pub fn card(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shelf
     // the card to its gear and Play without them vanishing under the focus
     let focused = [cid, gid, pid, lid].iter().any(|&i| ui.is_focused(i));
     let hover = st.force_hover == Some(idx) || ui.hover_any(&[cid, gid, pid, lid]) || focused;
+    // the show page's banner (and the colours read from it) is fetched ahead, once per show
+    if hover
+        && let Some(mid) = show.media.as_ref().map(|m| m.id)
+        && show.banner.is_none()
+        && !st.banners.contains_key(&mid)
+        && st.banners_asked.insert(mid)
+    {
+        out.push(Action::Engine(Command::WantBanner { media_id: mid }));
+    }
     if resp.clicked {
         out.push(Action::Open(Route::Show(show.key.clone())));
         st.flight = Some(crate::state::Flight::new(show.key.clone(), poster, POSTER_RADIUS, false));

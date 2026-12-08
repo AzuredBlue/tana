@@ -114,6 +114,8 @@ pub struct AppState {
     pub status_known: bool,
     pub players: Vec<DetectedPlayer>,
     pub banners: HashMap<i32, PathBuf>,
+    /// Banners already asked for by hovering a card (asked once per run).
+    pub banners_asked: std::collections::HashSet<i32>,
     pub search_results: Option<(String, Vec<Media>)>,
 
     // derived from the shelf
@@ -175,6 +177,7 @@ impl AppState {
             status_known: false,
             players: Vec::new(),
             banners: HashMap::new(),
+            banners_asked: Default::default(),
             search_results: None,
             libs: Vec::new(),
             assign: Vec::new(),
