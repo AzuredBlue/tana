@@ -1,0 +1,46 @@
+# Dragging a home row sideways: the row follows the pointer 1:1, stops at its ends, a drag never
+# opens the poster it started on, and a press that hardly moves is still a click.
+engine on
+wait_for provisional false
+size 520x800
+wait 500
+expect_route home
+expect_eq rowscroll:2 0
+# press on a poster, move 3 px, release: a click, the show page opens
+down 100 170
+move 103 170
+up 103 170
+wait 500
+expect_route show:Kimi no Na wa
+key Escape
+wait 500
+expect_route home
+# press on a poster and drag left by 80 px: the row follows exactly, no show page opens
+down 150 170
+move 120 170
+expect_eq rowscroll:2 30
+move 70 170
+expect_eq rowscroll:2 80
+shot $SHOTS/dragging.png
+up 70 170
+wait 500
+expect_eq rowscroll:2 80
+expect_route home
+# dragging back right returns to the start and stops there (no negative scroll)
+down 200 170
+move 500 170
+expect_eq rowscroll:2 0
+up 500 170
+wait 300
+expect_route home
+# dragging far left stops at the end of the row
+down 500 170
+move 5 170
+move 5 170
+up 5 170
+wait 500
+expect_gt rowscroll:2 100
+expect_route home
+# once released, nothing keeps asking for frames
+wait_idle
+expect_idle

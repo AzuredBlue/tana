@@ -209,6 +209,9 @@ pub struct UiState {
     hovered: Option<Id>,
     press_id: Option<Id>,
     click_id: Option<Id>,
+    /// A press inside a horizontal strip: (strip key, pointer x at the press, strip target then,
+    /// moved past the click threshold).
+    drag: Option<(Id, f32, f32, bool)>,
     focus: Option<Id>,
     /// This frame's tab stops in paint order, with the layer that was current when they drew.
     order: Vec<(u8, Id)>,
@@ -250,6 +253,7 @@ impl UiState {
             hovered: None,
             press_id: None,
             click_id: None,
+            drag: None,
             focus: None,
             order: Vec::new(),
             layer: 0,
@@ -283,6 +287,11 @@ impl UiState {
         self.fixed_dt = true;
     }
 
+    /// A strip is being dragged sideways (the press moved past the click threshold).
+    fn dragging(&self) -> bool {
+        self.drag.is_some_and(|d| d.3)
+    }
+
     fn at(&self, p: (f32, f32)) -> Option<Id> {
         self.hits.iter().rev().find(|(r, _)| r.contains(p.0, p.1)).map(|(_, i)| *i)
     }
@@ -303,7 +312,9 @@ impl UiState {
                 self.input.mouse = (*x, *y);
                 let h = self.at((*x, *y));
                 redraw = h != self.hovered || self.input.down;
-                self.hovered = h;
+                if !self.dragging() {
+                    self.hovered = h;
+                }
             }
             Event::MouseLeave => {
                 self.input.mouse = (-1.0, -1.0);
@@ -412,7 +423,10 @@ impl UiState {
 
     fn end(&mut self) -> Effects {
         std::mem::swap(&mut self.hits, &mut self.next);
-        let h = self.at(self.input.mouse);
+        if !self.input.down {
+            self.drag = None;
+        }
+        let h = if self.dragging() { None } else { self.at(self.input.mouse) };
         if h != self.hovered {
             self.hovered = h;
             self.again = true;
@@ -583,6 +597,9 @@ pub enum MenuResult {
     Chosen(usize),
     Dismissed,
 }
+
+/// Logical px a press must move before it is a drag instead of a click.
+const DRAG_THRESHOLD: f32 = 5.0;
 
 /// Horizontal scroll state of a row.
 #[derive(Default)]
@@ -1157,6 +1174,25 @@ impl Ui<'_, '_> {
                 s.by(dx);
                 s.offset = s.target;
                 self.snap(akey, s.target);
+            }
+        }
+        // press and drag: the strip follows the pointer 1:1; a short press stays a click
+        if self.st.input.pressed && !self.st.wheel_blocked && s.max() > 0.0 && view.contains(self.st.input.mouse.0, self.st.input.mouse.1) {
+            self.st.drag = Some((key, self.st.input.mouse.0, s.target, false));
+        }
+        if let Some((k, x0, t0, moved)) = self.st.drag.filter(|d| d.0 == key) {
+            let dx = x0 - self.st.input.mouse.0;
+            if !moved && self.st.input.down && dx.abs() > DRAG_THRESHOLD {
+                // it is a drag now: the card under the pointer neither hovers nor gets the click
+                self.st.drag = Some((k, x0, t0, true));
+                self.st.press_id = None;
+                self.st.hovered = None;
+            }
+            if self.st.drag.is_some_and(|d| d.3) && self.st.input.down {
+                s.to(t0 + dx);
+                s.offset = s.target;
+                self.snap(akey, s.target);
+                self.set_cursor(Cursor::Grab);
             }
         }
         s.to(s.target);

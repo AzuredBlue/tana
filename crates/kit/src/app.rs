@@ -579,7 +579,7 @@ fn cursor_icon(c: Cursor) -> CursorIcon {
         Cursor::Default => CursorIcon::Default,
         Cursor::Pointer => CursorIcon::Pointer,
         Cursor::Text => CursorIcon::Text,
-        Cursor::Grab => CursorIcon::Grab,
+        Cursor::Grab => CursorIcon::Grabbing,
         Cursor::NotAllowed => CursorIcon::NotAllowed,
     }
 }

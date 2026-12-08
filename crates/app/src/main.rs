@@ -191,7 +191,7 @@ impl App for Tana {
 impl Tana {
     /// `expect <key> <text>` in TANA_SCRIPT runs. Keys: route, sheet, show (the open show's
     /// title), focus, toast, libs, shows, count:<library>, progress:<title>, filter, user,
-    /// players, engine, provisional, status, settings, scroll (home), picker.
+    /// players, engine, provisional, status, settings, scroll (home), rowscroll:<row key>, picker.
     fn query(&self, key: &str) -> Option<String> {
         let st = &self.st;
         let title = |k: &tana_core::library::ShowKey| st.show(k).map(|s| s.title.clone()).unwrap_or_else(|| format!("{k:?}"));
@@ -251,6 +251,7 @@ impl Tana {
             "status" => format!("{:?}", st.status),
             "settings" => format!("{:?}", st.settings),
             "scroll" => format!("{:.0}", st.home.scroll.offset),
+            "rowscroll" => format!("{:.0}", arg.parse().ok().and_then(|k: u32| st.home.rows.get(&k)).map_or(0.0, |s| s.offset)),
             "opened" => st.opened.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(","),
             "picker" => format!("busy={:?} manual={:?}", st.picker.busy, st.picker.manual),
             _ => return None,

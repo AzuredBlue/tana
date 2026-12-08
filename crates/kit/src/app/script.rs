@@ -12,6 +12,8 @@
 //! size 1280x800            window size (logical)          scale 1.5       display scale
 //! engine on|off            allow the app to start its engine thread (real scan/link/progress)
 //! move X Y                 click X Y [left|right|back]    dclick X Y
+//! down X Y                press the left button      up X Y      release it (a click if it hardly moved)
+//!                          `move` while pressed drags
 //! wheel LINES              smooth wheel, + scrolls down   wheelpx DY      raw pixel scroll
 //! key NAME [ctrl] [shift] [alt]    Enter Escape Backspace Delete Tab Left Right Up Down Home
 //!                          End PageUp PageDown F1..F12 Space or one character
@@ -80,6 +82,7 @@ pub(super) fn run<A: App>(mut app: A, opts: WindowOpts, path: String) {
         wheel: Wheel { dx: 0.0, dy: 0.0, last: None, active: false },
         snaps: HashMap::new(),
         last_click: None,
+        press: None,
         edge: None,
         edge_press: false,
         pass: 0,
@@ -140,6 +143,8 @@ struct Script<A: App> {
     wheel: Wheel,
     snaps: HashMap<String, Vec<u32>>,
     last_click: Option<(Instant, f32, f32, u32)>,
+    /// Where `down` pressed the left button, until `up`.
+    press: Option<(f32, f32)>,
     edge: Option<ResizeDirection>,
     edge_press: bool,
     pass: u32,
@@ -505,6 +510,30 @@ impl<A: App> Script<A> {
                     }
                 }
                 _ => self.fail(cmd, "usage: click X Y [left|right|back]".into()),
+            },
+            "down" => match (num(0), num(1)) {
+                (Some(x), Some(y)) => {
+                    self.mouse_move(x, y);
+                    self.press = Some((x, y));
+                    self.dispatch(Event::MouseDown { button: MouseButton::Left, x, y, count: 1 });
+                    self.settle(2);
+                }
+                _ => self.fail(cmd, "usage: down X Y".into()),
+            },
+            "up" => match (num(0), num(1)) {
+                (Some(x), Some(y)) => {
+                    self.mouse_move(x, y);
+                    self.dispatch(Event::MouseUp { button: MouseButton::Left, x, y });
+                    // like the runner: a release close to the press is a click
+                    if let Some((px, py)) = self.press.take()
+                        && (px - x).abs() < 6.0
+                        && (py - y).abs() < 6.0
+                    {
+                        self.dispatch(Event::Click { button: MouseButton::Left, x, y, count: 1 });
+                    }
+                    self.settle(3);
+                }
+                _ => self.fail(cmd, "usage: up X Y".into()),
             },
             "wheel" | "wheelpx" => match num(0) {
                 Some(d) if cmd == "wheel" => {
