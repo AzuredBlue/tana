@@ -107,7 +107,9 @@ pub const NOT_ON_LIST: u32 = 6;
 /// 2. Keep watching: the other started shows with their next episode on disk, same order.
 /// 3. Waiting for episodes: started shows with nothing to play yet, because the next episode
 ///    has not aired or is not downloaded (finished shows are not waiting for anything).
-/// 4. Ready to start, Recently added per library.
+///    Rows 1 to 3 only hold shows being watched (AniList Current or Repeating, or no list status).
+/// 4. Ready to start (unstarted shows, and planned ones whatever their progress), Recently added
+///    per library.
 /// 5. Paused and dropped: started shows with a folder whose AniList status is Paused or Dropped,
 ///    most recently watched first. They are in none of the rows above.
 /// 6. Not on your list (`NOT_ON_LIST`): downloaded shows the user's list does not hold (found by a
@@ -131,8 +133,10 @@ pub fn home_rows(shelf: &Shelf, libs: &[Library], assign: &[Option<usize>]) -> V
     let unlisted = |i: usize| has_list && shows[i].media.is_some() && shows[i].list_status.is_none() && shows[i].progress == 0;
 
     let shelved = |i: usize| matches!(shows[i].list_status, Some(ListStatus::Paused | ListStatus::Dropped));
+    // Only shows being watched go on: planned, finished, paused and dropped ones do not.
+    let active = |i: usize| matches!(shows[i].list_status, None | Some(ListStatus::Current | ListStatus::Repeating));
     let mut next: Vec<usize> = (0..shows.len())
-        .filter(|&i| with_folder(i) && !shelved(i) && shows[i].progress > 0 && shows[i].next_episode.is_some())
+        .filter(|&i| with_folder(i) && active(i) && shows[i].progress > 0 && shows[i].next_episode.is_some())
         .collect();
     recent(&mut next);
     if !next.is_empty() {
@@ -149,7 +153,7 @@ pub fn home_rows(shelf: &Shelf, libs: &[Library], assign: &[Option<usize>]) -> V
                 && s.progress > 0
                 && s.next_episode.is_none()
                 && (s.is_behind() || airing)
-                && !matches!(s.list_status, Some(ListStatus::Completed | ListStatus::Paused | ListStatus::Dropped))
+                && active(i)
         })
         .collect();
     recent(&mut waiting);
@@ -160,7 +164,7 @@ pub fn home_rows(shelf: &Shelf, libs: &[Library], assign: &[Option<usize>]) -> V
             let s = &shows[i];
             with_folder(i)
                 && !unlisted(i)
-                && s.progress == 0
+                && (s.progress == 0 || s.list_status == Some(ListStatus::Planning))
                 && (s.next_episode.is_some() || s.unwatched_downloaded > 0)
                 && !matches!(s.list_status, Some(ListStatus::Completed | ListStatus::Dropped | ListStatus::Paused))
         })
@@ -299,6 +303,27 @@ mod tests {
         let keys: Vec<u32> = rows.iter().map(|r| r.key).collect();
         let pos = |k: u32| keys.iter().position(|&x| x == k).unwrap();
         assert!(pos(100) < pos(5), "after Recently added");
+    }
+
+    #[test]
+    fn planned_and_completed_shows_are_not_kept_watching() {
+        let settings = Settings { library_dirs: vec!["/a/Anime".into()], ..Default::default() };
+        let mut watching = show("/a/Anime", "", "Watching", false);
+        (watching.progress, watching.next_episode, watching.last_watched_at, watching.list_status) =
+            (1, Some(2), 100, Some(ListStatus::Current));
+        let mut planned = show("/a/Anime", "", "Planned", false);
+        (planned.progress, planned.next_episode, planned.last_watched_at, planned.list_status) =
+            (10, Some(11), 500, Some(ListStatus::Planning));
+        let mut completed = show("/a/Anime", "", "Completed", false);
+        (completed.progress, completed.next_episode, completed.last_watched_at, completed.list_status) =
+            (3, Some(4), 400, Some(ListStatus::Completed));
+        let shelf = Shelf { shows: vec![watching, planned, completed], ..Default::default() };
+        let (libs, assign) = libraries(&shelf, &settings);
+        let rows = home_rows(&shelf, &libs, &assign);
+        let row = |k: u32| rows.iter().find(|r| r.key == k).map(|r| r.shows.clone()).unwrap_or_default();
+        assert_eq!(row(CONTINUE), [0]);
+        assert!(row(1).is_empty(), "planned and completed shows are not in Keep watching");
+        assert_eq!(row(2), [1], "a planned show is ready to start, whatever its progress");
     }
 
     #[test]
