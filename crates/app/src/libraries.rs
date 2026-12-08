@@ -105,7 +105,10 @@ pub const CONTINUE: u32 = 10;
 /// 2. Keep watching: the other started shows with their next episode on disk, same order.
 /// 3. Waiting for episodes: started shows with nothing to play yet, because the next episode
 ///    has not aired or is not downloaded (finished shows are not waiting for anything).
-/// 4. Ready to start, Recently added per library, On your list not downloaded.
+/// 4. Ready to start, Recently added per library.
+/// 5. Paused and dropped: started shows with a folder whose AniList status is Paused or Dropped,
+///    most recently watched first. They are in none of the rows above.
+/// 6. On your list, not downloaded.
 pub fn home_rows(shelf: &Shelf, libs: &[Library], assign: &[Option<usize>]) -> Vec<HomeRow> {
     let shows = &shelf.shows;
     // shows of a hidden library are off the home page (greyed ones belong to none)
@@ -118,8 +121,10 @@ pub fn home_rows(shelf: &Shelf, libs: &[Library], assign: &[Option<usize>]) -> V
     let mut rows = Vec::new();
     let recent = |v: &mut Vec<usize>| v.sort_by_key(|&i| std::cmp::Reverse(shows[i].last_watched_at));
 
-    let mut next: Vec<usize> =
-        (0..shows.len()).filter(|&i| with_folder(i) && shows[i].progress > 0 && shows[i].next_episode.is_some()).collect();
+    let shelved = |i: usize| matches!(shows[i].list_status, Some(ListStatus::Paused | ListStatus::Dropped));
+    let mut next: Vec<usize> = (0..shows.len())
+        .filter(|&i| with_folder(i) && !shelved(i) && shows[i].progress > 0 && shows[i].next_episode.is_some())
+        .collect();
     recent(&mut next);
     if !next.is_empty() {
         let first = next.remove(0);
@@ -135,7 +140,7 @@ pub fn home_rows(shelf: &Shelf, libs: &[Library], assign: &[Option<usize>]) -> V
                 && s.progress > 0
                 && s.next_episode.is_none()
                 && (s.is_behind() || airing)
-                && !matches!(s.list_status, Some(ListStatus::Completed | ListStatus::Dropped))
+                && !matches!(s.list_status, Some(ListStatus::Completed | ListStatus::Paused | ListStatus::Dropped))
         })
         .collect();
     recent(&mut waiting);
@@ -159,6 +164,10 @@ pub fn home_rows(shelf: &Shelf, libs: &[Library], assign: &[Option<usize>]) -> V
         let title = if libs.iter().filter(|l| !l.hidden).count() > 1 { format!("Recently added in {}", lib.name) } else { "Recently added".to_string() };
         rows.push(HomeRow { key: 100 + li as u32, title, shows: cap(v), see_all: Some(lib.name.clone()) });
     }
+
+    let mut shelved_rows: Vec<usize> = (0..shows.len()).filter(|&i| with_folder(i) && shows[i].progress > 0 && shelved(i)).collect();
+    recent(&mut shelved_rows);
+    rows.push(HomeRow { key: 5, title: "Paused and dropped".into(), shows: cap(shelved_rows), see_all: None });
 
     let greyed: Vec<usize> = (0..shows.len()).filter(|&i| shows[i].is_greyed()).collect();
     rows.push(HomeRow { key: 3, title: "On your list, not downloaded".into(), shows: cap(greyed), see_all: None });
@@ -246,6 +255,34 @@ mod tests {
         assert_eq!(row(CONTINUE), [2], "the newest show with a next episode on disk");
         assert_eq!(row(1), [0]);
         assert_eq!(row(4), [1], "the caught-up show waits for its next episode");
+    }
+
+    #[test]
+    fn paused_and_dropped_shows_have_their_own_row() {
+        let settings = Settings { library_dirs: vec!["/a/Anime".into()], ..Default::default() };
+        let mut watching = show("/a/Anime", "", "Watching", false);
+        (watching.progress, watching.next_episode, watching.last_watched_at) = (1, Some(2), 400);
+        let mut paused = show("/a/Anime", "", "Paused", false);
+        (paused.progress, paused.next_episode, paused.last_watched_at, paused.list_status) = (1, Some(2), 300, Some(ListStatus::Paused));
+        let mut dropped = show("/a/Anime", "", "Dropped", false);
+        (dropped.progress, dropped.next_episode, dropped.last_watched_at, dropped.list_status) = (1, Some(2), 500, Some(ListStatus::Dropped));
+        let mut waiting_paused = show("/a/Anime", "", "Waiting paused", false);
+        waiting_paused.media = Some(Media { next_airing: Some((4, 9_999)), ..Default::default() });
+        (waiting_paused.progress, waiting_paused.next_episode, waiting_paused.last_watched_at, waiting_paused.list_status) =
+            (3, None, 100, Some(ListStatus::Paused));
+        let mut unstarted = show("/a/Anime", "", "Unstarted", false);
+        unstarted.list_status = Some(ListStatus::Dropped);
+        let shelf = Shelf { shows: vec![watching, paused, dropped, waiting_paused, unstarted], ..Default::default() };
+        let (libs, assign) = libraries(&shelf, &settings);
+        let rows = home_rows(&shelf, &libs, &assign);
+        let row = |k: u32| rows.iter().find(|r| r.key == k).map(|r| r.shows.clone()).unwrap_or_default();
+        assert_eq!(row(CONTINUE), [0]);
+        assert!(row(1).is_empty(), "paused and dropped shows are not in Keep watching");
+        assert!(row(4).is_empty(), "nor in Waiting for episodes");
+        assert_eq!(row(5), [2, 1, 3], "most recently watched first, started shows only");
+        let keys: Vec<u32> = rows.iter().map(|r| r.key).collect();
+        let pos = |k: u32| keys.iter().position(|&x| x == k).unwrap();
+        assert!(pos(100) < pos(5), "after Recently added");
     }
 
     #[test]
