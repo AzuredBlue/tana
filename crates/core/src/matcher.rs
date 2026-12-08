@@ -4,6 +4,7 @@
 //! into its own number ("Blue Box Season 2", "Ao no Hako 2nd Season" and "Blue Box S2" all become
 //! `blue box` + season 2). Two titles then match when their keys are close and their seasons agree.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -195,50 +196,88 @@ fn strip_title(title: &str) -> Stripped {
     stripped
 }
 
+/// Whether `s` has `n` ASCII digits in a row.
+fn has_digit_run(s: &str, n: usize) -> bool {
+    let mut run = 0;
+    for b in s.bytes() {
+        run = if b.is_ascii_digit() { run + 1 } else { 0 };
+        if run >= n {
+            return true;
+        }
+    }
+    false
+}
+
 fn strip_title_with(title: &str, drop_brackets: bool) -> Stripped {
+    // Each pattern only runs on a name holding a literal it cannot match without (a bracket, a
+    // dash, a digit...): most titles skip most of them, with the same result.
     // Groups, release tags and resolution noise are no part of the show's name, and must go before
     // the season is read: "Mob Psycho 100 II [BD 1080p]" is season 2, "[Judas] Nana" is "Nana".
-    let without_brackets = if drop_brackets {
+    let without_brackets = if !drop_brackets {
+        title.replace(['[', ']', '{', '}'], " ").into()
+    } else if title.contains(['[', '{']) {
         BRACKETS.replace_all(title, " ")
     } else {
-        title.replace(['[', ']', '{', '}'], " ").into()
+        Cow::Borrowed(title)
     };
-    let without_group = SCENE_GROUP.replace(&without_brackets, "$1");
-    let without_span = BATCH_SPAN.replace_all(&without_group, " ");
+    let without_group = if without_brackets.contains('-') {
+        SCENE_GROUP.replace(&without_brackets, "$1")
+    } else {
+        Cow::Borrowed(&*without_brackets)
+    };
+    let without_span = if without_group.contains('(') {
+        BATCH_SPAN.replace_all(&without_group, " ")
+    } else {
+        Cow::Borrowed(&*without_group)
+    };
     let cleaned = RELEASE_NOISE.replace_all(&without_span, " ");
     // "(1080p)" leaves "()" behind, which would hide a roman numeral at the end.
-    let cleaned = EMPTY_PARENS.replace_all(&cleaned, " ");
+    let cleaned = if cleaned.contains('(') {
+        EMPTY_PARENS.replace_all(&cleaned, " ")
+    } else {
+        Cow::Borrowed(&*cleaned)
+    };
     let exact = exact_form(&cleaned);
 
     let mut year = None;
-    let without_year = YEAR
-        .replace_all(&cleaned, |caps: &regex_lite::Captures| {
+    let without_year = if has_digit_run(&cleaned, 4) {
+        YEAR.replace_all(&cleaned, |caps: &regex_lite::Captures| {
             year = caps
                 .get(1)
                 .or(caps.get(2))
                 .and_then(|m| m.as_str().parse().ok());
             " "
         })
-        .into_owned();
+        .into_owned()
+    } else {
+        cleaned.into_owned()
+    };
 
     let mut span: Option<(u32, u32)> = None;
-    let without_range = SEASON_RANGE
-        .replace_all(&without_year, |caps: &regex_lite::Captures| {
-            let n = |i: usize| caps.get(i).and_then(|m| m.as_str().parse::<u32>().ok());
-            if span.is_none()
-                && let (Some(a), Some(b)) = (n(1), n(2))
-                && a >= 1
-                && b > a
-            {
-                span = Some((a, b));
-            }
-            " "
-        })
-        .into_owned();
+    let without_range = if !has_digit_run(&without_year, 1) {
+        without_year
+    } else {
+        SEASON_RANGE
+            .replace_all(&without_year, |caps: &regex_lite::Captures| {
+                let n = |i: usize| caps.get(i).and_then(|m| m.as_str().parse::<u32>().ok());
+                if span.is_none()
+                    && let (Some(a), Some(b)) = (n(1), n(2))
+                    && a >= 1
+                    && b > a
+                {
+                    span = Some((a, b));
+                }
+                " "
+            })
+            .into_owned()
+    };
 
     let mut part: Option<u32> = None;
-    let without_part = PART
-        .replace_all(&without_range, |caps: &regex_lite::Captures| {
+    // Every form has a digit but "Part II", which has "part".
+    let without_part = if !has_digit_run(&without_range, 1) && !without_range.to_ascii_lowercase().contains("part") {
+        without_range
+    } else {
+        PART.replace_all(&without_range, |caps: &regex_lite::Captures| {
             let found = (1..=2)
                 .find_map(|i| caps.get(i).and_then(|m| m.as_str().parse().ok()))
                 .or_else(|| caps.get(3).and_then(|m| roman_part(m.as_str())));
@@ -247,7 +286,8 @@ fn strip_title_with(title: &str, drop_brackets: bool) -> Stripped {
             }
             " "
         })
-        .into_owned();
+        .into_owned()
+    };
 
     let mut season = None;
     let without_season = SEASON
@@ -526,8 +566,39 @@ pub struct TitleKeys {
     pub bracketed: Option<TitleKey>,
 }
 
+/// A fast non-cryptographic hasher (the rustc "Fx" mix) for the memo: a pass looks titles up
+/// hundreds of thousands of times, and SipHash's per-byte cost showed up in profiles.
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl std::hash::Hasher for FxHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        let (words, rest) = bytes.as_chunks::<8>();
+        for w in words {
+            self.add(u64::from_le_bytes(*w));
+        }
+        for &b in rest {
+            self.add(u64::from(b));
+        }
+    }
+    fn write_u8(&mut self, b: u8) {
+        self.add(u64::from(b));
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+impl FxHasher {
+    fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+type Memo = HashMap<String, Rc<TitleKeys>, std::hash::BuildHasherDefault<FxHasher>>;
+
 thread_local! {
-    static KEY_MEMO: RefCell<(usize, HashMap<String, Rc<TitleKeys>>)> = RefCell::new((0, HashMap::new()));
+    static KEY_MEMO: RefCell<(usize, Memo)> = RefCell::new((0, Memo::default()));
 }
 
 /// While one of these lives, [`title_keys`] remembers the keys it computes on this thread, so a
@@ -554,7 +625,7 @@ impl Drop for KeyMemo {
             let mut m = m.borrow_mut();
             m.0 -= 1;
             if m.0 == 0 {
-                m.1 = HashMap::new();
+                m.1 = Memo::default();
             }
         });
     }

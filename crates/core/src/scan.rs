@@ -113,7 +113,8 @@ fn collect_videos(dir: &Path, deep: bool, depth: usize, in_subfolder: bool, out:
             continue;
         }
         let path = entry.path();
-        if path.is_dir() {
+        // The entry's own type comes with the listing; only a link needs a look at its target.
+        if entry_is_dir(&entry) {
             if deep && depth < MAX_DEPTH {
                 collect_videos(&path, true, depth + 1, true, out);
             }
