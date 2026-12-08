@@ -4,6 +4,8 @@
 
 // The state, actions and theme carry what the screens still to be written will use.
 #![allow(dead_code)]
+// Release builds on Windows are GUI programs: no console window opens next to the app.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod action;
 mod clock;
