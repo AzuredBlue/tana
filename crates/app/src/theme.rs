@@ -265,7 +265,6 @@ pub const BODY: Ty = ty::BODY_LARGE;
 pub const UI_MED: Ty = ty::LABEL_LARGE;
 pub const UI: Ty = ty::BODY_MEDIUM;
 pub const HINT: Ty = ty::BODY_SMALL;
-pub const BADGE: Ty = ty::LABEL_MEDIUM.emphasized();
 pub const SHOW_TITLE: Ty = Ty::new(Weight::Bold, 36.0, 44.0, 0.0);
 pub const SHOW_ALT_TITLE: Ty = ty::TITLE_MEDIUM;
 pub const SHOW_SYNOPSIS: Ty = ty::BODY_LARGE;

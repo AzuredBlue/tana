@@ -229,9 +229,15 @@ pub fn card(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shelf
 
     // poster (left to the flight while it comes back here from the show page)
     let flying = st.flight_target(&show.key, true, poster, POSTER_RADIUS);
+    let fade = ui.animate(id("card-hover", n), f32::from(hover), HOVER_FADE).clamp(0.0, 1.0);
+    // caught up: the art steps back (mostly grey, a little dimmer) and takes its colour back
+    // with the hover
+    let caught_up = !greyed && show.media.is_some() && show.next_episode.is_none();
+    let mute = if caught_up { 1.0 - fade } else { 0.0 };
     match &image {
         _ if flying => {}
-        Some(img) => ui.p.draw_image(img, poster, POSTER_RADIUS, if greyed { 0.45 } else { 1.0 }, greyed),
+        Some(img) if greyed => ui.p.draw_image(img, poster, POSTER_RADIUS, 0.45, true),
+        Some(img) => ui.p.draw_image_toned(img, poster, POSTER_RADIUS, 1.0 - 0.2 * mute, 0.75 * mute),
         None => {
             ui.p.fill_rounded_rect(poster, POSTER_RADIUS, surface_container_low());
             if show.media.is_none() {
@@ -243,22 +249,16 @@ pub fn card(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shelf
         }
     }
     if !flying {
+        if let Some(v) = watch_fraction(show) {
+            let tint = st.tints.get(idx).copied().filter(|c| c.alpha() > 0).unwrap_or_else(primary);
+            progress_band(ui, poster, v, caught_up, tint);
+        }
         ui.p.stroke_rounded_rect(poster, POSTER_RADIUS, edge());
     }
     ui.focus_ring(cid, poster, POSTER_RADIUS);
 
-    // unwatched count
-    if show.unwatched_downloaded > 0 && !greyed {
-        let label = if show.unwatched_downloaded > 9 { "9+".to_string() } else { show.unwatched_downloaded.to_string() };
-        let w = (ui.measure(&label, &BADGE.s) + 16.0).max(24.0);
-        let b = Rect::new(x, y, w, 24.0);
-        ui.p.fill_rounded_rect4(b, [POSTER_RADIUS, 0.0, POSTER_RADIUS, 0.0], primary_container());
-        ui.text(b, &label, &BADGE.s, on_primary_container(), Align::Center);
-    }
-
     // hover controls: the gear and the Play burst fade in and out with the hover (the poster
     // itself never moves); they take clicks only while the card is hovered
-    let fade = ui.animate(id("card-hover", n), f32::from(hover), HOVER_FADE).clamp(0.0, 1.0);
     if hover || fade > 0.002 {
         let gear = Rect::new(x + CARD_W - 40.0, y + 8.0, 32.0, 32.0);
         if hover {
@@ -297,6 +297,58 @@ pub fn card(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shelf
     let rest = if greyed { on_surface_variant() } else { on_surface() };
     let tint = st.tints.get(idx).copied().filter(|c| c.alpha() > 0).unwrap_or_else(primary);
     ui.text_wrapped(Rect::new(x, y + 300.0, CARD_W, 0.0), 2, CARD_TITLE.lh, &show.title, &CARD_TITLE.s, rest.lerp(tint, fade));
+}
+
+/// How much of a show is watched, 0..=1, for the band on its poster: of AniList's episode count,
+/// else of the episodes on disk (full when caught up with them). `None` hides the band: films,
+/// shows not started, unmatched ones and ones with no folder.
+pub fn watch_fraction(show: &Show) -> Option<f32> {
+    if show.folder.is_none() || show.media.is_none() || is_movie(show) || show.progress == 0 {
+        return None;
+    }
+    let of = match show.total_episodes {
+        Some(t) if t > 0 => t,
+        _ if show.next_episode.is_none() => show.progress,
+        _ => show.progress + show.unwatched_downloaded.max(1),
+    };
+    Some((show.progress as f32 / of as f32).min(1.0))
+}
+
+/// The watch progress along the poster's bottom edge, laid out like an M3 linear progress
+/// indicator: a 6 px ground of `surface` at 85% (its top 2 px keep the bar off the art), then
+/// the indicator, a 4 px gap and the track on the 4 px row under it (no stop dot: the poster's
+/// edge already marks the end). The show's
+/// tint marks something left to watch; caught up, the band turns to the neutral outline roles.
+fn progress_band(ui: &mut Ui, poster: Rect, v: f32, caught_up: bool, tint: Color) {
+    const BAND: f32 = 6.0;
+    const ROW: f32 = 4.0;
+    const GAP: f32 = 4.0;
+    const MIN_FILL: f32 = 16.0;
+    let (ind, track) = if caught_up { (outline(), outline_variant()) } else { (tint, surface().lerp(tint, 0.3)) };
+    let band = Rect::new(poster.x, poster.bottom() - BAND, poster.w, BAND);
+    let row_y = poster.bottom() - ROW;
+    // the poster's own rounded shape, clipped to the band, gives the band its corners
+    ui.p.push_clip(band);
+    ui.p.fill_rounded_rect(poster, POSTER_RADIUS, surface().fade(0.85));
+    ui.p.pop_clip();
+    ui.p.push_clip(Rect::new(poster.x, row_y, poster.w, ROW));
+    if v >= 1.0 {
+        ui.p.fill_rounded_rect(poster, POSTER_RADIUS, ind);
+    } else {
+        let wi = (poster.w * v).round().max(MIN_FILL);
+        // indicator: square under the left corner's clip, rounded at its leading end
+        ui.p.push_clip(Rect::new(poster.x, row_y, wi - ROW / 2.0, ROW));
+        ui.p.fill_rounded_rect(poster, POSTER_RADIUS, ind);
+        ui.p.pop_clip();
+        ui.p.fill_rounded_rect(Rect::new(poster.x + wi - ROW, row_y, ROW, ROW), ROW / 2.0, ind);
+        let tx = poster.x + wi + GAP;
+        if tx < poster.right() {
+            ui.p.push_clip(Rect::new(tx, row_y, poster.right() - tx, ROW));
+            ui.p.fill_rounded_rect(poster, POSTER_RADIUS, track);
+            ui.p.pop_clip();
+        }
+    }
+    ui.p.pop_clip();
 }
 
 /// The card's Play control: a soft burst on `primary-container` in the middle of the poster.

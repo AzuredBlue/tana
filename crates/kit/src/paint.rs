@@ -153,6 +153,13 @@ fn gray(px: u32) -> u32 {
     (px & 0xFF00_0000) | (l << 16) | (l << 8) | l
 }
 
+/// `a` moved towards `b` by `t/256`, channel by channel.
+#[inline(always)]
+fn mix(a: u32, b: u32, t: u32) -> u32 {
+    let ch = |s: u32| ((((a >> s) & 0xFF) * (256 - t) + ((b >> s) & 0xFF) * t) >> 8) << s;
+    ch(24) | ch(16) | ch(8) | ch(0)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct IRect {
     x0: i32,
@@ -518,6 +525,18 @@ impl<'a> Painter<'a> {
     /// Draws `img` at its native size with its top-left at `dst`'s top-left, clipped to `dst`.
     /// `radius` rounds the image's corners (logical px), `opacity` is 0..=1.
     pub fn draw_image(&mut self, img: &Image, dst: Rect, radius: f32, opacity: f32, grayscale: bool) {
+        self.draw_image_toned(img, dst, radius, opacity, if grayscale { 1.0 } else { 0.0 });
+    }
+
+    /// `draw_image` with the colour taken out by `grey` (0 = as is, 1 = fully grayscale).
+    pub fn draw_image_toned(&mut self, img: &Image, dst: Rect, radius: f32, opacity: f32, grey: f32) {
+        let gt = (grey.clamp(0.0, 1.0) * 256.0 + 0.5) as u32;
+        let tone = |v: u32| match gt {
+            0 => v,
+            256.. => gray(v),
+            t => mix(v, gray(v), t),
+        };
+        let grayscale = gt > 0;
         let d = self.phys(dst);
         let (iw, ih) = (img.w as i32, img.h as i32);
         let p = IRect { x0: d.x0, y0: d.y0, x1: d.x0 + iw, y1: d.y0 + ih };
@@ -538,7 +557,7 @@ impl<'a> Painter<'a> {
                     for (i, d) in s.iter_mut().enumerate() {
                         let mut v = px[o + i];
                         if grayscale {
-                            v = gray(v);
+                            v = tone(v);
                         }
                         if op < 255 {
                             v = mul255(v, op);
@@ -550,7 +569,7 @@ impl<'a> Painter<'a> {
             |d, ly, lx, cov| {
                 let mut v = px[ly * iwu + lx];
                 if grayscale {
-                    v = gray(v);
+                    v = tone(v);
                 }
                 *d = over(*d, mul255(v, cov * op / 255));
             },
