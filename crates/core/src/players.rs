@@ -270,8 +270,9 @@ fn tokenize_exec(exec: &str) -> Vec<String> {
     words
 }
 
+/// The `applications` folders, the user's first.
 #[cfg(unix)]
-fn desktop_dirs() -> Vec<std::path::PathBuf> {
+pub(crate) fn desktop_dirs() -> Vec<std::path::PathBuf> {
     use std::path::PathBuf;
     let mut dirs = Vec::new();
     match std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {

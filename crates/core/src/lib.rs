@@ -6,6 +6,7 @@ pub mod boot;
 pub mod engine;
 pub mod images;
 pub mod memory;
+pub mod menu;
 pub mod players;
 pub mod watch;
 pub mod matcher;

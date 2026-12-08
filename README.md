@@ -25,6 +25,10 @@ episode.
 You only need your AniList username. There is no login, and tana caches your list so it doesn't
 have to ask AniList for it every time it starts.
 
+The first time you run a release build, tana adds itself to your application menu (the Start Menu
+on Windows), and updates that entry if you later move the program. It never replaces an entry you
+made yourself, and if you remove the entry it stays removed.
+
 ## Building
 
 You need a recent stable Rust toolchain (edition 2024).

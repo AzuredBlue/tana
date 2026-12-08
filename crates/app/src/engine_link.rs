@@ -108,6 +108,8 @@ impl Link {
             }
             engine::spawn_with(config, forward)
         } else {
+            // a normal run (this is after the first frame): make tana findable in the app menu
+            tana_core::menu::add_in_background();
             engine::spawn(forward, poster_width)
         };
         for c in self.queued.drain(..) {
