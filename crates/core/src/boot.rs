@@ -124,6 +124,8 @@ mod tests {
             poster: Some(PathBuf::from("/cache/posters/191788.jpg")),
             banner: None,
             category: "Seasonal".into(),
+            more_folders: Vec::new(),
+            shares_folder: false,
         }
     }
 

@@ -103,6 +103,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     let mut search = st.settings_show.search.take().unwrap_or_else(|| TextField::new(""));
     let (x, w) = (body.x + 24.0, body.w - 48.0);
     let folder = show.folder.as_ref().map(|f| f.path.clone());
+    let more: Vec<_> = show.more_folders.iter().map(|f| f.path.clone()).collect();
     let linkable = matches!(key, ShowKey::Media(_));
     let mut folder_top = 0.0;
 
@@ -138,12 +139,16 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
                 let (r, nx) = forms::button(ui, id("ss-unlink", 0), "Unlink", Some(Icon::Unlink), ButtonVariant::Tonal, true, bx, y);
                 bx = nx;
                 if r.clicked {
-                    out.push(Action::Engine(Command::Unlink { folder: f.clone() }));
+                    for folder in std::iter::once(f).chain(&more) {
+                        out.push(Action::Engine(Command::Unlink { folder: folder.clone() }));
+                    }
                 }
             }
             let (r, _) = forms::button(ui, id("ss-auto", 0), "Match automatically", Some(Icon::Reset), ButtonVariant::Text, true, bx, y);
             if r.clicked {
-                out.push(Action::Engine(Command::ResetLink { folder: f.clone() }));
+                for folder in std::iter::once(f).chain(&more) {
+                    out.push(Action::Engine(Command::ResetLink { folder: folder.clone() }));
+                }
             }
             y += 40.0 + 12.0;
 
@@ -205,6 +210,14 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
                 let b = ui.tx.baseline_in(y, 20.0, &UI.s);
                 ui.tx.draw_middle_ellipsis(ui.p, &f.containing_dir().to_string_lossy(), x, b, w, &UI.s, on_surface_variant());
                 y += 20.0 + 12.0;
+                for more in &show.more_folders {
+                    let b = ui.tx.baseline_in(y - 4.0, 20.0, &UI.s);
+                    ui.tx.draw_middle_ellipsis(ui.p, &more.containing_dir().to_string_lossy(), x, b, w, &UI.s, on_surface_variant());
+                    y += 20.0 + 4.0;
+                }
+                if show.shares_folder {
+                    y = forms::note(ui, x, y, w, "This folder also holds other entries; this one has only its own files.", on_surface_variant());
+                }
             }
             None => y = forms::note(ui, x, y, w, "No folder linked.", on_surface_variant()) + 4.0,
         }
@@ -238,8 +251,8 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         }
         y += 20.0;
 
-        // ---- episode numbering
-        if let Some(f) = &folder {
+        // ---- episode numbering (a folder of several entries numbers each by its place in the folder)
+        if let Some(f) = folder.as_ref().filter(|_| !show.shares_folder) {
             y = forms::section(ui, x, y, w, "Episode numbering", None);
             let summary = numbering_summary(offset, show.offset_manual || st.settings_show.offset_local.is_some(), first_raw_number(&show));
             y = forms::note(ui, x, y, w, &summary, on_surface_variant());

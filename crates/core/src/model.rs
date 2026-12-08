@@ -212,15 +212,28 @@ pub struct FolderLink {
     /// written by older versions may carry an `auto_offset` field; it is ignored.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seen: Option<(u32, u32)>,
+    /// The entries after `media_id` that the same folder holds, in order: a folder of 25 files for
+    /// two seasons of 13 and 12 episodes, or three films numbered 1 to 3. File numbers run on
+    /// across the entries (the second starts after the last episode of the first). Worked out
+    /// from the files and the user's list; empty for a plain folder, and ignored when the link is
+    /// manual. Files written by older versions do not have it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<i32>,
 }
 
 impl FolderLink {
-    /// Links the folder to `media_id`, forgetting the seen range when the entry changes.
+    /// Links the folder to `media_id`, forgetting what was worked out for the old entry.
     pub fn set_media(&mut self, media_id: Option<i32>) {
         if self.media_id != media_id {
             self.seen = None;
+            self.also.clear();
         }
         self.media_id = media_id;
+    }
+
+    /// Every entry the folder is linked to: `media_id` and then `also`.
+    pub fn media_ids(&self) -> impl Iterator<Item = i32> + '_ {
+        self.media_id.into_iter().chain(self.also.iter().copied())
     }
 }
 

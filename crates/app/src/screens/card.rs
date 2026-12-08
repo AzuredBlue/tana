@@ -515,6 +515,8 @@ mod tests {
             poster: None,
             banner: None,
             category: String::new(),
+            more_folders: Vec::new(),
+            shares_folder: false,
         }
     }
 

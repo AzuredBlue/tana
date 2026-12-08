@@ -267,6 +267,16 @@ pub fn title_key(title: &str) -> TitleKey {
     TitleKey { base, season, season_end, part, year, exact, bare_part }
 }
 
+/// The key of an AniList title whose brackets are part of the name ("Fate/stay night [Heaven's
+/// Feel] I. presage flower"), not a release group's tag; `None` when it has no brackets.
+fn bracketed_title_key(title: &str) -> Option<TitleKey> {
+    if !title.contains(['[', '{']) {
+        return None;
+    }
+    let Stripped { base, season, season_end, part, year, exact, bare_part } = strip_title_with(title, false);
+    (!base.is_empty()).then_some(TitleKey { base, season, season_end, part, year, exact, bare_part })
+}
+
 impl TitleKey {
     /// "Overlord 2": a sequel number written as a plain digit, read as season 2 of "Overlord".
     /// Only a last word of 2 to 9 after at least one more word; the key as written stays the
@@ -447,8 +457,12 @@ pub fn score_media(disk_names: &[TitleKey], media: &Media) -> f64 {
         let key = title_key(title);
         // "Konosuba 3": the sequel number may be the season a folder names.
         let numbered = key.trailing_number_as_season();
+        let bracketed = bracketed_title_key(title);
         for disk in disk_names {
             if let Some(key) = &numbered {
+                best = best.max(score_one(disk, key, year));
+            }
+            if let Some(key) = &bracketed {
                 best = best.max(score_one(disk, key, year));
             }
             best = best.max(score_one(disk, &key, year));

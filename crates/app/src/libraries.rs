@@ -210,6 +210,8 @@ mod tests {
             poster: None,
             banner: None,
             category: category.into(),
+            more_folders: Vec::new(),
+            shares_folder: false,
         }
     }
 
