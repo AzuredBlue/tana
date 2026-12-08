@@ -4,6 +4,9 @@
 //! into its own number ("Blue Box Season 2", "Ao no Hako 2nd Season" and "Blue Box S2" all become
 //! `blue box` + season 2). Two titles then match when their keys are close and their seasons agree.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::LazyLock;
 
 use regex_lite::Regex;
@@ -26,6 +29,26 @@ pub struct TitleKey {
     /// True when the only marker was a bare "Part N" / "Cour N" (stored in `season` so
     /// standalone "Part 2" entries match both "Season 2" and "Season 1 Part 2").
     bare_part: bool,
+    /// Computed from `base` when the key is made, so comparing two keys does not redo it.
+    grams: Grams,
+}
+
+/// What [`similarity`] needs of a name: its character bigrams (spaces ignored), sorted, and its
+/// length in bytes without spaces.
+#[derive(Debug, Clone, PartialEq)]
+struct Grams {
+    bytes: usize,
+    sorted: Box<[u64]>,
+}
+
+impl Grams {
+    fn of(base: &str) -> Grams {
+        let chars: Vec<char> = base.chars().filter(|c| !c.is_whitespace()).collect();
+        let bytes = chars.iter().map(|c| c.len_utf8()).sum();
+        let mut sorted: Vec<u64> = chars.windows(2).map(|w| (u64::from(w[0]) << 32) | u64::from(w[1])).collect();
+        sorted.sort_unstable();
+        Grams { bytes, sorted: sorted.into_boxed_slice() }
+    }
 }
 
 static BRACKETS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[[^\]]*\]|\{[^}]*\}").unwrap());
@@ -47,7 +70,7 @@ static RELEASE_NOISE: LazyLock<Regex> = LazyLock::new(|| {
 });
 /// The scene group that closes a dotted release name ("x264-GROUP", "WEB-DL-GROUP").
 static SCENE_GROUP: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b([xh]\.?26[45]|hevc|avc|av1|web[ .-]?dl|webrip|blu[ .-]?ray|bdrip|remux|aac|flac|opus|ddp?)-[a-z0-9]+\s*$")
+    Regex::new(r"(?i)\b([xh]\.?26[45]|hevc|avc|av1|web[ .-]?dl|webrip|blu[ .-]?ray|bdrip|remux|aac|flac|ddp?)-[a-z0-9]+\s*$")
         .unwrap()
 });
 /// "(01-12)", "(S01-S03)", "(1~24)": the episodes or seasons a batch folder holds.
@@ -264,7 +287,8 @@ pub fn title_key(title: &str) -> TitleKey {
     if base.is_empty() {
         base = simplify(title);
     }
-    TitleKey { base, season, season_end, part, year, exact, bare_part }
+    let grams = Grams::of(&base);
+    TitleKey { base, season, season_end, part, year, exact, bare_part, grams }
 }
 
 /// The key of an AniList title whose brackets are part of the name ("Fate/stay night [Heaven's
@@ -274,7 +298,10 @@ fn bracketed_title_key(title: &str) -> Option<TitleKey> {
         return None;
     }
     let Stripped { base, season, season_end, part, year, exact, bare_part } = strip_title_with(title, false);
-    (!base.is_empty()).then_some(TitleKey { base, season, season_end, part, year, exact, bare_part })
+    (!base.is_empty()).then(|| {
+        let grams = Grams::of(&base);
+        TitleKey { base, season, season_end, part, year, exact, bare_part, grams }
+    })
 }
 
 impl TitleKey {
@@ -287,7 +314,13 @@ impl TitleKey {
         }
         let (head, last) = self.base.rsplit_once(' ')?;
         let n: u32 = last.parse().ok().filter(|n| (2..=9).contains(n))?;
-        Some(TitleKey { base: head.to_string(), season: Some(n), exact: String::new(), ..self.clone() })
+        Some(TitleKey {
+            base: head.to_string(),
+            season: Some(n),
+            exact: String::new(),
+            grams: Grams::of(head),
+            ..self.clone()
+        })
     }
 
     /// The same name for a file marked "S02E05": its season, when the name itself has none.
@@ -306,17 +339,34 @@ pub fn is_season_only(title: &str) -> bool {
     s.base.is_empty() && s.season.is_some()
 }
 
-/// Sørensen–Dice over character bigrams, ignoring spaces; 1.0 for identical strings.
-fn similarity(a: &str, b: &str) -> f64 {
-    if a == b {
+/// Sørensen–Dice over character bigrams of two bases, ignoring spaces; 1.0 for identical strings.
+/// Same result as `strsim::sorensen_dice` (including its byte-length denominator).
+fn similarity(a: &TitleKey, b: &TitleKey) -> f64 {
+    if a.base == b.base {
         return 1.0;
     }
-    let a: String = a.chars().filter(|c| !c.is_whitespace()).collect();
-    let b: String = b.chars().filter(|c| !c.is_whitespace()).collect();
-    if a == b {
+    let (ga, gb) = (&a.grams, &b.grams);
+    let squeeze = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<Vec<char>>();
+    if ga == gb && squeeze(&a.base) == squeeze(&b.base) {
         return 0.99;
     }
-    strsim::sorensen_dice(&a, &b)
+    if ga.bytes < 2 || gb.bytes < 2 {
+        return 0.0;
+    }
+    // Size of the multiset intersection of the two sorted lists.
+    let (mut i, mut j, mut shared) = (0, 0, 0usize);
+    while i < ga.sorted.len() && j < gb.sorted.len() {
+        match ga.sorted[i].cmp(&gb.sorted[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                shared += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    (2 * shared) as f64 / (ga.bytes + gb.bytes - 2) as f64
 }
 
 /// The name with only the punctuation that can tell two titles apart left in ("?" and "!"), as
@@ -331,9 +381,15 @@ fn exact_form(s: &str) -> String {
 
 /// Whether two titles have the same words except for some that are numbers on both sides.
 fn differs_only_in_numbers(a: &str, b: &str) -> bool {
-    let (a, b): (Vec<&str>, Vec<&str>) = (a.split_whitespace().collect(), b.split_whitespace().collect());
     let number = |w: &str| w.chars().all(|c| c.is_ascii_digit());
-    a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| x == y || (number(x) && number(y)))
+    let (mut a, mut b) = (a.split_whitespace(), b.split_whitespace());
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => return true,
+            (Some(x), Some(y)) if x == y || (number(x) && number(y)) => {}
+            _ => return false,
+        }
+    }
 }
 
 /// The seasons a key covers; no marker means the first.
@@ -345,28 +401,41 @@ fn span_of(key: &TitleKey) -> (u32, u32) {
 /// Whether every word of `short` appears unbroken and in order inside `long`
 /// ("Frieren" in "Sousou no Frieren", "Steins gate" in "Steins gate 0").
 pub(crate) fn contained_words(short: &str, long: &str) -> bool {
-    let short: Vec<&str> = short.split_whitespace().collect();
-    if short.is_empty() {
-        return false;
+    // Without its first word anywhere in `long` (a plain substring search) it cannot be there.
+    match short.split_whitespace().next() {
+        Some(first) if long.contains(first) => {}
+        _ => return false,
     }
-    long.split_whitespace().collect::<Vec<_>>().windows(short.len()).any(|w| w == short.as_slice())
+    let mut start = long.split_whitespace();
+    loop {
+        let mut words = start.clone();
+        if short.split_whitespace().all(|w| words.next() == Some(w)) {
+            return true;
+        }
+        if start.next().is_none() {
+            return false;
+        }
+    }
 }
 
 /// Whether the words of `short` (at least three) appear in order in `long`, not necessarily next
 /// to each other, and make up most of it.
 fn ordered_cover(short: &str, long: &str) -> bool {
-    let short: Vec<&str> = short.split_whitespace().collect();
-    let long: Vec<&str> = long.split_whitespace().collect();
-    if short.len() < 3 || short.len() * 10 < long.len() * 6 {
+    // Every word of `short` must be in `long`, the first one as a plain substring at least.
+    if !short.split_whitespace().next().is_some_and(|first| long.contains(first)) {
         return false;
     }
-    let mut rest = long.iter();
-    short.iter().all(|w| rest.any(|l| l == w))
+    let (short_len, long_len) = (short.split_whitespace().count(), long.split_whitespace().count());
+    if short_len < 3 || short_len * 10 < long_len * 6 {
+        return false;
+    }
+    let mut rest = long.split_whitespace();
+    short.split_whitespace().all(|w| rest.any(|l| l == w))
 }
 
 /// How well a name found on disk fits one AniList title, from 0 to about 1.1.
 pub fn score_keys(disk: &TitleKey, title: &TitleKey) -> f64 {
-    let mut score = similarity(&disk.base, &title.base);
+    let mut score = similarity(disk, title);
     // "Title 2" and "Title 3" are close in letters, and different shows.
     if disk.base != title.base && differs_only_in_numbers(&disk.base, &title.base) {
         score = score.min(0.7);
@@ -449,23 +518,82 @@ pub fn media_titles(media: &Media) -> Vec<&str> {
     titles
 }
 
+/// Every reading of one media title that scoring compares a folder name with.
+pub struct TitleKeys {
+    pub key: TitleKey,
+    /// "Konosuba 3": the sequel number may be the season a folder names.
+    pub numbered: Option<TitleKey>,
+    pub bracketed: Option<TitleKey>,
+}
+
+thread_local! {
+    static KEY_MEMO: RefCell<(usize, HashMap<String, Rc<TitleKeys>>)> = RefCell::new((0, HashMap::new()));
+}
+
+/// While one of these lives, [`title_keys`] remembers the keys it computes on this thread, so a
+/// matching pass over a whole library works out each media title once. Dropping the last one
+/// frees the memory.
+pub struct KeyMemo(());
+
+impl KeyMemo {
+    pub fn new() -> KeyMemo {
+        KEY_MEMO.with(|m| m.borrow_mut().0 += 1);
+        KeyMemo(())
+    }
+}
+
+impl Default for KeyMemo {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for KeyMemo {
+    fn drop(&mut self) {
+        KEY_MEMO.with(|m| {
+            let mut m = m.borrow_mut();
+            m.0 -= 1;
+            if m.0 == 0 {
+                m.1 = HashMap::new();
+            }
+        });
+    }
+}
+
+/// The keys of a media title, from the memo of the live [`KeyMemo`] when there is one.
+pub fn title_keys(title: &str) -> Rc<TitleKeys> {
+    let compute = || {
+        let key = title_key(title);
+        let numbered = key.trailing_number_as_season();
+        Rc::new(TitleKeys { key, numbered, bracketed: bracketed_title_key(title) })
+    };
+    KEY_MEMO.with(|m| {
+        if m.borrow().0 == 0 {
+            return compute();
+        }
+        if let Some(k) = m.borrow().1.get(title) {
+            return k.clone();
+        }
+        let k = compute();
+        m.borrow_mut().1.insert(title.to_string(), k.clone());
+        k
+    })
+}
+
 /// The best score of any of the names found on disk against any of the media's titles.
 pub fn score_media(disk_names: &[TitleKey], media: &Media) -> f64 {
     let year = media.season_year.or(media.start_year);
     let mut best = f64::MIN;
     for title in media_titles(media) {
-        let key = title_key(title);
-        // "Konosuba 3": the sequel number may be the season a folder names.
-        let numbered = key.trailing_number_as_season();
-        let bracketed = bracketed_title_key(title);
+        let keys = title_keys(title);
         for disk in disk_names {
-            if let Some(key) = &numbered {
+            if let Some(key) = &keys.numbered {
                 best = best.max(score_one(disk, key, year));
             }
-            if let Some(key) = &bracketed {
+            if let Some(key) = &keys.bracketed {
                 best = best.max(score_one(disk, key, year));
             }
-            best = best.max(score_one(disk, &key, year));
+            best = best.max(score_one(disk, &keys.key, year));
         }
     }
     best
@@ -536,6 +664,34 @@ pub fn best_match_with<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn similarity_matches_the_reference_implementation() {
+        let names = ["", "a", "ab", "aoashi", "ao ashi", "sousou no frieren", "frieren", "86 eighty six", "ひとり", "ぼっち ざ ろっく", "aaaa", "aaab"];
+        for a in names {
+            for b in names {
+                let squeezed = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+                let want = if a == b {
+                    1.0
+                } else if squeezed(a) == squeezed(b) {
+                    0.99
+                } else {
+                    strsim::sorensen_dice(a, b)
+                };
+                let key = |base: &str| TitleKey {
+                    base: base.to_string(),
+                    season: None,
+                    season_end: None,
+                    part: None,
+                    year: None,
+                    exact: String::new(),
+                    bare_part: false,
+                    grams: Grams::of(base),
+                };
+                assert_eq!(similarity(&key(a), &key(b)), want, "{a:?} vs {b:?}");
+            }
+        }
+    }
 
     #[test]
     fn keys() {

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::matcher::{CONFIDENT, IMPLAUSIBLE_PENALTY, TitleKey, best_match, best_match_with, is_season_only, media_titles, score_media, title_key};
+use crate::matcher::{CONFIDENT, IMPLAUSIBLE_PENALTY, KeyMemo, TitleKey, best_match, best_match_with, is_season_only, media_titles, score_media, title_key, title_keys};
 use crate::model::{Cache, FolderLink, ListEntry, ListStatus, LocalProgress, Media, Settings, UserData};
 use crate::scan::{CandidateDir, FolderScan, VideoFile, dir_key};
 
@@ -155,6 +155,7 @@ fn holds_another_part(p: &Proposal, held: &[u32], media: Option<&Media>) -> bool
 /// - Two folders never auto-link to the same media (nor to one a manual link holds): the better
 ///   score keeps it and the other is left unmatched.
 pub fn match_locally(scans: &[FolderScan], cache: &Cache, user: &mut UserData) {
+    let _memo = KeyMemo::new();
     let list_media: Vec<&Media> =
         cache.list.iter().filter_map(|e| cache.media.get(&e.media_id)).collect();
 
@@ -383,6 +384,7 @@ pub fn searches_wanted(scans: &[FolderScan], cache: &Cache, user: &UserData) -> 
 /// one the list made, never takes a media the list or another folder holds, and makes no
 /// request: `cache.searches` is filled by the engine. Run it after `match_locally`.
 pub fn match_by_search(scans: &[FolderScan], cache: &Cache, user: &mut UserData) {
+    let _memo = KeyMemo::new();
     if !list_is_complete(cache, user) {
         return;
     }
@@ -445,7 +447,7 @@ fn sequel_by_subtitle(
     let prefix = format!("{} ", disk.base);
     // The first season, which the folder's plain name is, must be on the list as well: a title
     // that merely extends the name ("Grand Blue Dreaming" for "Grand Blue") is that season itself.
-    let named = |m: &Media| media_titles(m).into_iter().any(|t| title_key(t).base == disk.base);
+    let named = |m: &Media| media_titles(m).into_iter().any(|t| title_keys(t).key.base == disk.base);
     let first_season = list_media.iter().filter(|m| named(m)).filter_map(|m| m.season_year.or(m.start_year)).min()?;
     let mut found = list_media.iter().filter(|m| {
         !m.is_single_feature()
@@ -453,7 +455,7 @@ fn sequel_by_subtitle(
             && m.season_year.or(m.start_year) > Some(first_season)
             && plausible(m)
             && media_titles(m).into_iter().any(|t| {
-                let k = title_key(t);
+                let k = &title_keys(t).key;
                 k.season.is_none() && k.part.is_none() && k.base.starts_with(&prefix)
             })
     });
@@ -481,7 +483,7 @@ fn absolute_season_by_subtitle(
     let long_root = list_media.iter().any(|m| {
         m.episodes.is_some_and(|e| e >= LONG_SERIES)
             && media_titles(m).into_iter().any(|t| {
-                let k = title_key(t);
+                let k = &title_keys(t).key;
                 k.base == folder.base && k.season.is_none() && k.part.is_none()
             })
     });
@@ -527,16 +529,17 @@ fn film_series(names: &[TitleKey], numbers: &[u32], list_media: &[&Media]) -> Ve
 fn sequel_chain<'a>(first: &Media, list_media: &[&'a Media]) -> Vec<&'a Media> {
     let bases: Vec<String> = media_titles(first)
         .into_iter()
-        .map(|t| title_key(t).base)
+        .map(|t| title_keys(t).key.base.clone())
         .filter(|b| b.len() >= 5)
         .collect();
     // A title of the same name and its season; no season is the first.
     let season_of = |m: &Media| -> Option<(u32, bool)> {
         media_titles(m)
             .into_iter()
-            .map(title_key)
-            .filter(|k| bases.contains(&k.base))
-            .map(|k| (k.season.unwrap_or(1), k.part.is_some()))
+            .filter_map(|t| {
+                let k = &title_keys(t).key;
+                bases.contains(&k.base).then(|| (k.season.unwrap_or(1), k.part.is_some()))
+            })
             .max()
     };
     // A split cour ("Season 3 Part 2") has no chain to follow from here.
@@ -678,6 +681,7 @@ pub fn rank_search_candidates(
     if missing_media.is_empty() {
         return Vec::new();
     }
+    let _memo = KeyMemo::new();
     let mut proposals = Vec::new();
     for dir in candidates {
         if user.links.get(&link_key(&dir.path)).is_some_and(|l| l.manual) {
@@ -714,6 +718,7 @@ pub fn accept_scanned_search_match(
     taken: &HashSet<i32>,
     user: &mut UserData,
 ) -> Vec<(FolderScan, i32)> {
+    let _memo = KeyMemo::new();
     let mut accepted = Vec::new();
     let mut local_taken = HashSet::new();
     for scan in scanned {

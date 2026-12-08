@@ -11,7 +11,6 @@ serde.workspace = true
 serde_json.workspace = true
 ureq.workspace = true
 regex-lite.workspace = true
-strsim.workspace = true
 dirs.workspace = true
 zune-jpeg.workspace = true
 zune-core.workspace = true
@@ -26,3 +25,4 @@ libc.workspace = true
 
 [dev-dependencies]
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+strsim.workspace = true
