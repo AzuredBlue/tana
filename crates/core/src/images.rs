@@ -394,6 +394,38 @@ fn encode_resized(img: &Rgb, region: (u32, u32, u32, u32), dst_w: u32, enlarge: 
     Ok(out)
 }
 
+/// The AniList id in a cache file name of the form `<digits>.jpg`; `None` for anything else.
+fn cached_image_id(name: &str) -> Option<i32> {
+    let stem = name.strip_suffix(".jpg")?;
+    if stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    stem.parse().ok()
+}
+
+/// Whether cached images may be swept: only when every library folder was readable and the
+/// shelf is real and non-empty, so a missing drive never empties the cache.
+pub fn sweep_allowed(missing_dirs: usize, scanned_folders: usize, kept: usize) -> bool {
+    missing_dirs == 0 && scanned_folders > 0 && kept > 0
+}
+
+/// Deletes the `<id>.jpg` files in `dirs` whose id is not in `keep`; other files stay.
+/// Returns how many were removed.
+pub fn sweep_images(dirs: &[&Path], keep: &std::collections::HashSet<i32>) -> usize {
+    let mut removed = 0;
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(id) = name.to_str().and_then(cached_image_id) else { continue };
+            if !keep.contains(&id) && std::fs::remove_file(entry.path()).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -507,5 +539,37 @@ mod tests {
     #[test]
     fn garbage_is_an_error() {
         assert!(resize_to_jpeg(b"not an image", 360, true).is_err());
+    }
+
+    #[test]
+    fn sweep_deletes_only_unlisted_image_files() {
+        let tmp = crate::store::testutil::TempDir::new();
+        let (posters, banners) = (tmp.0.join("posters"), tmp.0.join("banners"));
+        std::fs::create_dir_all(&posters).unwrap();
+        std::fs::create_dir_all(&banners).unwrap();
+        for f in [&posters, &banners] {
+            for name in ["1.jpg", "2.jpg", "x.jpg", "3.png", "4.jpg.part", ".jpg"] {
+                std::fs::write(f.join(name), b"x").unwrap();
+            }
+        }
+        let keep: std::collections::HashSet<i32> = [1].into();
+        assert_eq!(sweep_images(&[&posters, &banners], &keep), 2);
+        for f in [&posters, &banners] {
+            assert!(f.join("1.jpg").exists());
+            assert!(!f.join("2.jpg").exists());
+            for other in ["x.jpg", "3.png", "4.jpg.part", ".jpg"] {
+                assert!(f.join(other).exists(), "{other}");
+            }
+        }
+        // a missing folder is not an error
+        assert_eq!(sweep_images(&[&tmp.0.join("none")], &keep), 0);
+    }
+
+    #[test]
+    fn sweep_guards() {
+        assert!(sweep_allowed(0, 3, 5));
+        assert!(!sweep_allowed(1, 3, 5), "a library folder is missing");
+        assert!(!sweep_allowed(0, 0, 5), "nothing was scanned");
+        assert!(!sweep_allowed(0, 3, 0), "the shelf is empty");
     }
 }

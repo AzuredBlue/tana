@@ -474,6 +474,8 @@ struct Engine {
     poster_width: u32,
     /// Posters whose file was checked against `poster_width` (the check reads the JPEG header).
     poster_ok: HashSet<i32>,
+    /// Cached images of shows no longer on the shelf were swept this run.
+    images_swept: bool,
 }
 
 impl Engine {
@@ -545,6 +547,7 @@ impl Engine {
             image_tried: HashSet::new(),
             poster_width,
             poster_ok: HashSet::new(),
+            images_swept: false,
         }
     }
 
@@ -647,6 +650,7 @@ impl Engine {
             memory::release_code();
         }
         let now_s = now();
+        self.sweep_images();
         if self.sync_due.is_some_and(|t| t <= now_s) {
             self.do_sync();
             // The TLS and JSON code the sync ran should not stay resident while idle.
@@ -910,6 +914,27 @@ impl Engine {
     /// Library folders that are not there right now.
     fn missing_dirs(&self) -> Vec<PathBuf> {
         self.user.settings.library_dirs.iter().filter(|d| !d.is_dir()).cloned().collect()
+    }
+
+    /// Once per run, after startup: deletes cached posters and banners of shows that are not on
+    /// the shelf. Skipped when a library folder is missing or nothing is shown, so an unmounted
+    /// drive never empties the cache. The deletion runs on its own thread.
+    fn sweep_images(&mut self) {
+        if self.images_swept || self.scan_missed_dirs || self.shelf_dirty {
+            return;
+        }
+        let keep: HashSet<i32> = self.shelf.shows.iter().filter_map(|s| s.media.as_ref().map(|m| m.id)).collect();
+        if !images::sweep_allowed(self.missing_dirs().len(), self.library_scans.len(), keep.len()) {
+            return;
+        }
+        self.images_swept = true;
+        let (posters, banners) = (self.dirs.posters_dir.clone(), self.dirs.banners_dir.clone());
+        let _ = std::thread::Builder::new().name("tana-sweep".into()).spawn(move || {
+            let n = images::sweep_images(&[&posters, &banners], &keep);
+            if n > 0 {
+                log::info!("removed {n} cached images of shows no longer shown");
+            }
+        });
     }
 
     fn start_watcher(&mut self) {
