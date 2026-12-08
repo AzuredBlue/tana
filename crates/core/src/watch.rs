@@ -41,31 +41,57 @@ impl LibraryWatcher {
     }
 }
 
-fn relevant(event: &notify::Result<Event>) -> bool {
+/// The wait for a change to a file's contents only. A file being downloaded is written for
+/// hours; only its size and modified time change, so the folders need no quick rescan.
+const CONTENT_DEBOUNCE: Duration = Duration::from_secs(30);
+
+#[derive(Debug, PartialEq)]
+enum Change {
+    Ignore,
+    /// A file's contents or attributes changed; its name and place did not.
+    Content,
+    /// A file or folder appeared, went away or was renamed.
+    Structure,
+}
+
+fn classify(event: &notify::Result<Event>) -> Change {
+    use notify::event::{AccessKind, AccessMode, ModifyKind};
     match event {
-        Ok(e) => !matches!(e.kind, EventKind::Access(_)),
+        Ok(e) => match e.kind {
+            EventKind::Access(AccessKind::Close(AccessMode::Write)) => Change::Content,
+            EventKind::Access(_) => Change::Ignore,
+            EventKind::Modify(ModifyKind::Name(_)) => Change::Structure,
+            EventKind::Modify(_) => Change::Content,
+            _ => Change::Structure,
+        },
         // A watcher error (overflow, a folder vanished) may mean missed changes: rescan.
-        Err(_) => true,
+        Err(_) => Change::Structure,
     }
 }
 
 fn debounce(rx: mpsc::Receiver<notify::Result<Event>>, on_change: impl Fn()) {
     loop {
         // Wait for the first relevant event; a closed channel ends the thread.
-        loop {
+        let mut due = loop {
             match rx.recv() {
-                Ok(e) if relevant(&e) => break,
-                Ok(_) => {}
+                Ok(e) => match classify(&e) {
+                    Change::Ignore => {}
+                    Change::Content => break Instant::now() + CONTENT_DEBOUNCE,
+                    Change::Structure => break Instant::now() + DEBOUNCE,
+                },
                 Err(_) => return,
             }
-        }
-        let first = Instant::now();
-        // Events in the next 1.5 s fold into this one callback. A burst that never goes quiet
-        // (a long copy) therefore fires once per 1.5 s; a single change fires once, 1.5 s later.
+        };
+        // Events until `due` fold into this one callback. A burst that never goes quiet (a long
+        // copy) therefore fires once per 1.5 s, and a stream of writes to existing files once
+        // per 30 s; a new or removed file brings the callback forward to 1.5 s after it.
         loop {
-            let wait = (first + DEBOUNCE).saturating_duration_since(Instant::now());
-            match rx.recv_timeout(wait) {
-                Ok(_) => {}
+            match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
+                Ok(e) => {
+                    if classify(&e) == Change::Structure {
+                        due = due.min(Instant::now() + DEBOUNCE);
+                    }
+                }
                 Err(RecvTimeoutError::Timeout) => break,
                 Err(RecvTimeoutError::Disconnected) => return,
             }
@@ -79,6 +105,21 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn writes_to_existing_files_wait_longer_than_new_files() {
+        use notify::event::{AccessKind, AccessMode, CreateKind, DataChange, MetadataKind, ModifyKind, RemoveKind, RenameMode};
+        let of = |kind| classify(&Ok(Event::new(kind)));
+        assert_eq!(of(EventKind::Modify(ModifyKind::Data(DataChange::Any))), Change::Content);
+        assert_eq!(of(EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any))), Change::Content);
+        assert_eq!(of(EventKind::Modify(ModifyKind::Any)), Change::Content);
+        assert_eq!(of(EventKind::Access(AccessKind::Close(AccessMode::Write))), Change::Content);
+        assert_eq!(of(EventKind::Access(AccessKind::Open(AccessMode::Any))), Change::Ignore);
+        assert_eq!(of(EventKind::Create(CreateKind::File)), Change::Structure);
+        assert_eq!(of(EventKind::Remove(RemoveKind::Any)), Change::Structure);
+        assert_eq!(of(EventKind::Modify(ModifyKind::Name(RenameMode::Both))), Change::Structure);
+        assert_eq!(classify(&Err(notify::Error::generic("overflow"))), Change::Structure);
+    }
 
     #[test]
     fn fires_after_a_file_appears_and_stops_on_drop() {
