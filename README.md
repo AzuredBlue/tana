@@ -35,7 +35,6 @@ You need a recent stable Rust toolchain (edition 2024).
 
 ```sh
 cargo build --release          # target/release/tana
-tools/build.sh                 # Linux: release build linked non-PIE (smaller, faster start)
 ```
 
 On Linux, Wayland and X11 libraries are loaded at run time, so no development packages are needed
