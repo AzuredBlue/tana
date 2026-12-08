@@ -1,0 +1,28 @@
+# The show page's AniList link opens the show's AniList page, by mouse and by keyboard
+# (scripted runs only record the address). The demo show has an AniList entry.
+# warm
+# env TANA_BOOT=show-demo
+size 1280x800
+wait 800
+expect_route show:Blue Box Season 2
+expect_eq opened 
+# the link button sits right after the title
+move 591 234
+wait 100
+click 591 234
+expect_eq opened https://anilist.co/anime/178680
+# Tab walks the title bar and the page controls in paint order: the link is the 8th stop
+key Tab
+key Tab
+key Tab
+key Tab
+key Tab
+key Tab
+key Tab
+key Tab
+expect focus:show-anilist true
+key Enter
+expect_eq opened https://anilist.co/anime/178680,https://anilist.co/anime/178680
+key space
+expect_eq opened https://anilist.co/anime/178680,https://anilist.co/anime/178680,https://anilist.co/anime/178680
+shot $SHOTS/link.png

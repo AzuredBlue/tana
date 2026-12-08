@@ -33,6 +33,8 @@ pub enum Action {
     OpenFolder(PathBuf),
     /// Open a file with the system handler.
     OpenFile(PathBuf),
+    /// Open a web address in the default browser.
+    OpenUrl(String),
     CardMenu(Option<CardMenu>),
     /// Any engine command (for screens that need more than the helpers above).
     Engine(Command),
@@ -133,6 +135,12 @@ fn apply_action(st: &mut AppState, cx: &mut Cx<Msg>, a: Action) {
         // Scripted runs never start the system opener (a file manager would appear on the
         // desktop); they only record the path (script key `opened`).
         Action::OpenFolder(p) | Action::OpenFile(p) if cx.scripted() => st.opened.push(p),
+        Action::OpenUrl(u) if cx.scripted() => st.opened.push(PathBuf::from(u)),
+        Action::OpenUrl(u) => {
+            if players::open_url(&u).is_err() {
+                st.toast("Couldn't open the browser.", ToastKind::Error);
+            }
+        }
         Action::OpenFolder(p) => {
             if players::open_with_default(&p).is_err() {
                 st.toast("Couldn't open the folder.", ToastKind::Error);

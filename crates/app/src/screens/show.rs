@@ -478,10 +478,29 @@ fn draw(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, view: 
     // title, facts and actions rise a little as the page comes in
     let ty = y0 + pg.lift;
     let text_w = (w - TEXT_X - GUTTER).max(100.0);
-    // a long title wraps to three lines, growing upwards over the banner so nothing below moves
-    let lines = ui.tx.wrap(&show.title, text_w, 3, &SHOW_TITLE.s).len().max(1);
+    // a long title wraps to three lines, growing upwards over the banner so nothing below moves;
+    // with an AniList entry, room is kept after its last line for the link button
+    let link_w = if media.is_some() { 48.0 } else { 0.0 };
+    let title_w = text_w - link_w;
+    let wrapped = ui.tx.wrap(&show.title, title_w, 3, &SHOW_TITLE.s);
+    let lines = wrapped.len().max(1);
     let title_top = ty + 164.0 - (lines - 1) as f32 * SHOW_TITLE.lh;
-    ui.text_wrapped(Rect::new(TEXT_X, title_top, text_w, 0.0), 3, SHOW_TITLE.lh, &show.title, &SHOW_TITLE.s, on_surface());
+    ui.text_wrapped(Rect::new(TEXT_X, title_top, title_w, 0.0), 3, SHOW_TITLE.lh, &show.title, &SHOW_TITLE.s, on_surface());
+    if let Some(m) = media {
+        let last = wrapped.last().map_or(0.0, |l| ui.measure(l, &SHOW_TITLE.s));
+        let r = Rect::new(TEXT_X + last + 8.0, ty + 164.0 + (SHOW_TITLE.lh - 40.0) / 2.0, 40.0, 40.0);
+        // the show's soft accent, the text colour while the pointer is on it
+        let id = id("show-anilist", 0);
+        let mut pal = ui.pal;
+        pal.on_surface_variant = if ui.hovered(id) { on_surface() } else { pal.primary };
+        let plain = std::mem::replace(&mut ui.pal, pal);
+        let b = IconButton::new(id, Icon::Link).fit(40.0).show(ui, r);
+        ui.pal = plain;
+        ui.tooltip(&b, "Open on AniList");
+        if b.clicked {
+            out.push(Action::OpenUrl(format!("https://anilist.co/anime/{}", m.id)));
+        }
+    }
     if let Some(alt) = alt_title(show) {
         ui.text(Rect::new(TEXT_X, ty + 212.0, text_w, SHOW_ALT_TITLE.lh), &alt, &SHOW_ALT_TITLE.s, on_surface_variant(), Align::Left);
     }
@@ -854,6 +873,7 @@ pub fn demo_shelf(base: &Shelf) -> Shelf {
     show.list_status = Some(tana_core::model::ListStatus::Current);
     {
         let m = show.media.get_or_insert_with(Default::default);
+        m.id = 178_680;
         m.title_romaji = "Ao no Hako 2nd Season".into();
         m.format = Some("TV".into());
         m.season = Some("FALL".into());

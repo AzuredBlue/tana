@@ -103,6 +103,24 @@ pub fn open_with_default(file: &Path) -> Result<()> {
     spawn_detached(cmd).context("Could not open the file with the system's default program")
 }
 
+/// Opens a web address in the default browser (`xdg-open` on Linux, the shell's URL handler on
+/// Windows). Returns once the opener has started.
+pub fn open_url(url: &str) -> Result<()> {
+    #[cfg(windows)]
+    let cmd = {
+        let mut cmd = Command::new("rundll32");
+        cmd.arg("url.dll,FileProtocolHandler").arg(url);
+        cmd
+    };
+    #[cfg(not(windows))]
+    let cmd = {
+        let mut cmd = Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" });
+        cmd.arg(url);
+        cmd
+    };
+    spawn_detached(cmd).context("Could not open the browser")
+}
+
 /// Starts the command with no console or input, independent of tana: it keeps running when
 /// tana exits.
 fn spawn_detached(mut cmd: Command) -> Result<()> {
