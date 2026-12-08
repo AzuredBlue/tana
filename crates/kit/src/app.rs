@@ -496,6 +496,40 @@ struct State<M: Send + 'static> {
     released: bool,
     /// Frames still to paint into a buffer whose pages were released (see `populate_pages`).
     cold: u8,
+    /// Shortest time between two frames (one refresh of the window's monitor), or zero where
+    /// presenting already waits for the compositor. See `frame_gap`.
+    frame_gap: Duration,
+    /// The monitor `frame_gap` was read from: it is read again only when the window changes monitor.
+    monitor: Option<winit::monitor::MonitorHandle>,
+    /// When the last frame started painting.
+    frame_began: Instant,
+    /// A redraw held back until this time by `frame_gap`.
+    redraw_at: Option<Instant>,
+}
+
+/// On Windows presenting never blocks, so an animation would repaint as fast as the CPU allows
+/// (about 1000 frames a second at 1280x800); frames are spaced one monitor refresh apart instead.
+/// Elsewhere the compositor's buffer release already paces them.
+#[cfg(windows)]
+fn frame_gap(monitor: Option<&winit::monitor::MonitorHandle>) -> Duration {
+    let mhz = monitor.and_then(|m| m.refresh_rate_millihertz()).filter(|&m| m >= 24_000).unwrap_or(60_000);
+    Duration::from_nanos(1_000_000_000_000 / mhz as u64)
+}
+#[cfg(not(windows))]
+fn frame_gap(_: Option<&winit::monitor::MonitorHandle>) -> Duration {
+    Duration::ZERO
+}
+
+/// Asks for the next frame now, or holds it back until one `frame_gap` after the last frame
+/// began (`about_to_wait` wakes the loop then).
+fn want_frame<M: Send + 'static>(st: &mut State<M>) {
+    let due = st.frame_began + st.frame_gap;
+    if Instant::now() >= due {
+        st.redraw_at = None;
+        st.cx.win().request_redraw();
+    } else {
+        st.redraw_at = Some(due);
+    }
 }
 
 /// Internal timer token (apps use small ones): drop the shm pages after this long without a frame.
@@ -515,7 +549,30 @@ fn release_pages((ptr, len): (usize, usize)) {
         }
     }
 }
-#[cfg(not(target_os = "linux"))]
+/// Windows: the frame's DIB pages are dead once presented. `DiscardVirtualMemory` drops their
+/// contents (nothing is written to the page file) and `VirtualUnlock` on pages that were never
+/// locked takes them out of the working set; the next frame touches them back in as demand-zero
+/// faults.
+#[cfg(windows)]
+fn release_pages((ptr, len): (usize, usize)) {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn DiscardVirtualMemory(address: *mut std::ffi::c_void, size: usize) -> u32;
+        fn VirtualUnlock(address: *mut std::ffi::c_void, size: usize) -> i32;
+    }
+    const PAGE: usize = 4096;
+    let start = (ptr + PAGE - 1) & !(PAGE - 1);
+    let end = (ptr + len) & !(PAGE - 1);
+    if end > start {
+        // SAFETY: the range lies inside softbuffer's DIB, which stays mapped; its contents are
+        // never read again before the next frame repaints every pixel.
+        unsafe {
+            DiscardVirtualMemory(start as *mut std::ffi::c_void, end - start);
+            VirtualUnlock(start as *mut std::ffi::c_void, end - start);
+        }
+    }
+}
+#[cfg(not(any(target_os = "linux", windows)))]
 fn release_pages(_: (usize, usize)) {}
 
 /// Maps back the pages `release_pages` dropped, in one call: `MADV_POPULATE_WRITE` (Linux 5.14)
@@ -670,7 +727,7 @@ impl<A: App> Runner<A> {
         }
         if st.cx.redraw || st.wheel.active {
             st.cx.redraw = false;
-            st.cx.win().request_redraw();
+            want_frame(st);
         }
         if st.cx.exit {
             el.exit();
@@ -699,6 +756,8 @@ impl<A: App> Runner<A> {
             self.app.event(&mut st.cx, Event::Scroll { dx: sx, dy: sy });
         }
 
+        st.frame_began = Instant::now();
+        st.redraw_at = None;
         st.surface.resize(w, h).ok();
         st.painted = (size.width, size.height);
         st.cx.redraw = false;
@@ -782,7 +841,7 @@ impl<A: App> Runner<A> {
         }
         if st.cx.redraw || st.wheel.active {
             st.cx.redraw = false;
-            st.cx.win().request_redraw();
+            want_frame(st);
         }
     }
 }
@@ -874,6 +933,7 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
         trace("text ready");
         self.app.init(&mut cx);
         trace("app init done");
+        let monitor = if cfg!(windows) { window.current_monitor() } else { None };
         self.st = Some(State {
             cx,
             surface,
@@ -893,8 +953,26 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
             release_pending: false,
             released: false,
             cold: 0,
+            frame_gap: frame_gap(monitor.as_ref()),
+            monitor,
+            // No frame yet: the first one is never held back.
+            frame_began: Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now),
+            redraw_at: None,
         });
         self.flush(el);
+    }
+
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        let Some(st) = self.st.as_mut() else { return };
+        match st.redraw_at {
+            Some(at) if Instant::now() >= at => {
+                st.redraw_at = None;
+                st.cx.win().request_redraw();
+                el.set_control_flow(ControlFlow::Wait);
+            }
+            Some(at) => el.set_control_flow(ControlFlow::WaitUntil(at)),
+            None => el.set_control_flow(ControlFlow::Wait),
+        }
     }
 
     fn user_event(&mut self, el: &ActiveEventLoop, ev: UserEvent<A::Msg>) {
@@ -958,6 +1036,13 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
                     }
                     self.dispatch(Event::Resized { w, h });
                     self.flush(el);
+                }
+            }
+            WindowEvent::Moved(_) if cfg!(windows) => {
+                let monitor = st.cx.win().current_monitor();
+                if monitor != st.monitor {
+                    st.frame_gap = frame_gap(monitor.as_ref());
+                    st.monitor = monitor;
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
