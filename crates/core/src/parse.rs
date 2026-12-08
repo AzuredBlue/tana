@@ -766,34 +766,54 @@ mod tests {
         assert!(parse_file_name("Title.S00E01.Special.mkv").extra);
     }
 
-    /// Every real file in a real library is one numbered episode, in order within a folder.
-    /// Run with `TANA_TEST_LIBRARY=<anime dir> cargo test -p tana-core -- --ignored real_files`.
+    /// Every real file in a real library is a numbered episode, in order within its folder, or a
+    /// film: a folder with numbered episodes has at most two unnumbered videos (a film and
+    /// an extra), and a folder of films (the library root, `Movies`) any number. Season 0 specials are skipped. Run with
+    /// `TANA_TEST_LIBRARY=<anime dir> cargo test -p tana-core -- --ignored real_files`.
     #[test]
     #[ignore]
     fn real_files() {
+        fn check(dir: &Path, seen: &mut usize, depth: usize) {
+            let (mut last, mut unnumbered) = (0, 0);
+            let mut names = Vec::new();
+            let mut subdirs = Vec::new();
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if entry.path().is_dir() {
+                    subdirs.push(entry.path());
+                } else if is_video(Path::new(&name)) {
+                    names.push(name);
+                }
+            }
+            names.sort();
+            // A folder of films (nothing numbered) may hold any number of them.
+            let any_numbered = names.iter().any(|n| parse_file_name(n).episode.is_some());
+            for name in names {
+                let p = parse_file_name(&name);
+                *seen += 1;
+                if p.special.is_some() {
+                    continue;
+                }
+                let Some(e) = p.episode else {
+                    unnumbered += 1;
+                    assert!(!any_numbered || unnumbered <= 2, "{}: no episode in {name}", dir.display());
+                    continue;
+                };
+                assert!(!p.extra && p.range.is_none(), "{name}");
+                assert!(e > last, "{name}: {e} after {last}");
+                last = e;
+            }
+            if depth < 3 {
+                for sub in subdirs {
+                    check(&sub, seen, depth + 1);
+                }
+            }
+        }
         let root = std::path::PathBuf::from(
             std::env::var_os("TANA_TEST_LIBRARY").expect("set TANA_TEST_LIBRARY to an anime folder"),
         );
         let mut seen = 0;
-        // Skip loose files at the top (Windows leaves a desktop.ini there).
-        for dir in std::fs::read_dir(root).unwrap().flatten().filter(|d| d.path().is_dir()) {
-            let mut last = 0;
-            let mut names: Vec<_> = std::fs::read_dir(dir.path())
-                .unwrap()
-                .flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|n| is_video(Path::new(n)))
-                .collect();
-            names.sort();
-            for name in names {
-                let p = parse_file_name(&name);
-                let e = p.episode.unwrap_or_else(|| panic!("no episode in {name}"));
-                assert!(!p.extra && p.range.is_none(), "{name}");
-                assert!(e > last, "{name}: {e} after {last}");
-                last = e;
-                seen += 1;
-            }
-        }
+        check(&root, &mut seen, 0);
         assert!(seen > 0);
     }
 

@@ -74,8 +74,6 @@ fn is_hidden(name: &str) -> bool {
     name.starts_with('.')
         || name == "$RECYCLE.BIN"
         || name.eq_ignore_ascii_case("System Volume Information")
-        // What the user set aside to throw away is not part of the library.
-        || name.eq_ignore_ascii_case("To Delete")
 }
 
 fn name_of(path: &Path) -> String {
@@ -775,7 +773,10 @@ mod tests {
         let scans = scan_library(&[root]);
         assert!(!scans.is_empty());
         for s in &scans {
-            assert!(s.files.iter().all(|f| f.parsed.episode.is_some()), "{}", s.name);
+            // A film (with an extra or two) has no numbers; a series numbers its episodes, with at
+            // most a film or an extra beside them.
+            let unnumbered = s.files.iter().filter(|f| f.parsed.episode.is_none() && !f.parsed.extra).count();
+            assert!(unnumbered <= 2, "{}", s.name);
         }
     }
 
@@ -934,14 +935,5 @@ mod tests {
         touch(&show.join("Show - S00E01.mkv"), 1);
         let scan = &scan_folder(&show, None)[0];
         assert_eq!(scan.files.iter().filter(|f| f.parsed.extra).count(), 1);
-    }
-
-    #[test]
-    fn the_to_delete_folder_is_not_a_show() {
-        let dir = TempDir::new();
-        touch(&dir.0.join("To Delete/Eva30thanim-subbed.mkv"), 1);
-        touch(&dir.0.join("Nichijou/Nichijou - 01.mkv"), 1);
-        let names: Vec<_> = scan_library(&[dir.0.clone()]).into_iter().map(|s| s.name).collect();
-        assert_eq!(names, ["Nichijou"]);
     }
 }
