@@ -818,6 +818,16 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
             if let Ok(icon) = winit::window::Icon::from_resource(1, None) {
                 attrs = attrs.with_window_icon(Some(icon));
             }
+            // Windows' default placement cascades from the top-left; center on the
+            // primary monitor instead, like most desktop apps.
+            if let Some(m) = el.primary_monitor() {
+                let s = m.scale_factor();
+                let (mw, mh) = (m.size().width as f64, m.size().height as f64);
+                let (w, h) = (o.size.0 * s, o.size.1 * s);
+                let x = m.position().x as f64 + ((mw - w) / 2.0).max(0.0);
+                let y = m.position().y as f64 + ((mh - h) / 2.0).max(0.0);
+                attrs = attrs.with_position(winit::dpi::PhysicalPosition::new(x as i32, y as i32));
+            }
         }
         let Ok(window) = el.create_window(attrs) else {
             el.exit();
