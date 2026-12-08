@@ -304,5 +304,8 @@ fn main() {
         st.prefetch_posters(waker, WindowOpts::default().size);
     }
     let app = Tana { st, ui: UiState::new(theme::palette()), actions: Vec::new(), start_sent: false, focus: None, polled: false, scale_file: plain.then_some(scale_file), clock_due: None, clock_armed: None };
-    tana_kit::run(app, WindowOpts::default());
+    tana_kit::run(
+        app,
+        WindowOpts { icon_rgba: Some((tana_core::menu::WINDOW_ICON_RGBA, 32)), ..WindowOpts::default() },
+    );
 }

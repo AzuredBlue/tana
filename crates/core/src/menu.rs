@@ -6,6 +6,20 @@ use std::io;
 
 use crate::memory;
 
+/// The window icon for X11: 32x32 RGBA pixels.
+pub const WINDOW_ICON_RGBA: &[u8] = include_bytes!("../assets/icon/tana-32.rgba");
+
+/// The icon theme files, relative to `icons/hicolor`.
+#[cfg(not(windows))]
+const ICONS: [(&str, &[u8]); 6] = [
+    ("scalable/apps/tana.svg", include_bytes!("../assets/icon/tana.svg")),
+    ("16x16/apps/tana.png", include_bytes!("../assets/icon/tana-16.png")),
+    ("24x24/apps/tana.png", include_bytes!("../assets/icon/tana-24.png")),
+    ("32x32/apps/tana.png", include_bytes!("../assets/icon/tana-32.png")),
+    ("48x48/apps/tana.png", include_bytes!("../assets/icon/tana-48.png")),
+    ("256x256/apps/tana.png", include_bytes!("../assets/icon/tana-256.png")),
+];
+
 /// Writes or refreshes the menu entry on its own short-lived thread. Does nothing in debug
 /// builds, or in runs on test folders and headless runs.
 pub fn add_in_background() {
@@ -27,7 +41,33 @@ pub fn add_in_background() {
 fn add() -> io::Result<()> {
     let dirs = crate::players::desktop_dirs();
     let Some((user, system)) = dirs.split_first() else { return Ok(()) };
-    write_entry(user, system, &std::env::current_exe()?, &stamp_path())
+    let ours = write_entry(user, system, &std::env::current_exe()?, &stamp_path())?;
+    match user.parent() {
+        Some(data) if ours => install_icons(&data.join("icons").join("hicolor")),
+        _ => Ok(()),
+    }
+}
+
+/// Copies the icon into the user's icon theme (`hicolor`), file by file. A file that is already
+/// there is left alone, so nothing tana did not create is replaced.
+#[cfg(not(windows))]
+fn install_icons(hicolor: &std::path::Path) -> io::Result<()> {
+    use std::io::Write;
+    for (name, data) in ICONS {
+        let path = hicolor.join(name);
+        if path.symlink_metadata().is_ok() {
+            continue;
+        }
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => file.write_all(data)?,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// Marks a .desktop file as written by tana.
@@ -42,30 +82,31 @@ fn stamp_path() -> std::path::PathBuf {
 
 /// Writes `tana.desktop` into `user` (an `applications` folder) for the program at `exe`, unless
 /// a `system` folder already has one (a package) or the user's file is not ours. An entry of ours
-/// only gets its `Exec=` line updated, so the user's own edits stay. Once `stamp` exists, a
-/// missing entry is not made again.
+/// only gets its `Exec=` line updated (and the old generic `Icon=` replaced), so the user's own
+/// edits stay. Once `stamp` exists, a missing entry is not made again. Returns whether the user
+/// folder holds an entry of ours afterwards.
 #[cfg(not(windows))]
 fn write_entry(
     user: &std::path::Path,
     system: &[std::path::PathBuf],
     exe: &std::path::Path,
     stamp: &std::path::Path,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     // The name matches the window's app id, so the desktop ties the window to the entry.
     let file = format!("{}.desktop", crate::paths::APP_NAME);
     if system.iter().any(|dir| dir != user && dir.join(&file).exists()) {
-        return Ok(());
+        return Ok(false);
     }
     let text = entry(exe)?;
     let path = user.join(&file);
     if path.is_symlink() {
-        return Ok(());
+        return Ok(false);
     }
     let text = match std::fs::read(&path) {
         Ok(old) => {
             let old = String::from_utf8_lossy(&old);
             if !old.lines().any(|l| l.trim() == MARK) {
-                return Ok(());
+                return Ok(false);
             }
             let ours = text.lines().find(|l| l.starts_with("Exec=")).unwrap_or_default();
             let mut changed = false;
@@ -74,22 +115,26 @@ fn write_entry(
                 .split_inclusive('\n')
                 .map(|line| {
                     let body = line.trim_end_matches(['\r', '\n']);
+                    if body == OLD_ICON {
+                        changed = true;
+                        return format!("{ICON}{}", &line[body.len()..]);
+                    }
                     if seen || !body.starts_with("Exec=") {
                         return line.to_string();
                     }
                     seen = true;
-                    changed = body != ours;
+                    changed |= body != ours;
                     format!("{ours}{}", &line[body.len()..])
                 })
                 .collect();
             if !changed {
-                return Ok(());
+                return Ok(true);
             }
             new
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             if stamp.exists() {
-                return Ok(());
+                return Ok(false);
             }
             text
         }
@@ -102,8 +147,15 @@ fn write_entry(
     if let Some(dir) = stamp.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(stamp, b"")
+    std::fs::write(stamp, b"")?;
+    Ok(true)
 }
+
+#[cfg(not(windows))]
+const ICON: &str = "Icon=tana";
+/// The icon earlier versions wrote.
+#[cfg(not(windows))]
+const OLD_ICON: &str = "Icon=applications-multimedia";
 
 #[cfg(not(windows))]
 fn entry(exe: &std::path::Path) -> io::Result<String> {
@@ -114,7 +166,7 @@ fn entry(exe: &std::path::Path) -> io::Result<String> {
         .ok_or_else(|| io::Error::other(format!("a menu entry cannot name {}", exe.display())))?;
     Ok(format!(
         "[Desktop Entry]\nType=Application\nName={name}\nComment=Anime shelf\nExec={exec}\n\
-         Icon=applications-multimedia\nTerminal=false\nCategories=AudioVideo;Video;\nStartupWMClass={name}\n{MARK}\n",
+         {ICON}\nTerminal=false\nCategories=AudioVideo;Video;\nStartupWMClass={name}\n{MARK}\n",
         name = crate::paths::APP_NAME,
         exec = exec_value(exe),
     ))
@@ -218,6 +270,7 @@ mod tests {
         assert!(first.starts_with("[Desktop Entry]\nType=Application\nName=tana\n"));
         assert!(first.contains("\nExec=\"/opt/tana\"\n"));
         assert!(first.contains("\nStartupWMClass=tana\n"));
+        assert!(first.contains("\nIcon=tana\n"));
         assert!(first.ends_with("\nX-Tana-Managed=true\n"));
 
         write_entry(&user, &[], Path::new("/new/place/tana"), &tmp.0.join("stamp")).unwrap();
@@ -241,6 +294,44 @@ mod tests {
         let moved = read(&user);
         assert_eq!(moved, edited.replace("\"/opt/tana\"", "\"/new/tana\""));
         assert!(moved.contains("Name=My shelf\n") && moved.contains("NoDisplay=true\n"));
+    }
+
+    #[test]
+    fn the_old_generic_icon_becomes_ours() {
+        let tmp = TempDir::new();
+        let stamp = tmp.0.join("stamp");
+        let user = tmp.0.join("apps");
+        write_entry(&user, &[], Path::new("/opt/tana"), &stamp).unwrap();
+        let old = read(&user).replace("Icon=tana", "Icon=applications-multimedia");
+        std::fs::write(user.join("tana.desktop"), &old).unwrap();
+        assert!(write_entry(&user, &[], Path::new("/opt/tana"), &stamp).unwrap());
+        assert_eq!(read(&user), old.replace("Icon=applications-multimedia", "Icon=tana"));
+
+        // an icon the user chose stays
+        let chosen = old.replace("Icon=applications-multimedia", "Icon=my-icon");
+        std::fs::write(user.join("tana.desktop"), &chosen).unwrap();
+        write_entry(&user, &[], Path::new("/opt/tana"), &stamp).unwrap();
+        assert_eq!(read(&user), chosen);
+    }
+
+    #[test]
+    fn icons_are_installed_once_and_never_replace_files() {
+        let tmp = TempDir::new();
+        let hicolor = tmp.0.join("icons/hicolor");
+        install_icons(&hicolor).unwrap();
+        for (name, data) in ICONS {
+            assert_eq!(std::fs::read(hicolor.join(name)).unwrap(), data);
+        }
+        let mine = hicolor.join("48x48/apps/tana.png");
+        std::fs::write(&mine, b"mine").unwrap();
+        install_icons(&hicolor).unwrap();
+        assert_eq!(std::fs::read(&mine).unwrap(), b"mine");
+    }
+
+    #[test]
+    fn the_embedded_icons_are_valid() {
+        assert!(ICONS.iter().filter(|(n, _)| n.ends_with(".png")).all(|(_, d)| d.starts_with(b"\x89PNG")));
+        assert_eq!(WINDOW_ICON_RGBA.len(), 32 * 32 * 4);
     }
 
     #[test]

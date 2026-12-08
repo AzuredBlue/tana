@@ -89,6 +89,10 @@ pub struct WindowOpts {
     pub decorations: bool,
     /// Width of the invisible resize border (logical px) when there are no decorations.
     pub resize_border: f32,
+    /// Window icon for X11 as square RGBA pixels and the side length. Wayland takes the icon
+    /// from the desktop entry that matches `app_id`; Windows loads icon resource 1 of the
+    /// executable.
+    pub icon_rgba: Option<(&'static [u8], u32)>,
 }
 
 impl Default for WindowOpts {
@@ -100,6 +104,7 @@ impl Default for WindowOpts {
             min_size: (640.0, 400.0),
             decorations: false,
             resize_border: 6.0,
+            icon_rgba: None,
         }
     }
 }
@@ -788,7 +793,7 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
             return;
         }
         let o = &self.opts;
-        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        #[cfg_attr(not(any(target_os = "linux", windows)), allow(unused_mut))]
         let mut attrs = Window::default_attributes()
             .with_title(o.title.clone())
             .with_inner_size(LogicalSize::new(o.size.0, o.size.1))
@@ -800,6 +805,19 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
             use winit::platform::x11::WindowAttributesExtX11;
             attrs = WindowAttributesExtWayland::with_name(attrs, o.app_id.clone(), "");
             attrs = WindowAttributesExtX11::with_name(attrs, o.app_id.clone(), o.app_id.clone());
+            if let Some((rgba, side)) = o.icon_rgba
+                && let Ok(icon) = winit::window::Icon::from_rgba(rgba.to_vec(), side, side)
+            {
+                attrs = attrs.with_window_icon(Some(icon));
+            }
+        }
+        #[cfg(windows)]
+        {
+            use winit::platform::windows::IconExtWindows;
+            // Embedded by the binary's build script; no decoding at run time.
+            if let Ok(icon) = winit::window::Icon::from_resource(1, None) {
+                attrs = attrs.with_window_icon(Some(icon));
+            }
         }
         let Ok(window) = el.create_window(attrs) else {
             el.exit();

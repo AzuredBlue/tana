@@ -14,3 +14,6 @@ tana-kit.workspace = true
 # kdialog/zenity/yad as child processes (see picker.rs).
 [target.'cfg(windows)'.dependencies]
 rfd = { version = "0.17", default-features = false }
+
+[build-dependencies]
+embed-resource = "3.0.12"
