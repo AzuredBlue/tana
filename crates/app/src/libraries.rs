@@ -96,6 +96,8 @@ fn parent_name(p: &Path) -> String {
 
 /// The row key of the continue slot (one show, drawn as the hero).
 pub const CONTINUE: u32 = 10;
+/// The row key of "Not on your list".
+pub const NOT_ON_LIST: u32 = 6;
 
 /// Home is built around what someone opening it wants: to go on with the show they were
 /// watching, or to switch to another one. So, in order:
@@ -108,7 +110,9 @@ pub const CONTINUE: u32 = 10;
 /// 4. Ready to start, Recently added per library.
 /// 5. Paused and dropped: started shows with a folder whose AniList status is Paused or Dropped,
 ///    most recently watched first. They are in none of the rows above.
-/// 6. On your list, not downloaded.
+/// 6. Not on your list (`NOT_ON_LIST`): downloaded shows the user's list does not hold (found by a
+///    search), not started, most recently added file first. A started one goes by the rows above.
+/// 7. On your list, not downloaded.
 pub fn home_rows(shelf: &Shelf, libs: &[Library], assign: &[Option<usize>]) -> Vec<HomeRow> {
     let shows = &shelf.shows;
     // shows of a hidden library are off the home page (greyed ones belong to none)
@@ -120,6 +124,11 @@ pub fn home_rows(shelf: &Shelf, libs: &[Library], assign: &[Option<usize>]) -> V
     };
     let mut rows = Vec::new();
     let recent = |v: &mut Vec<usize>| v.sort_by_key(|&i| std::cmp::Reverse(shows[i].last_watched_at));
+
+    // With a list, a show linked to an entry the list lacks is not on it. Until the user starts
+    // it, it lives in its own row instead of "Ready to start".
+    let has_list = shows.iter().any(|s| s.list_status.is_some());
+    let unlisted = |i: usize| has_list && shows[i].media.is_some() && shows[i].list_status.is_none() && shows[i].progress == 0;
 
     let shelved = |i: usize| matches!(shows[i].list_status, Some(ListStatus::Paused | ListStatus::Dropped));
     let mut next: Vec<usize> = (0..shows.len())
@@ -150,6 +159,7 @@ pub fn home_rows(shelf: &Shelf, libs: &[Library], assign: &[Option<usize>]) -> V
         .filter(|&i| {
             let s = &shows[i];
             with_folder(i)
+                && !unlisted(i)
                 && s.progress == 0
                 && (s.next_episode.is_some() || s.unwatched_downloaded > 0)
                 && !matches!(s.list_status, Some(ListStatus::Completed | ListStatus::Dropped | ListStatus::Paused))
@@ -168,6 +178,10 @@ pub fn home_rows(shelf: &Shelf, libs: &[Library], assign: &[Option<usize>]) -> V
     let mut shelved_rows: Vec<usize> = (0..shows.len()).filter(|&i| with_folder(i) && shows[i].progress > 0 && shelved(i)).collect();
     recent(&mut shelved_rows);
     rows.push(HomeRow { key: 5, title: "Paused and dropped".into(), shows: cap(shelved_rows), see_all: None });
+
+    let mut off_list: Vec<usize> = (0..shows.len()).filter(|&i| with_folder(i) && unlisted(i)).collect();
+    off_list.sort_by_key(|&i| std::cmp::Reverse(shows[i].last_file_at));
+    rows.push(HomeRow { key: NOT_ON_LIST, title: "Not on your list".into(), shows: cap(off_list), see_all: None });
 
     let greyed: Vec<usize> = (0..shows.len()).filter(|&i| shows[i].is_greyed()).collect();
     rows.push(HomeRow { key: 3, title: "On your list, not downloaded".into(), shows: cap(greyed), see_all: None });
@@ -285,6 +299,41 @@ mod tests {
         let keys: Vec<u32> = rows.iter().map(|r| r.key).collect();
         let pos = |k: u32| keys.iter().position(|&x| x == k).unwrap();
         assert!(pos(100) < pos(5), "after Recently added");
+    }
+
+    #[test]
+    fn shows_the_list_does_not_hold_have_their_own_row() {
+        let settings = Settings { library_dirs: vec!["/a/Anime".into()], ..Default::default() };
+        let on_list = |mut s: Show| {
+            s.list_status = Some(ListStatus::Planning);
+            s
+        };
+        let off = |name: &str, at: i64| {
+            let mut s = show("/a/Anime", "", name, false);
+            s.media = Some(Media::default());
+            s.last_file_at = at;
+            s
+        };
+        let mut started = off("Started", 400);
+        (started.progress, started.last_watched_at) = (1, 50);
+        let shelf = Shelf {
+            shows: vec![on_list(show("/a/Anime", "", "Listed", false)), off("Old", 100), off("New", 300), started, show("/a/Anime", "", "Unmatched", false)],
+            ..Default::default()
+        };
+        let (libs, assign) = libraries(&shelf, &settings);
+        let rows = home_rows(&shelf, &libs, &assign);
+        let row = |k: u32| rows.iter().find(|r| r.key == k).map(|r| r.shows.clone()).unwrap_or_default();
+        assert_eq!(row(NOT_ON_LIST), [2, 1], "most recently added first; started and unmatched ones are not in it");
+        assert_eq!(rows.iter().find(|r| r.key == NOT_ON_LIST).unwrap().title, "Not on your list");
+        assert!(row(2).iter().all(|i| ![1, 2].contains(i)), "not also in Ready to start");
+        assert_eq!(row(CONTINUE), [3], "a started one goes on like any show");
+        let keys: Vec<u32> = rows.iter().map(|r| r.key).collect();
+        let pos = |k: u32| keys.iter().position(|&x| x == k).unwrap();
+        assert!(pos(100) < pos(NOT_ON_LIST));
+        // Without a list at all nothing is "off" it.
+        let shelf = Shelf { shows: vec![off("Old", 100)], ..Default::default() };
+        let (libs, assign) = libraries(&shelf, &settings);
+        assert!(home_rows(&shelf, &libs, &assign).iter().all(|r| r.key != NOT_ON_LIST));
     }
 
     #[test]
