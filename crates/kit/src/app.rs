@@ -436,7 +436,7 @@ impl<M: Send + 'static> Cx<M> {
 
 // ---- runner --------------------------------------------------------------------------------
 
-const LINE_PX: f32 = 48.0;
+const LINE_PX: f32 = 64.0;
 const SCROLL_TAU: f32 = 0.040;
 
 struct Wheel {
@@ -1089,7 +1089,8 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
                 let (x, y) = (position.x as f32 / scale, position.y as f32 / scale);
                 st.cx.mouse = (x, y);
                 let (w, h) = st.cx.size;
-                let b = if self.opts.decorations || st.cx.win().is_maximized() { 0.0 } else { self.opts.resize_border };
+                // while the left button is held (a drag that may leave the window) there are no resize edges
+                let b = if self.opts.decorations || st.press.is_some() || st.cx.win().is_maximized() { 0.0 } else { self.opts.resize_border };
                 let edge = if b > 0.0 { edge_at(x, y, w, h, b) } else { None };
                 let was_edge = st.edge.is_some();
                 st.edge = edge;
@@ -1102,6 +1103,8 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
                 }
                 self.flush(el);
             }
+            // a drag keeps the pointer: it is still followed outside and left on release
+            WindowEvent::CursorLeft { .. } if st.press.is_some() => {}
             WindowEvent::CursorLeft { .. } => {
                 st.edge = None;
                 st.cx.mouse = (-1.0, -1.0);
@@ -1136,6 +1139,13 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
                     {
                         let count = st.last_click.map(|l| l.3).unwrap_or(1);
                         self.dispatch(Event::Click { button: b, x, y, count });
+                    }
+                    let st = self.st.as_mut().unwrap();
+                    let (w, h) = st.cx.size;
+                    if b == MouseButton::Left && (!(0.0..w).contains(&x) || !(0.0..h).contains(&y)) {
+                        // a drag that ended outside the window
+                        st.cx.mouse = (-1.0, -1.0);
+                        self.dispatch(Event::MouseLeave);
                     }
                 }
                 self.flush(el);
