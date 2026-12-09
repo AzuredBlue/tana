@@ -104,7 +104,8 @@ pub const NOT_ON_LIST: u32 = 6;
 /// 1. Continue (`CONTINUE`): the most recently watched show (the newer of tana's own progress
 ///    time and AniList's `updatedAt`, see `Show::last_watched_at`) whose next episode is on disk.
 ///    A caught-up show never takes it: the slot goes to the next show that has something to play.
-/// 2. Keep watching: the other started shows with their next episode on disk, same order.
+/// 2. Keep watching: the other started shows with their next episode on disk, same order, and
+///    the unstarted ones the list marks as watching (Current or Repeating).
 /// 3. Waiting for episodes: started shows with nothing to play yet, because the next episode
 ///    has not aired or is not downloaded (finished shows are not waiting for anything).
 ///    Rows 1 to 3 only hold shows being watched (AniList Current or Repeating, or no list status).
@@ -135,12 +136,14 @@ pub fn home_rows(shelf: &Shelf, libs: &[Library], assign: &[Option<usize>]) -> V
     let shelved = |i: usize| matches!(shows[i].list_status, Some(ListStatus::Paused | ListStatus::Dropped));
     // Only shows being watched go on: planned, finished, paused and dropped ones do not.
     let active = |i: usize| matches!(shows[i].list_status, None | Some(ListStatus::Current | ListStatus::Repeating));
+    // A show the list marks as watching is meant to be watched even before its first episode.
+    let on_watching = |i: usize| matches!(shows[i].list_status, Some(ListStatus::Current | ListStatus::Repeating));
     let mut next: Vec<usize> = (0..shows.len())
-        .filter(|&i| with_folder(i) && active(i) && shows[i].progress > 0 && shows[i].next_episode.is_some())
+        .filter(|&i| with_folder(i) && active(i) && (shows[i].progress > 0 || on_watching(i)) && shows[i].next_episode.is_some())
         .collect();
     recent(&mut next);
-    if !next.is_empty() {
-        let first = next.remove(0);
+    if let Some(pos) = next.iter().position(|&i| shows[i].progress > 0) {
+        let first = next.remove(pos);
         rows.push(HomeRow { key: CONTINUE, title: "Continue watching".into(), shows: vec![first], see_all: None });
     }
     rows.push(HomeRow { key: 1, title: "Keep watching".into(), shows: cap(next), see_all: None });
@@ -166,6 +169,7 @@ pub fn home_rows(shelf: &Shelf, libs: &[Library], assign: &[Option<usize>]) -> V
                 && !unlisted(i)
                 && (s.progress == 0 || s.list_status == Some(ListStatus::Planning))
                 && (s.next_episode.is_some() || s.unwatched_downloaded > 0)
+                && !(on_watching(i) && s.next_episode.is_some())
                 && !matches!(s.list_status, Some(ListStatus::Completed | ListStatus::Dropped | ListStatus::Paused))
         })
         .collect();
