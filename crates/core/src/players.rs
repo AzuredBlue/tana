@@ -132,11 +132,47 @@ fn spawn_detached(mut cmd: Command) -> Result<()> {
         cmd.creation_flags(0x0000_0008 | 0x0000_0200);
     }
     let mut child = cmd.spawn()?;
+    #[cfg(target_os = "linux")]
+    let program = cmd.get_program().to_owned();
     // Reap it when it exits, so no zombie remains on Unix.
     let _ = std::thread::Builder::new().name("tana-reap".into()).stack_size(64 * 1024).spawn(move || {
+        #[cfg(target_os = "linux")]
+        move_to_own_scope(Path::new(&program), child.id());
         let _ = child.wait();
     });
     Ok(())
+}
+
+/// Desktops add up memory and CPU per systemd unit, and a child starts in its parent's unit, so
+/// a player would be reported as part of tana. This moves the process into a scope of its own.
+/// Without a systemd user session nothing happens.
+#[cfg(target_os = "linux")]
+fn move_to_own_scope(program: &Path, pid: u32) {
+    let (unit, pid) = (scope_name(program, pid), pid.to_string());
+    let _ = Command::new("busctl")
+        .args(["--user", "--quiet", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1"])
+        .args(["org.freedesktop.systemd1.Manager", "StartTransientUnit", "ssa(sv)a(sa(sv))"])
+        .args([unit.as_str(), "fail", "3", "PIDs", "au", "1", pid.as_str()])
+        .args(["Slice", "s", "app.slice", "CollectMode", "s", "inactive-or-failed", "0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// `app-<program>-<pid>.scope`, the form desktops read the application's name from. Anything but
+/// letters, digits, `_` and `.` is escaped, because `-` separates the parts.
+#[cfg(target_os = "linux")]
+fn scope_name(program: &Path, pid: u32) -> String {
+    let name = program.file_name().unwrap_or_default().to_string_lossy();
+    let escaped: String = name
+        .bytes()
+        .map(|b| match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'.' => (b as char).to_string(),
+            _ => format!("\\x{b:02x}"),
+        })
+        .collect();
+    format!("app-{escaped}-{pid}.scope")
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -680,6 +716,13 @@ MimeType=video/x-matroska;
         assert_eq!(find_desktop_file("kde-haruna.desktop", &dirs), Some(apps.join("kde/haruna.desktop")));
         assert_eq!(find_desktop_file("vlc.desktop", &dirs), None);
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scope_names_escape_the_separator() {
+        assert_eq!(scope_name(Path::new("/usr/bin/mpv"), 42), "app-mpv-42.scope");
+        assert_eq!(scope_name(Path::new("xdg-open"), 7), "app-xdg\\x2dopen-7.scope");
     }
 
     #[test]
