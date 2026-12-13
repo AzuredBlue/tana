@@ -29,7 +29,9 @@ pub struct State {
     pub positioned: bool,
 }
 
-const THUMB_KEY: u64 = 1 << 40;
+/// Cache keys of the sheet's thumbnails: poster keys are AniList ids and the show page's banners
+/// use bit 40, so this bit keeps all three apart.
+const THUMB_KEY: u64 = 1 << 41;
 
 /// "File 25 plays as episode 1": what the offset does to the first file's number.
 pub fn numbering_example(raw: Option<u32>, offset: i32) -> Option<String> {
