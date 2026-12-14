@@ -1,9 +1,10 @@
 //! Design tokens: the Material 3 dark scheme, the M3 type scale and the layout metrics.
 //!
 //! The colour scheme is generated at runtime (the Expressive variant, dark: the seed's hue tints
-//! every surface, not only the accents) from the seed the user picks in the app settings. `apply` sets it at the start of every frame; screens read roles through the
-//! functions below (`primary()`, `on_surface()`, ...) and components through `ui.pal`. The
-//! constants are the scheme of the default seed `#8DA2F5`, for code that runs before any frame.
+//! every surface, not only the accents) from the seed the user picks in the app settings. `apply`
+//! sets it at the start of every frame; screens read roles through the functions below
+//! (`primary()`, `on_surface()`, ...) and components through `ui.pal`. The constants are the
+//! scheme of the default seed `#8DA2F5`, for code that runs before any frame.
 
 use std::cell::Cell;
 
