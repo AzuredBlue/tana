@@ -24,7 +24,7 @@ pub mod widgets;
 
 pub use app::{App, Cursor, Cx, Event, ImeEvent, Key, KeyEvent, Mods, MouseButton, Proxy, WindowOpts, run};
 pub use components::{Chip, ChipKind, ChipResponse, DialogResult, DialogSpec, GroupButton, GroupItem, IconButton, IconVariant, IconWidth, SheetFrame, SnackTone, Tab, TabKind};
-pub use hct::Accents;
+pub use hct::{Accents, Variant};
 pub use icons::{Icon, Mask, icon};
 pub use image::{Image, ImageCache, Source};
 pub use m3::{FieldKind, FieldOpts, ListItem, ListResponse, Trailing};

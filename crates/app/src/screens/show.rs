@@ -358,8 +358,8 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
 
     let enter = ui.animate_from(id("show-enter", 0), 1.0, 0.0, Motion::EFFECTS_DEFAULT);
     let lift = ui.animate_from(id("show-lift", 0), 16.0, 0.0, Motion::SPATIAL_DEFAULT);
-    // per-show accent roles: Tonal Spot from the colours read from the show's images (else
-    // AniList's cover colour); the surfaces stay on the app scheme. The page fades its accents
+    // per-show accent roles: from the colours read from the show's images (else AniList's
+    // cover colour), harmonized with the app seed; the surfaces stay on the app scheme. The page fades its accents
     // in from the app's, and fades again if the colours are read while it is open.
     let base = ui.pal;
     let seed = show.accent_seed().map(rgb_u32);
@@ -369,10 +369,10 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     };
     let owner = media_id.map_or(u64::MAX, |m| m as u64);
     let mut fade = ACCENT_FADE.take();
-    ui.pal = SeedFade::step(&mut fade, ui, "show-accent", owner, seed, base, target);
+    ui.pal = SeedFade::step(&mut fade, ui, "show-accent", owner, fade_key(seed), base, target);
     ACCENT_FADE.set(fade);
     // the banner fades into the page through the show's tint, so the page carries on from it
-    let tint_c = show.tint_seed().map(|c| Color::rgb(rgb_u32(c)));
+    let tint_c = show.tint_seed().map(|c| harmonized(rgb_u32(c)));
     let tint_t = ui.animate(id("show-tint", owner as u32), f32::from(tint_c.is_some()), Motion::EFFECTS_DEFAULT).clamp(0.0, 1.0);
     let tint = tint_c.map(|c| (c, tint_t));
     let page = Page {

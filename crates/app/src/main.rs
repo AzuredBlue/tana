@@ -152,7 +152,6 @@ impl App for Tana {
                 c.poll();
             }
         }
-        p.clear(theme::ground());
         let (st, actions) = (&mut self.st, &mut self.actions);
         let focus = &mut self.focus;
         self.ui.reduce_motion = st.settings.reduce_motion;

@@ -5,9 +5,9 @@ use std::collections::HashMap;
 
 use tana_core::library::{Shelf, Show};
 use crate::clock::now;
-use tana_kit::hct::{tinted, tonal_spot_dark};
+use tana_kit::hct::{scheme_dark, tinted};
 use tana_kit::ui::id;
-use tana_kit::{Align, Button, ButtonSize, ButtonVariant, Color, Cursor, HScroll, Icon, IconButton, IconVariant, Palette, Rect, Scroll, Source, Ui};
+use tana_kit::{Align, Button, ButtonSize, ButtonVariant, Color, Cursor, HScroll, Icon, IconButton, IconVariant, Palette, Rect, Scroll, Source, Ui, Variant};
 
 use super::card;
 use crate::action::Action;
@@ -203,8 +203,10 @@ pub fn ago(secs: i64) -> String {
 }
 
 /// The hero's scheme: the show's accents over the app scheme, with a dark container tinted with
-/// the show's hue as `surface_container_high` and the text roles over it. Worked out once per
-/// seed (the HCT solves), then laid over the app scheme of the frame.
+/// the show's hue as `surface_container_high` and the text roles over it. The show's colour is
+/// first harmonized with the app seed, so the hero keeps the artwork's colour while sharing the
+/// user's. Worked out once per seed pair (the HCT solves), then laid over the app scheme of the
+/// frame.
 fn hero_colours(seed: Option<u32>, base: &Palette) -> Palette {
     #[derive(Clone, Copy)]
     struct Own {
@@ -214,22 +216,24 @@ fn hero_colours(seed: Option<u32>, base: &Palette) -> Palette {
         track: Color,
     }
     thread_local! {
-        static LAST: std::cell::Cell<Option<(u32, Own)>> = const { std::cell::Cell::new(None) };
+        static LAST: std::cell::Cell<Option<((u32, u32), Own)>> = const { std::cell::Cell::new(None) };
     }
     let Some((seed, accents)) = seed.and_then(|s| cached_accents(s).map(|a| (s, a))) else {
         return *base;
     };
+    let key = (seed, app_seed());
     let own = match LAST.get() {
-        Some((s, o)) if s == seed => o,
+        Some((k, o)) if k == key => o,
         _ => {
-            let scheme = tonal_spot_dark(Color::rgb(seed));
+            let colour = harmonized(seed);
+            let scheme = scheme_dark(colour, Variant::Expressive);
             let o = Own {
-                ground: tinted(Color::rgb(seed), 12.0, 15.0),
+                ground: tinted(colour, 16.0, 15.0),
                 on: scheme.on_surface,
                 variant: scheme.on_surface_variant,
-                track: tinted(Color::rgb(seed), 16.0, 26.0),
+                track: tinted(colour, 20.0, 26.0),
             };
-            LAST.set(Some((seed, o)));
+            LAST.set(Some((key, o)));
             o
         }
     };
@@ -254,7 +258,7 @@ fn hero_slot(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shel
     let target = hero_colours(seed, &base);
     let owner = card::poster_key(show).unwrap_or(idx as u64 | 1 << 40);
     let mut fade = HERO_FADE.take();
-    let hc = SeedFade::step(&mut fade, ui, "hero-colours", owner, seed, target, target);
+    let hc = SeedFade::step(&mut fade, ui, "hero-colours", owner, fade_key(seed), target, target);
     HERO_FADE.set(fade);
     ui.p.fill_rounded_rect(r, 28.0, hc.surface_container_high);
 
@@ -339,7 +343,10 @@ fn hero_slot(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shel
 
 #[cfg(test)]
 mod tests {
-    use super::ago;
+    use tana_kit::hct::contrast_ratio as cr;
+
+    use super::{ago, hero_colours};
+    use crate::theme::{SEEDS, scheme_for, set_app_seed_for_test};
 
     #[test]
     fn ago_reads_naturally() {
@@ -350,5 +357,32 @@ mod tests {
         assert_eq!(ago(3 * 86_400), "3 days ago");
         assert_eq!(ago(15 * 86_400), "2 weeks ago");
         assert_eq!(ago(70 * 86_400), "2 months ago");
+    }
+
+    /// The hero is text and buttons on a container tinted by the poster: whatever the poster and
+    /// the user's seed, its title, details, progress, Play and tonal buttons stay legible.
+    #[test]
+    fn the_hero_stays_readable_for_every_seed_and_poster() {
+        let art = [0xE4A15D, 0xD32F2F, 0x2E9E3E, 0x1E66F5, 0xF2D43A, 0xC9568F, 0x2A3A5E, 0xF0E8D8];
+        for (name, seed) in SEEDS.into_iter().chain([("Blue", 0x1E66F5), ("Red", 0xD32F2F), ("Purple", 0x7B2FBE), ("Green", 0x2E9E3E)]) {
+            set_app_seed_for_test(seed);
+            let base = scheme_for(seed);
+            for a in art {
+                let h = hero_colours(Some(a), &base);
+                let ground = h.surface_container_high;
+                for (what, fg, bg, want) in [
+                    ("title on the hero", h.on_surface, ground, 7.0),
+                    ("details on the hero", h.on_surface_variant, ground, 4.5),
+                    ("\"Watched\" line and progress in primary", h.primary, ground, 4.5),
+                    ("Play: on_primary on primary", h.on_primary, h.primary, 4.5),
+                    ("tonal buttons: on_secondary_container on the track colour", h.on_secondary_container, h.secondary_container, 4.5),
+                    ("the progress track against the hero", h.secondary_container, ground, 1.3),
+                    ("the hero against the page", ground, h.surface, 1.1),
+                ] {
+                    let got = cr(fg, bg);
+                    assert!(got >= want, "{name} with poster {a:06x}: {what} is {got:.2}, needs {want}");
+                }
+            }
+        }
     }
 }
