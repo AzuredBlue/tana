@@ -1546,6 +1546,39 @@ mod tests {
     }
 
     #[test]
+    fn sheet_motion_tracks_elapsed_time_and_reverses_at_high_refresh() {
+        let mut reference = None;
+        for hz in [60, 120, 144, 240] {
+            let mut ui = UiState::new(pal());
+            ui.set_dt(1.0 / hz as f32);
+            let mut tx = Text::new(1.0);
+            let mut pixels = [0; 4];
+            let mut step = |target| {
+                let mut p = Painter::new(&mut pixels, 2, 2, 1.0);
+                let mut x = 0.0;
+                let fx = ui.frame((2.0, 2.0), 1.0, &mut p, &mut tx, |u| {
+                    x = u.animate_from(7, 0.0, target, Motion::SPATIAL_DEFAULT);
+                });
+                (x, fx.redraw)
+            };
+            let mut x = 0.0;
+            for _ in 0..hz / 12 {
+                let (next, moving) = step(1.0);
+                assert!(moving && next > x && next < 1.0);
+                x = next;
+            }
+            // Same point 83 ms into the slide, independent of the number of frames.
+            assert!((x - *reference.get_or_insert(x)).abs() < 0.002);
+            let (reversed, moving) = step(0.0);
+            assert!(moving && (reversed - x).abs() < 0.15);
+            for _ in 0..hz / 2 {
+                step(0.0);
+            }
+            assert_eq!(step(0.0), (0.0, false));
+        }
+    }
+
+    #[test]
     fn reduce_motion_jumps_to_the_target() {
         let (mut ui, mut tx, mut buf) = (UiState::new(pal()), Text::new(1.0), vec![0u32; 200 * 100]);
         ui.set_dt(1.0 / 60.0);
