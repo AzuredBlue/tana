@@ -91,44 +91,46 @@ pub(crate) fn mul255(c: u32, f: u32) -> u32 {
     rb | ag
 }
 
-/// Fills a whole buffer. A frame starts with this: on x86-64 the pixels go out with streaming
-/// stores (SSE2, in the baseline), which skip reading every cache line first and leave the
-/// caches to the frame's own data; a full-window clear is 4 to 15 MB and was the largest single
-/// cost of a frame at large sizes.
-fn fill_stream(b: &mut [u32], c: u32) {
+/// Constant source-over, using the same rounded division by 255 as mul255.
+fn blend_row(row: &mut [u32], src: u32) {
+    let f = 255 - (src >> 24);
     #[cfg(target_arch = "x86_64")]
-    {
+    let row = {
         use std::arch::x86_64::*;
-        if b.len() >= 1 << 16 {
-            // SAFETY: SSE2 is part of x86-64; every store stays inside `b` (a head and a tail
-            // of plain stores bracket the aligned 64-byte blocks).
-            unsafe {
-                let p = b.as_mut_ptr();
-                let n = b.len();
-                let mut i = 0;
-                while i < n && (p.add(i) as usize) & 15 != 0 {
-                    *p.add(i) = c;
-                    i += 1;
-                }
-                let v = _mm_set1_epi32(c as i32);
-                while i + 16 <= n {
-                    let q = p.add(i) as *mut __m128i;
-                    _mm_stream_si128(q, v);
-                    _mm_stream_si128(q.add(1), v);
-                    _mm_stream_si128(q.add(2), v);
-                    _mm_stream_si128(q.add(3), v);
-                    i += 16;
-                }
-                while i < n {
-                    *p.add(i) = c;
-                    i += 1;
-                }
-                _mm_sfence();
+        let (blocks, tail) = row.as_chunks_mut::<4>();
+        // SAFETY: SSE2 is baseline on x86-64. Each unaligned access covers one
+        // complete four-pixel block. The largest product plus bias is 65153.
+        unsafe {
+            let factor = _mm_set1_epi16(f as i16);
+            let source = _mm_set1_epi32(src as i32);
+            let scale = |x| {
+                let biased = _mm_add_epi16(_mm_mullo_epi16(x, factor), _mm_set1_epi16(128));
+                _mm_mulhi_epu16(biased, _mm_set1_epi16(257))
+            };
+            for block in blocks {
+                let p = block.as_mut_ptr().cast();
+                let v = _mm_loadu_si128(p);
+                let lo = scale(_mm_unpacklo_epi8(v, _mm_setzero_si128()));
+                let hi = scale(_mm_unpackhi_epi8(v, _mm_setzero_si128()));
+                _mm_storeu_si128(p, _mm_add_epi8(_mm_packus_epi16(lo, hi), source));
             }
-            return;
         }
+        tail
+    };
+    for d in row {
+        *d = src.wrapping_add(mul255(*d, f));
     }
-    b.fill(c);
+}
+
+#[test]
+fn blend_row_matches_source_over() {
+    for a in 0..=255 {
+        let mut pixels = std::array::from_fn::<_, 259, _>(|i| (i as u8 as u32) * 0x01010101);
+        let src = Color::rgba(0x456789, a).0;
+        let expected = pixels.map(|p| over(p, src));
+        blend_row(&mut pixels, src);
+        assert_eq!(pixels, expected);
+    }
 }
 
 /// Source-over for premultiplied pixels.
@@ -241,7 +243,8 @@ impl<'a> Painter<'a> {
     // ---- fills ----------------------------------------------------------------------------
 
     pub fn clear(&mut self, c: Color) {
-        fill_stream(self.buf, c.0);
+        // The next draws immediately read and blend over this ground.
+        self.buf.fill(c.0);
     }
 
     pub fn fill_rect(&mut self, r: Rect, c: Color) {
@@ -262,9 +265,7 @@ impl<'a> Painter<'a> {
             if c.is_opaque() {
                 row.fill(c.0);
             } else {
-                for d in row {
-                    *d = over(*d, c.0);
-                }
+                blend_row(row, c.0);
             }
         }
     }
@@ -289,9 +290,7 @@ impl<'a> Painter<'a> {
                 if opaque {
                     s.fill(col)
                 } else {
-                    for d in s {
-                        *d = over(*d, col);
-                    }
+                    blend_row(s, col);
                 }
             },
             |d, _, _, cov| *d = over(*d, mul255(col, cov)),
@@ -313,9 +312,7 @@ impl<'a> Painter<'a> {
             if c.is_opaque() {
                 row.fill(c.0);
             } else {
-                for d in row {
-                    *d = over(*d, c.0);
-                }
+                blend_row(row, c.0);
             }
         }
     }

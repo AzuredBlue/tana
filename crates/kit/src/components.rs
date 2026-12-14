@@ -857,9 +857,14 @@ impl Ui<'_, '_> {
         if open {
             self.trap_focus();
         }
-        self.p.fill_rect(area, pal.scrim.fade(state::SCRIM * a));
         let w = width.min(area.w);
         let panel = Rect::new(area.right() - w * t, area.y, w, area.h);
+        // Keep the scrim behind the rounded corners, skip the opaque interior.
+        let mut visible = area;
+        if pal.surface_container_low.is_opaque() {
+            visible.w = (panel.x - area.x + shape::EXTRA_LARGE + 1.0 / self.p.scale()).min(area.w);
+        }
+        self.p.fill_rect(visible, pal.scrim.fade(state::SCRIM * a));
         if open {
             self.interact(crate::ui::id("sheet-panel", key), panel);
         }
