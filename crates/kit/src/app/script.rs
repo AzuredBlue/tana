@@ -714,6 +714,14 @@ impl<A: App> Script<A> {
                 self.settle(3);
                 self.mark = self.frames;
                 if trace_frames() {
+                    #[cfg(target_os = "linux")]
+                    {
+                        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+                        // SAFETY: ts is writable. Count all app threads, excluding sleeps.
+                        if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) } == 0 {
+                            eprintln!("[cpu_ns] {}", ts.tv_sec as i64 * 1_000_000_000 + ts.tv_nsec as i64);
+                        }
+                    }
                     eprintln!("[mark] {}", self.frames);
                 }
             }
