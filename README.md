@@ -29,6 +29,12 @@ The first time you run a release build, tana adds itself to your application men
 on Windows), and updates that entry if you later move the program. It never replaces an entry you
 made yourself, and if you remove the entry it stays removed.
 
+## Download
+
+Get the latest build for Linux or Windows (x86-64) from the
+[releases page](https://github.com/AzuredBlue/tana/releases), unpack it anywhere and run `tana`
+(`tana.exe` on Windows). The Linux build needs glibc 2.35 or newer.
+
 ## Building
 
 You need a recent stable Rust toolchain (edition 2024).

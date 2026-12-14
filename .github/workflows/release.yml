@@ -1,0 +1,65 @@
+name: release
+
+# Push a tag like v0.1.0 (the version in Cargo.toml) to build tana and publish the downloads.
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          # The oldest Ubuntu image: the binary runs on any distribution with its glibc or newer.
+          - { os: ubuntu-22.04, name: linux-x86_64 }
+          - { os: windows-latest, name: windows-x86_64 }
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      # No Visual C++ runtime to install on Windows.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag is the version in Cargo.toml
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p tana-core
+      - run: cargo build --locked --release -p tana
+      - name: Package
+        env:
+          DIR: tana-${{ github.ref_name }}-${{ matrix.name }}
+        run: |
+          mkdir "$DIR" dist
+          cp README.md LICENSE "$DIR"
+          cp crates/kit/assets/fonts/OFL.txt "$DIR/Inter-OFL.txt"
+          if [[ $RUNNER_OS == Windows ]]; then
+            cp target/release/tana.exe "$DIR"
+            7z a "dist/$DIR.zip" "$DIR"
+          else
+            cp target/release/tana "$DIR"
+            tar -czf "dist/$DIR.tar.gz" "$DIR"
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - run: sha256sum tana-* > SHA256SUMS
+      - run: gh release create "$GITHUB_REF_NAME" tana-* SHA256SUMS --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
