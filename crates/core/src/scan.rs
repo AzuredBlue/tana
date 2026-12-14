@@ -880,7 +880,7 @@ mod tests {
         let movies2 = dir2.0.join("Movies");
         touch(&movies2.join("Madoka Magica Movie 3.mkv"), 1);
         touch(&movies2.join("Evangelion 2.22 (DTS-HD MA 5.1).mkv"), 1);
-        touch(&movies2.join("Re:Zero - Memory Snow OVA.mkv"), 1);
+        touch(&movies2.join("ReZero - Memory Snow OVA.mkv"), 1);
         let scans2 = scan_library(std::slice::from_ref(&dir2.0));
         assert_eq!(scans2.len(), 3);
         assert!(scans2.iter().all(|s| s.is_single_file()));
