@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::matcher::{CONFIDENT, IMPLAUSIBLE_PENALTY, KeyMemo, TitleKey, best_match, best_match_with, is_season_only, media_titles, score_media, title_key, title_keys};
+use crate::matcher::{CONFIDENT, IMPLAUSIBLE_PENALTY, KeyMemo, TitleKey, best_match, best_match_with, is_season_only, is_tags_only, media_titles, score_media, title_key, title_keys};
 use crate::model::{Cache, FolderLink, ListEntry, ListStatus, LocalProgress, Media, Settings, UserData};
 use crate::scan::{CandidateDir, FolderScan, VideoFile, dir_key};
 
@@ -61,7 +61,7 @@ fn parenthesised_names(name: &str) -> Vec<String> {
         .into_iter()
         .filter(|inner| {
             let key = title_key(inner);
-            !is_season_only(inner) && key.base.split_whitespace().count() >= 2 && key.base.chars().any(char::is_alphabetic)
+            !is_season_only(inner) && !is_tags_only(inner) && key.base.split_whitespace().count() >= 2 && key.base.chars().any(char::is_alphabetic)
         })
         .collect();
     if titles.is_empty() {
@@ -1155,7 +1155,7 @@ struct Source<'a> {
     /// The file numbers that belong to the show; every file when the folder holds only this
     /// show. Files without a number go with the folder's first entry.
     range: Option<(u32, u32)>,
-    /// The offset of the part of a folder that holds several entries.
+    /// An offset determined by the lengths of earlier entries.
     offset: Option<i32>,
     first_part: bool,
 }
@@ -1183,10 +1183,65 @@ impl Source<'_> {
     }
 }
 
+/// A partial run can start well after episode one. Prefer the actual lengths of
+/// preceding seasons over assuming each one was as long as the current season.
+fn preceding_offset(scan: &FolderScan, link: &FolderLink, media: &Media, cache: &Cache) -> Option<i32> {
+    let total = media.episodes?;
+    if link.offset.is_some() || media.format.as_deref() != Some("TV") || total <= 1 {
+        return None;
+    }
+    let mut lo = u32::MAX;
+    let mut hi = 0;
+    for file in &scan.files {
+        if !file.in_subfolder && !file.parsed.extra && let Some(n) = file.parsed.episode {
+            if n <= total {
+                return None;
+            }
+            lo = lo.min(n);
+            hi = hi.max(n);
+        }
+    }
+    if hi == 0 {
+        return None;
+    }
+    let own = title_key(&media.title_romaji);
+    let season = own.whole_season()?;
+    if season < 2 || season as usize > cache.list.len() + 1 || own.base.is_empty() {
+        return None;
+    }
+    let mut lengths = vec![None; season as usize - 1];
+    for candidate in cache.list.iter().filter_map(|e| cache.media.get(&e.media_id)) {
+        if candidate.id == media.id || candidate.format.as_deref() != Some("TV") {
+            continue;
+        }
+        let key = title_key(&candidate.title_romaji);
+        if key.base != own.base {
+            continue;
+        }
+        let n = key.whole_season()?;
+        if n >= season {
+            continue;
+        }
+        let slot = lengths.get_mut(n.checked_sub(1)? as usize)?;
+        if slot.replace(candidate.episodes.filter(|&e| e > 0)?).is_some() {
+            return None;
+        }
+    }
+    let before = lengths.into_iter().try_fold(0u32, |sum, n| sum.checked_add(n?))?;
+    if let Some((min, max)) = link.seen {
+        lo = lo.min(min);
+        hi = hi.max(max);
+    }
+    (lo > before && hi <= before.checked_add(total)?).then_some(-i32::try_from(before).ok()?)
+}
+
 /// The entries a folder holds and the files of each: one for a plain folder, several when the link
 /// says the numbers run on across entries (`FolderLink::also`).
 fn parts_of<'a>(scan: &'a FolderScan, link: Option<&'a FolderLink>, cache: &'a Cache) -> Vec<(&'a Media, Source<'a>)> {
-    let plain = |media: &'a Media| vec![(media, Source { scan, link, range: None, offset: None, first_part: true })];
+    let plain = |media: &'a Media| {
+        let offset = link.and_then(|l| preceding_offset(scan, l, media, cache));
+        vec![(media, Source { scan, link, range: None, offset, first_part: true })]
+    };
     let Some(first) = link.and_then(|l| l.media_id).and_then(|id| cache.media.get(&id)) else { return Vec::new() };
     let Some(link) = link.filter(|l| !l.manual && l.offset.is_none() && !l.also.is_empty()) else {
         return plain(first);

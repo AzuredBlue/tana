@@ -87,6 +87,10 @@ static TECH_DIGITS: LazyLock<Regex> = LazyLock::new(|| {
 /// the file is marked an extra later. "2.22" (a film's numbering) has two decimals and is a title.
 static DECIMAL_RECAP: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)(\d{1,4})\.(\d)(?:v\d+)?\b").unwrap());
+/// A title that opens with a decimal ("2.5 Jigen no Ririsa"), after any `[group]` tags.
+static LEADING_DECIMAL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:\s*\[[^\]]*\])*\s*\d{1,4}\.\d(?:[\s._]+[A-Za-z])").unwrap()
+});
 /// " - 1000 Years Later": a dash segment that opens a subtitle with a number.
 static NUMBERED_SUBTITLE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\s-\s\d{1,4}(?:v\d)?\s+[a-z]").unwrap());
@@ -140,6 +144,9 @@ fn find_version(name: &str) -> u32 {
 }
 
 static BRACKETS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[[^\]]*\]|\{[^}]*\}").unwrap());
+/// A bracket tag that is an episode number: "05", "05v2", "Ep.5", "EP 05".
+static BRACKET_EPISODE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^(?:ep?\.?\s*)?(\d{1,4})(?:v(\d))?$").unwrap());
 static PARENS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\(([^)]*)\)").unwrap());
 static SXXEYY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\bS(\d{1,2})[ ._-]?E(\d{1,4})(?:v(\d))?\b").unwrap()
@@ -296,9 +303,14 @@ pub fn parse_file_name(name: &str) -> ParsedName {
         .and_then(|s| s.to_str())
         .unwrap_or(name);
 
+    // "[Group][Title][05][1080p]": a name made only of bracket tags is read as "Title - 05".
+    let version = find_version(stem);
+    let bracketed = bracket_only_name(stem);
+    let stem = bracketed.as_deref().unwrap_or(stem);
+
     // A range is cut down to its first number, parsed like one episode, then reported as a range.
     if let Some(((first, last), cut)) = find_range(stem) {
-        let mut parsed = parse_stem(&cut, find_version(stem));
+        let mut parsed = parse_stem(&cut, version);
         parsed.range = Some((first, last));
         if last > first + 1 {
             parsed.episode = None;
@@ -307,7 +319,45 @@ pub fn parse_file_name(name: &str) -> ParsedName {
         }
         return parsed;
     }
-    parse_stem(stem, find_version(stem))
+    parse_stem(stem, version)
+}
+
+/// "[Group][Title][05][1080p]" as "Title - 05": a name with nothing outside its bracket tags (the
+/// group, the title, an episode number, then the encode), as some fansub groups name files.
+/// `None` when text stands outside the tags, or the tags have no title and number.
+fn bracket_only_name(stem: &str) -> Option<String> {
+    // Most releases have a group followed by an unbracketed title. Reject
+    // those without allocating a second copy of the file name.
+    let trim = |c: char| matches!(c, ' ' | '-' | '_' | '.');
+    let mut rest = stem.trim_start_matches(trim);
+    if !rest.starts_with(['[', '{']) {
+        return None;
+    }
+    while let Some(close) = match rest.as_bytes().first() {
+        Some(b'[') => Some(']'),
+        Some(b'{') => Some('}'),
+        _ => None,
+    } {
+        rest = rest.split_once(close)?.1.trim_start_matches(trim);
+    }
+    if !rest.is_empty() {
+        return None;
+    }
+    let tags: Vec<&str> = BRACKETS.find_iter(stem).map(|m| m.as_str().trim_matches(['[', ']', '{', '}']).trim()).collect();
+    let [_group, title, rest @ ..] = tags.as_slice() else { return None };
+    let has_letters = title.chars().filter(|c| c.is_alphabetic()).count() >= 2;
+    let number_tag = |tag: &str| -> Option<(u32, Option<String>)> {
+        let caps = BRACKET_EPISODE.captures(tag)?;
+        let n: u32 = caps[1].parse().ok()?;
+        // Resolutions and years are no episode numbers.
+        (![480, 576, 720, 1080, 2160].contains(&n) && !(1900..=2199).contains(&n))
+            .then(|| (n, caps.get(2).map(|m| m.as_str().to_string())))
+    };
+    if !has_letters || number_tag(title).is_some() {
+        return None;
+    }
+    let (n, version) = rest.iter().find_map(|tag| number_tag(tag))?;
+    Some(format!("{title} - {n:02}{}", version.map(|v| format!("v{v}")).unwrap_or_default()))
 }
 
 fn parse_stem(stem: &str, version: u32) -> ParsedName {
@@ -322,10 +372,16 @@ fn parse_stem(stem: &str, version: u32) -> ParsedName {
     // "12.5": a recap between episodes. Kept as 12 so the title is read normally, then marked an
     // extra. "2.22" (a film's numbering) has two decimals and stays a title.
     // Tags in brackets hold decimals too ("[Dual Audio 5.1]"): only the name itself counts.
-    let recap = DECIMAL_RECAP.is_match(&BRACKETS.replace_all(&stem, " "));
-    let stem = DECIMAL_RECAP
-        .replace_all(&stem, |caps: &regex_lite::Captures| caps[1].to_string())
-        .into_owned();
+    // A decimal that opens the title is part of it ("2.5 Jigen no Ririsa - 05"), when an episode
+    // marker follows.
+    let lead = LEADING_DECIMAL
+        .find(&stem)
+        .map(|m| m.end() - 1)
+        .filter(|&end| SXXEYY.is_match(&stem[end..]) || DASH_EP.is_match(&stem[end..]))
+        .unwrap_or(0);
+    let (head, tail) = stem.split_at(lead);
+    let recap = DECIMAL_RECAP.is_match(&BRACKETS.replace_all(tail, " "));
+    let stem = format!("{head}{}", DECIMAL_RECAP.replace_all(tail, |caps: &regex_lite::Captures| caps[1].to_string()));
     let mut text = BRACKETS.replace_all(&stem, " ").into_owned();
     let mut paren_season = None;
     text = PARENS

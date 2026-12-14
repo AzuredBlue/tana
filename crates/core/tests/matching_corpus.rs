@@ -174,6 +174,8 @@ fn folders_link_to_the_right_entry() {
         row("Mob Psycho 100 III", &[], only(&mob_psycho(), &[1, 2]), None),
         // ---- Titles AniList spells differently from the folder ----
         row("Kaguya-sama: Love Is War", &[], kaguya(), Some(10)),
+        row("Kaguya-sama - Love Is War", &[], kaguya(), None),
+        row("Kaguya-sama - Love Is War (2020)", &[], kaguya(), Some(11)),
         // No "?" in the name: the first season, not the one titled with a question mark.
         row("Kaguya-sama Love Is War", &[], kaguya(), Some(10)),
         row("Kaguya-sama wa Kokurasetai - Ultra Romantic", &[], kaguya(), Some(12)),
@@ -421,4 +423,80 @@ fn release_tags_and_alternate_names_do_not_hide_the_title() {
         }
     }
     assert_eq!(failures, 0);
+}
+
+#[test]
+fn absolute_numbers_keep_the_next_file_after_an_offline_rescan() {
+    use tana_core::library::{ShowKey, build_shelf, remember_seen_episodes, set_progress};
+
+    let cache = cache(&[
+        media(601, "Night Train", None, None, 2020, 12),
+        media(602, "Night Train Season 2", None, None, 2021, 12),
+        media(603, "Night Train Season 2 Part 2", None, None, 2022, 12),
+    ]);
+    let first = "[Group] Night Train S2 - 13 (1080p) [ABCDEF01].mkv";
+    let next = "[Group] Night Train S2 - 15v2 (1080p) [ABCDEF02].mkv";
+    let old = "[Group] Night Train S2 - 15 (720p) [ABCDEF03].mkv";
+    let mut user = UserData::default();
+    for files in [&[first, old, next][..], &[old, next][..]] {
+        let scans = [folder("Night Train Season 2", files)];
+        match_locally(&scans, &cache, &mut user);
+        let key = link_key(&scans[0].path);
+        assert_eq!(user.links[&key].media_id, Some(602));
+        if files.len() == 3 {
+            set_progress(&mut user, &ShowKey::Media(602), 1, 100);
+        }
+        let shelf = build_shelf(&scans, &cache, &user, 101);
+        remember_seen_episodes(&shelf, &mut user);
+        let show = shelf.shows.iter().find(|s| s.key == ShowKey::Media(602)).unwrap();
+        assert_eq!((show.progress, show.offset, show.next_episode), (1, -12, Some(3)));
+        let file = &show.episodes.iter().find(|e| e.number == 3).unwrap().files[0];
+        assert_eq!(file.file_name, next);
+        assert_eq!((file.parsed.season, file.parsed.episode), (Some(2), Some(15)));
+    }
+}
+
+#[test]
+fn conflicting_exact_titles_need_correction() {
+    let list = [
+        media(701, "Night Train", None, None, 2020, 12),
+        media(702, "Evening Sky", None, None, 2020, 12),
+    ];
+    let scan = folder("Night Train", &["Evening Sky - 01.mkv", "Evening Sky - 02.mkv"]);
+    assert_eq!(link_of(&scan, &list), None);
+}
+
+#[test]
+fn a_movie_does_not_fall_back_to_the_series() {
+    let list = [media(801, "Night Train", None, None, 2020, 12)];
+    let scan = folder("Night Train Movie", &["Night Train Movie (1080p).mkv"]);
+    assert_eq!(link_of(&scan, &list), None);
+}
+
+#[test]
+fn uneven_seasons_use_the_complete_list_before_guessing_a_multiple() {
+    use tana_core::library::{ShowKey, build_shelf, remember_seen_episodes};
+    let mut list = cache(&[
+        media(901, "Cloud Atlas", None, None, 2018, 26),
+        media(902, "Cloud Atlas Season 2", None, None, 2019, 13),
+        media(903, "Cloud Atlas Season 3", None, None, 2020, 12),
+    ]);
+    let scans = [folder("Cloud Atlas Season 3", &["Cloud Atlas - 40.mkv", "Cloud Atlas - 45.mkv"])];
+    let mut user = UserData::default();
+    match_locally(&scans, &list, &mut user);
+    let resolve = |scans: &[FolderScan], list: &Cache, user: &UserData| {
+        let shelf = build_shelf(scans, list, user, 101);
+        let show = shelf.shows.iter().find(|s| s.key == ShowKey::Media(903)).unwrap();
+        (show.offset, show.next_episode)
+    };
+    assert_eq!(resolve(&scans, &list, &user), (-39, Some(1)));
+    remember_seen_episodes(&build_shelf(&scans, &list, &user, 101), &mut user);
+    let tail = [folder("Cloud Atlas Season 3", &["Cloud Atlas - 45.mkv"])];
+    assert_eq!(resolve(&tail, &list, &user), (-39, Some(6)));
+    let key = link_key(&tail[0].path);
+    user.links.get_mut(&key).unwrap().offset = Some(-38);
+    assert_eq!(resolve(&tail, &list, &user), (-38, Some(7)));
+    user.links.get_mut(&key).unwrap().offset = None;
+    list.media.get_mut(&902).unwrap().episodes = None;
+    assert_eq!(resolve(&tail, &list, &user), (-36, Some(9)));
 }

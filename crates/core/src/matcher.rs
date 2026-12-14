@@ -27,9 +27,15 @@ pub struct TitleKey {
     /// The name as written, lower case with single spaces: told apart from titles that differ only
     /// in punctuation ("Love is War" and "Love is War?", "K-ON!" and "K-ON!!").
     exact: String,
+    /// A downloader may have replaced a colon and stripped question marks.
+    sanitized: bool,
     /// True when the only marker was a bare "Part N" / "Cour N" (stored in `season` so
     /// standalone "Part 2" entries match both "Season 2" and "Season 1 Part 2").
     bare_part: bool,
+    /// The name ended in "Movie" (dropped from `base`): the folder or title is a film.
+    movie: bool,
+    /// The name as given has bracketed text, which may be a tag or a part of the title.
+    brackets: bool,
     /// Computed from `base` when the key is made, so comparing two keys does not redo it.
     grams: Grams,
 }
@@ -149,7 +155,14 @@ pub fn simplify(s: &str) -> String {
     for c in s.chars() {
         // "Ranma½" and "Ranma 1/2" should meet.
         let c = if c == '½' { ' ' } else { c };
-        if c == '×' {
+        if c == '∬' {
+            // "Go-toubun no Hanayome ∬" is the second season.
+            if !space {
+                out.push(' ');
+            }
+            out.push_str("2 ");
+            space = true;
+        } else if c == '×' {
             // "SPY×FAMILY" is "Spy x Family".
             if !space {
                 out.push(' ');
@@ -182,18 +195,33 @@ struct Stripped {
     year: Option<i32>,
     exact: String,
     bare_part: bool,
+    movie: bool,
 }
 
 fn strip_title(title: &str) -> Stripped {
     let stripped = strip_title_with(title, true);
     // "[Oshi no Ko] 2nd Season": the brackets are the show's name, not a group tag.
     if stripped.base.is_empty() && title.contains(['[', '{']) {
+        // "[Group] [Oshi no Ko] (BD 1080p)": the first brackets are the group, the next the name.
+        if let Some(rest) = after_leading_group(title) {
+            let named = strip_title_with(rest, false);
+            if !named.base.is_empty() {
+                return named;
+            }
+        }
         let unwrapped = strip_title_with(title, false);
         if !unwrapped.base.is_empty() {
             return unwrapped;
         }
     }
     stripped
+}
+
+/// What follows a leading `[group]` tag, when another bracket follows it.
+fn after_leading_group(title: &str) -> Option<&str> {
+    let rest = title.trim_start().strip_prefix('[')?;
+    let (_, rest) = rest.split_once(']')?;
+    rest.contains(['[', '{']).then_some(rest)
 }
 
 /// Whether `s` has `n` ASCII digits in a row.
@@ -238,6 +266,13 @@ fn strip_title_with(title: &str, drop_brackets: bool) -> Stripped {
         Cow::Borrowed(&*cleaned)
     };
     let exact = exact_form(&cleaned);
+    // "Title.Season.2.2019.1080p": dots (or underscores) between words are spaces, so the markers
+    // below ("Season 2", "2nd Cour", a trailing "II") read as they do in a spaced name.
+    let cleaned = if title.trim().matches(['.', '_']).count() >= 2 && !title.trim().contains(char::is_whitespace) {
+        Cow::Owned(cleaned.replace(['.', '_'], " "))
+    } else {
+        cleaned
+    };
 
     let mut year = None;
     let without_year = if has_digit_run(&cleaned, 4) {
@@ -314,21 +349,24 @@ fn strip_title_with(title: &str, drop_brackets: bool) -> Stripped {
     };
     let mut base = simplify(&without_season);
     // "Sing a Bit of Harmony Movie" and "Sing a Bit of Harmony" are one title.
+    let mut movie = false;
     if let Some(head) = base.strip_suffix(" movie")
         && head.split_whitespace().count() >= 2
     {
         base = head.to_string();
+        // A batch labelled "01 ~ 26 + Movie" still contains the series.
+        movie = !title.to_ascii_lowercase().contains("+ movie");
     }
-    Stripped { base, season, season_end, part, year, exact, bare_part }
+    Stripped { base, season, season_end, part, year, exact, bare_part, movie }
 }
 
 pub fn title_key(title: &str) -> TitleKey {
-    let Stripped { mut base, season, season_end, part, year, exact, bare_part } = strip_title(title);
+    let Stripped { mut base, season, season_end, part, year, exact, bare_part, movie } = strip_title(title);
     if base.is_empty() {
         base = simplify(title);
     }
     let grams = Grams::of(&base);
-    TitleKey { base, season, season_end, part, year, exact, bare_part, grams }
+    TitleKey { base, season, season_end, part, year, exact, sanitized: title.contains(" - "), bare_part, movie, brackets: title.contains(['[', '{']), grams }
 }
 
 /// The key of an AniList title whose brackets are part of the name ("Fate/stay night [Heaven's
@@ -337,14 +375,20 @@ fn bracketed_title_key(title: &str) -> Option<TitleKey> {
     if !title.contains(['[', '{']) {
         return None;
     }
-    let Stripped { base, season, season_end, part, year, exact, bare_part } = strip_title_with(title, false);
+    let Stripped { base, season, season_end, part, year, exact, bare_part, movie } = strip_title_with(title, false);
     (!base.is_empty()).then(|| {
         let grams = Grams::of(&base);
-        TitleKey { base, season, season_end, part, year, exact, bare_part, grams }
+        TitleKey { base, season, season_end, part, year, exact, sanitized: false, bare_part, movie, brackets: true, grams }
     })
 }
 
 impl TitleKey {
+    /// Only a whole season can contribute its full length to absolute numbering.
+    pub(crate) fn whole_season(&self) -> Option<u32> {
+        (!self.bare_part && !self.movie && self.part.is_none() && self.season_end.is_none())
+            .then_some(self.season.unwrap_or(1))
+    }
+
     /// "Overlord 2": a sequel number written as a plain digit, read as season 2 of "Overlord".
     /// Only a last word of 2 to 9 after at least one more word; the key as written stays the
     /// primary reading, since "Kaiju No. 8" and "Steins;Gate 0" really end in a number.
@@ -377,6 +421,12 @@ impl TitleKey {
 pub fn is_season_only(title: &str) -> bool {
     let s = strip_title(title);
     s.base.is_empty() && s.season.is_some()
+}
+
+/// Whether `title` is only release tags and markers ("BD 1080p", "Dual Audio", "Season 2"): once
+/// those are stripped no word of a show's name is left.
+pub fn is_tags_only(title: &str) -> bool {
+    strip_title(title).base.is_empty()
 }
 
 /// Sørensen–Dice over character bigrams of two bases, ignoring spaces; 1.0 for identical strings.
@@ -533,7 +583,12 @@ pub fn score_keys(disk: &TitleKey, title: &TitleKey) -> f64 {
             score += 0.03;
         }
     }
-    if !disk.exact.is_empty() && disk.exact == title.exact {
+    // "Name: Subtitle?" and "Name: Subtitle" can both become "Name - Subtitle".
+    // In that case the missing question mark gives neither entry an advantage.
+    if !disk.exact.is_empty() && (disk.exact == title.exact
+        || (disk.sanitized && disk.base == title.base && title.exact.contains('?') && !disk.exact.contains('?')
+            && disk.exact == exact_form(&title.exact.replace('?', ""))))
+    {
         score += 0.03;
     }
     match (disk.year, title.year) {
@@ -654,25 +709,52 @@ pub fn title_keys(title: &str) -> Rc<TitleKeys> {
 /// The best score of any of the names found on disk against any of the media's titles.
 pub fn score_media(disk_names: &[TitleKey], media: &Media) -> f64 {
     let year = media.season_year.or(media.start_year);
+    // AniList lists some films cut into episodes as series ("Love is War Movie", 4 episodes).
+    let film = is_film_like(media)
+        || (disk_names.iter().any(|k| k.movie) && media_titles(media).into_iter().any(|t| title_keys(t).key.movie));
+    // A series title in the file cannot override an explicit film folder,
+    // even at the lower confidence threshold used for cached searches.
+    if !film && disk_names.first().is_some_and(|k| k.movie) {
+        return 0.0;
+    }
     let mut best = f64::MIN;
     for title in media_titles(media) {
         let keys = title_keys(title);
         for disk in disk_names {
+            let mut score = score_one(disk, &keys.key, year, film);
             if let Some(key) = &keys.numbered {
-                best = best.max(score_one(disk, key, year));
+                score = score.max(score_one(disk, key, year, film));
             }
             if let Some(key) = &keys.bracketed {
-                best = best.max(score_one(disk, key, year));
+                // "Fate/stay night" is only part of "Fate/stay night [Unlimited Blade Works]".
+                if !disk.brackets && key.base != keys.key.base {
+                    score = score.min(0.8);
+                }
+                score = score.max(score_one(disk, key, year, film));
             }
-            best = best.max(score_one(disk, &keys.key, year));
+            best = best.max(score);
         }
     }
     best
 }
 
-/// One name found on disk against one title of a media (`year`: the media's own year).
-fn score_one(disk: &TitleKey, key: &TitleKey, year: Option<i32>) -> f64 {
+/// Whether an entry is one feature (a film, a one-episode special, an OVA) rather than a series.
+fn is_film_like(media: &Media) -> bool {
+    media.is_single_feature() || matches!(media.format.as_deref(), Some("SPECIAL" | "OVA"))
+}
+
+/// One name found on disk against one title of a media (`year`: the media's own year; `film`:
+/// see [`is_film_like`]).
+fn score_one(disk: &TitleKey, key: &TitleKey, year: Option<i32>, film: bool) -> f64 {
     let mut s = score_keys(disk, key);
+    // "Title the Movie" is never a television series (low enough that a search does not take it
+    // either), and a folder that does not say "Movie" is a little less likely to be the entry
+    // whose title does ("Title" and "Title Movie (1988)").
+    if disk.movie && !film {
+        s -= 0.3;
+    } else if key.movie && !disk.movie {
+        s -= 0.05;
+    }
     // The folder names a year the title does not: compare with the show's own year.
     if disk.year.is_some() && key.year.is_none() {
         if disk.year == year {
@@ -727,9 +809,39 @@ pub fn best_match_with<'a>(
         && second.id != best.id
         && ranked - second_ranked < 0.02
     {
-        return None;
+        return decided_by_folder_name(disk_names, &scored, ranked, threshold);
     }
     Some((best, raw))
+}
+
+/// How much better the folder's own name must fit one of the tied entries than the others for
+/// the name to settle a tie the files' titles could not.
+const FOLDER_LEAD: f64 = 0.1;
+
+/// A tie between entries the files' titles fit alike (a folder "Show OVA" holds "Show - 01", the
+/// files' title being the series') settled by the folder's own name, the first of `disk_names`: the
+/// entry it fits clearly better, if it is also a confident match.
+fn decided_by_folder_name<'a>(
+    disk_names: &[TitleKey],
+    scored: &[(&'a Media, f64, f64)],
+    best_ranked: f64,
+    threshold: f64,
+) -> Option<(&'a Media, f64)> {
+    // Only when every title the files give is part of the folder's name ("Show" in "Show OVA"): a
+    // folder and files that name two unrelated shows are for the user to settle.
+    let own_base = &disk_names.first()?.base;
+    if disk_names.len() < 2 || !disk_names[1..].iter().all(|k| k.base == *own_base || contained_words(&k.base, own_base)) {
+        return None;
+    }
+    let mut tied: Vec<(&Media, f64, f64)> = scored
+        .iter()
+        .take_while(|(_, _, ranked)| best_ranked - ranked < 0.02)
+        .map(|&(m, raw, _)| (m, raw, score_media(&disk_names[..1], m)))
+        .collect();
+    tied.sort_by(|a, b| b.2.total_cmp(&a.2));
+    let (m, raw, own) = tied[0];
+    let runner_up = tied.get(1).map_or(f64::MIN, |t| t.2);
+    (own - runner_up >= FOLDER_LEAD && own >= threshold && raw >= threshold).then_some((m, raw))
 }
 
 #[cfg(test)]
@@ -756,7 +868,10 @@ mod tests {
                     part: None,
                     year: None,
                     exact: String::new(),
+                    sanitized: false,
                     bare_part: false,
+                    movie: false,
+                    brackets: false,
                     grams: Grams::of(base),
                 };
                 assert_eq!(similarity(&key(a), &key(b)), want, "{a:?} vs {b:?}");
