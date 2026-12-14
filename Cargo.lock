@@ -2049,7 +2049,7 @@ dependencies = [
 
 [[package]]
 name = "tana"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "embed-resource",
  "rfd",
@@ -2059,7 +2059,7 @@ dependencies = [
 
 [[package]]
 name = "tana-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "dirs",
@@ -2080,7 +2080,7 @@ dependencies = [
 
 [[package]]
 name = "tana-kit"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ab_glyph",
  "clipboard-win",
