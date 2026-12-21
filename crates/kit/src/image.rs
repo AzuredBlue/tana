@@ -1,4 +1,4 @@
-//! JPEG decoding and an LRU image cache decoded on one small worker thread.
+//! JPEG decoding and an LRU image cache backed by a small worker pool.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -40,11 +40,15 @@ fn decode_rgb(data: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
 /// Decodes a JPEG at full size into an opaque image.
 pub fn decode_jpeg(data: &[u8]) -> Option<Image> {
     let (rgb, w, h) = decode_rgb(data)?;
+    Some(pack_rgb(&rgb, w, h))
+}
+
+fn pack_rgb(rgb: &[u8], w: u32, h: u32) -> Image {
     let px = rgb[..w as usize * h as usize * 3]
         .chunks_exact(3)
         .map(|c| 0xFF00_0000 | (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32)
         .collect();
-    Some(Image { w, h, px, opaque: true })
+    Image { w, h, px, opaque: true }
 }
 
 /// Decodes a JPEG and area-averages it (cover crop) straight to `w` x `h`; the full-size
@@ -56,17 +60,24 @@ pub fn decode_jpeg_cover(data: &[u8], w: u32, h: u32) -> Option<Image> {
 
 /// Area-average cover-crop resize of tightly packed RGB bytes.
 pub fn resize_cover_rgb(rgb: &[u8], sw: u32, sh: u32, w: u32, h: u32) -> Image {
+    if sw == w && sh == h && w > 0 && h > 0 {
+        return pack_rgb(rgb, w, h);
+    }
     let (sw, sh, w, h) = (sw as usize, sh as usize, w.max(1) as usize, h.max(1) as usize);
     let f = (sw as f32 / w as f32).min(sh as f32 / h as f32);
     let ox = (sw as f32 - w as f32 * f) / 2.0;
     let oy = (sh as f32 - h as f32 * f) / 2.0;
-    let mut px = vec![0u32; w * h];
+    // Every output row samples the same horizontal spans.
+    let columns: Vec<_> = (0..w).map(|i| {
+        let x0 = ((ox + i as f32 * f).floor() as usize).min(sw - 1);
+        let x1 = ((ox + (i + 1) as f32 * f).ceil() as usize).clamp(x0 + 1, sw);
+        (x0, x1)
+    }).collect();
+    let mut px = Vec::with_capacity(w * h);
     for j in 0..h {
         let y0 = ((oy + j as f32 * f).floor() as usize).min(sh - 1);
         let y1 = ((oy + (j + 1) as f32 * f).ceil() as usize).clamp(y0 + 1, sh);
-        for i in 0..w {
-            let x0 = ((ox + i as f32 * f).floor() as usize).min(sw - 1);
-            let x1 = ((ox + (i + 1) as f32 * f).ceil() as usize).clamp(x0 + 1, sw);
+        for &(x0, x1) in &columns {
             let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
             for yy in y0..y1 {
                 for p in rgb[(yy * sw + x0) * 3..(yy * sw + x1) * 3].chunks_exact(3) {
@@ -76,7 +87,7 @@ pub fn resize_cover_rgb(rgb: &[u8], sw: u32, sh: u32, w: u32, h: u32) -> Image {
                 }
             }
             let n = ((y1 - y0) * (x1 - x0)) as u32;
-            px[j * w + i] = 0xFF00_0000 | (r / n) << 16 | (g / n) << 8 | (b / n);
+            px.push(0xFF00_0000 | (r / n) << 16 | (g / n) << 8 | (b / n));
         }
     }
     Image { w: w as u32, h: h as u32, px, opaque: true }
@@ -152,7 +163,7 @@ fn write_thumb(file: &Path, thumb: &Path, img: &Image, stamp: (u64, u64)) {
     }
     let tmp = thumb.with_extension("rgb.tmp");
     let write = || -> std::io::Result<()> {
-        let mut out = std::io::BufWriter::with_capacity(THUMB_CHUNK, std::fs::File::create(&tmp)?);
+        let mut out = std::fs::File::create(&tmp)?;
         let mut head = [0u8; THUMB_HEADER];
         head[..4].copy_from_slice(THUMB_MAGIC);
         head[4..8].copy_from_slice(&img.w.to_le_bytes());
@@ -191,6 +202,9 @@ fn write_thumb(file: &Path, thumb: &Path, img: &Image, stamp: (u64, u64)) {
         }
     }
     // Over budget: the oldest thumbnails go (they are made again on demand).
+    if total <= THUMB_DIR_BUDGET {
+        return;
+    }
     kept.sort_by_key(|k| k.0);
     for (_, len, path, is_new) in kept {
         if total <= THUMB_DIR_BUDGET {
@@ -209,21 +223,25 @@ type ThumbToWrite = (PathBuf, PathBuf, (u64, u64));
 /// that had no valid thumbnail, what is needed to write it afterwards.
 fn load(src: Source, w: u32, h: u32) -> (Option<Arc<Image>>, Option<ThumbToWrite>) {
     let decode = |d: &[u8]| decode_jpeg_cover(d, w, h).map(Arc::new);
-    match src {
+    let result = match src {
         Source::Bytes(b) => (decode(&b), None),
         Source::File(p) => (std::fs::read(p).ok().and_then(|d| decode(&d)), None),
         Source::Thumbed(p) => {
-            let (Some(thumb), Some(stamp)) = (thumb_path(&p, w, h), file_stamp(&p)) else {
-                return (std::fs::read(&p).ok().and_then(|d| decode(&d)), None);
-            };
-            if let Some(img) = read_thumb(&thumb, w, h, stamp) {
+            let cache = thumb_path(&p, w, h).zip(file_stamp(&p));
+            if let Some((thumb, stamp)) = &cache
+                && let Some(img) = read_thumb(thumb, w, h, *stamp)
+            {
                 return (Some(Arc::new(img)), None);
             }
             let img = std::fs::read(&p).ok().and_then(|d| decode(&d));
-            let pending = img.is_some().then_some((p, thumb, stamp));
+            let pending = cache.filter(|_| img.is_some()).map(|(thumb, stamp)| (p, thumb, stamp));
             (img, pending)
         }
-    }
+    };
+    // Only JPEG decodes leave large temporary buffers behind. A thumbnail
+    // hit goes straight into its final allocation and skips the heap walk.
+    trim_heap();
+    result
 }
 
 /// Decode threads: a first screen of posters decodes in about half the time on two.
@@ -243,7 +261,7 @@ struct Entry {
     tick: u64,
 }
 
-/// LRU image cache with a byte budget. Decoding happens on a single worker thread; when a
+/// LRU image cache with a byte budget. Decoding happens on worker threads; when a
 /// result is ready the UI is woken through `wake` (see `Proxy::waker`) and must call `poll`.
 pub struct ImageCache {
     map: HashMap<u64, Entry>,
@@ -318,7 +336,7 @@ impl ImageCache {
             }
         }
         self.pending.insert(key);
-        let _ =self.tx.as_ref().unwrap().send(Job { key, src, w, h });
+        let _ = self.tx.as_ref().unwrap().send(Job { key, src, w, h });
     }
 
     fn spawn_worker(&self, rx: Arc<Mutex<Receiver<Job>>>) {
@@ -328,10 +346,15 @@ impl ImageCache {
             loop {
                 let Ok(job) = rx.lock().unwrap().recv() else { break };
                 let (img, thumb) = load(job.src, job.w, job.h);
-                trim_heap();
                 // The picture goes out first; writing its thumbnail never delays it.
-                done.lock().unwrap().push((job.key, img.clone()));
-                wake();
+                let notify = {
+                    let mut queue = done.lock().unwrap();
+                    queue.push((job.key, img.clone()));
+                    queue.len() == 1
+                };
+                if notify {
+                    wake();
+                }
                 if let (Some(img), Some((file, thumb, stamp))) = (img, thumb) {
                     write_thumb(&file, &thumb, &img, stamp);
                 }
@@ -346,7 +369,7 @@ impl ImageCache {
     /// Moves finished decodes into the cache; returns the keys that became available.
     pub fn poll(&mut self) -> Vec<u64> {
         let finished: Vec<_> = std::mem::take(&mut *self.done.lock().unwrap());
-        let mut keys = Vec::new();
+        let mut keys = Vec::with_capacity(finished.len());
         for (key, img) in finished {
             self.pending.remove(&key);
             match img {
@@ -428,6 +451,18 @@ mod tests {
         let mut out = Vec::new();
         jpeg_encoder::Encoder::new(&mut out, 90).encode(&rgb, w, h, jpeg_encoder::ColorType::Rgb).unwrap();
         out
+    }
+
+    #[test]
+    fn cover_packs_exact_sizes_and_averages_the_center_crop() {
+        let rgb = [
+            0, 0, 0, 10, 20, 30, 20, 30, 40, 255, 255, 255,
+            0, 0, 0, 30, 40, 50, 40, 50, 60, 255, 255, 255,
+        ];
+        let full = resize_cover_rgb(&rgb, 4, 2, 4, 2);
+        assert_eq!(full.px[1], 0xff0a141e);
+        assert_eq!(full.px[7], 0xffffffff);
+        assert_eq!(resize_cover_rgb(&rgb, 4, 2, 1, 1).px, [0xff19232d]);
     }
 
     #[test]

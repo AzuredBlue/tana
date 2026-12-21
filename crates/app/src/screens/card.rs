@@ -131,6 +131,8 @@ const HOVER_FADE: Motion = Motion { stiffness: 600.0, damping: 1.0 };
 
 // ---- drawing -------------------------------------------------------------------------------
 
+const PREFETCH: f32 = 36.0;
+
 /// True when `r` is within `mx`/`my` of the visible clip: worth drawing or decoding.
 pub fn near(ui: &Ui, r: Rect, mx: f32, my: f32) -> bool {
     let c = ui.p.clip_rect();
@@ -142,6 +144,7 @@ pub fn set_budget(st: &mut AppState, cards: usize) {
     let (w, h) = st.poster_px();
     if let Some(c) = &mut st.images {
         c.set_budget(cards.max(4) * (w * h * 4) as usize);
+        c.trim();
     }
 }
 
@@ -196,11 +199,12 @@ pub fn card(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shelf
     let poster = Rect::new(x, y, CARD_W, CARD_H);
     let (pw, ph) = st.poster_px();
     let image = match (poster_key(show), &show.poster, st.images.as_mut()) {
-        (Some(k), Some(path), Some(cache)) => {
-            if !cache.knows(k) {
+        (Some(k), Some(path), Some(cache)) if near(ui, poster, PREFETCH, PREFETCH) => {
+            let image = cache.get(k);
+            if image.is_none() && !cache.knows(k) {
                 cache.request(k, Source::Thumbed(path.clone()), pw, ph);
             }
-            cache.get(k)
+            image
         }
         _ => None,
     };
@@ -252,9 +256,12 @@ pub fn card(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shelf
             ui.p.fill_rounded_rect(poster, POSTER_RADIUS, surface_container_low());
             if show.media.is_none() {
                 let name = &show.title;
-                let lines = ui.tx.wrap(name, CARD_W - 28.0, 6, &POSTER_NAME.s).len();
-                let top = poster.bottom() - 14.0 - lines as f32 * POSTER_NAME.lh;
-                ui.text_wrapped(Rect::new(x + 14.0, top, CARD_W - 28.0, 0.0), 6, POSTER_NAME.lh, name, &POSTER_NAME.s, on_surface());
+                let lines = ui.tx.wrap(name, CARD_W - 28.0, 6, &POSTER_NAME.s);
+                let top = poster.bottom() - 14.0 - lines.len() as f32 * POSTER_NAME.lh;
+                for (i, line) in lines.iter().enumerate() {
+                    let b = ui.tx.baseline_in(top + i as f32 * POSTER_NAME.lh, POSTER_NAME.lh, &POSTER_NAME.s);
+                    ui.tx.draw(ui.p, line, x + 14.0, b, &POSTER_NAME.s, on_surface());
+                }
             }
         }
     }
@@ -300,6 +307,9 @@ pub fn card(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shelf
     }
 
     // caption: meta and title fade with the same spring; only the title takes the show's tint
+    if !ui.visible(Rect::new(x, y + CARD_H, CARD_W, CARD_TOTAL_H - CARD_H + 4.0)) {
+        return;
+    }
     let meta_c = on_surface_variant().lerp(on_surface(), fade);
     let right = meta_right(show);
     let rw = if right.is_empty() { 0.0 } else { ui.text(Rect::new(x, y + 280.0, CARD_W, 16.0), &right, &CARD_META.s, meta_c, Align::Right) + 8.0 };
@@ -413,17 +423,23 @@ fn centre_luma(img: &tana_kit::Image) -> f32 {
 /// its height. Only cards near the visible area are drawn or decoded.
 pub fn grid(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shelf, indices: &[usize], scope: u32, (y0, view_w): (f32, f32)) -> f32 {
     let g = Grid::justified(GUTTER, view_w - 2.0 * GUTTER, CARD_W, CARD_TOTAL_H, CARD_GAP, 28.0);
-    let rows_visible = (st.content.h / (CARD_TOTAL_H + 28.0)).ceil() as usize + 2;
+    let pitch = g.item_h + g.row_gap;
+    let clip = ui.p.clip_rect();
+    // Count only rows whose poster can intersect the extended viewport,
+    // including partially visible posters at either end.
+    let rows_visible = ((clip.h + CARD_H + 2.0 * PREFETCH) / pitch).ceil() as usize;
     set_budget(st, g.cols * rows_visible);
-    for (i, &idx) in indices.iter().enumerate() {
+    let first = ((clip.y - PREFETCH - y0 - g.item_h) / pitch).ceil() as usize;
+    let end = ((clip.bottom() + PREFETCH - y0) / pitch).ceil() as usize;
+    for (i, &idx) in indices.iter().enumerate().take(end * g.cols).skip(first * g.cols) {
         let r = g.cell(i, y0);
-        if near(ui, r, 0.0, CARD_TOTAL_H + 28.0) {
+        if near(ui, r, 0.0, PREFETCH) {
             card(ui, st, out, shelf, idx, scope, (r.x, r.y));
         }
     }
     // arrows move the focus between the cards of the grid
     let n = indices.len();
-    if let Some(i) = indices.iter().position(|&idx| ui.is_focused(card_id(scope, idx))) {
+    if ui.arrow_pending() && let Some(i) = indices.iter().position(|&idx| ui.is_focused(card_id(scope, idx))) {
         let lens: Vec<usize> = (0..g.rows(n)).map(|r| g.cols.min(n - r * g.cols)).collect();
         if let Some((r, c)) = arrow_move(ui, (i / g.cols, i % g.cols), &lens) {
             let j = r * g.cols + c;

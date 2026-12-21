@@ -315,6 +315,7 @@ pub struct Cx<M: Send + 'static> {
     scale: f32,
     size: (f32, f32),
     redraw: bool,
+    pub(crate) stop_wheel: bool,
     cursor: Cursor,
     mods: Mods,
     mouse: (f32, f32),
@@ -439,6 +440,7 @@ impl<M: Send + 'static> Cx<M> {
 const LINE_PX: f32 = 64.0;
 const SCROLL_TAU: f32 = 0.040;
 
+#[derive(Default)]
 struct Wheel {
     dx: f32,
     dy: f32,
@@ -447,6 +449,12 @@ struct Wheel {
 }
 
 impl Wheel {
+    fn finish_frame(&mut self, cx: &mut Cx<impl Send + 'static>) {
+        if std::mem::take(&mut cx.stop_wheel) {
+            *self = Self::default();
+        }
+    }
+
     /// Advances the smooth scroll by one frame: the step to deliver as `Event::Scroll`.
     fn step(&mut self) -> Option<(f32, f32)> {
         if !self.active {
@@ -780,6 +788,7 @@ impl<A: App> Runner<A> {
         {
             let mut p = Painter::new(&mut buf, size.width as usize, size.height as usize, st.cx.scale);
             self.app.paint(&mut st.cx, &mut p);
+            st.wheel.finish_frame(&mut st.cx);
         }
         let paint_done = timed.then(Instant::now);
         if first {
@@ -920,6 +929,7 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
             scale,
             size: (ps.width as f32 / scale, ps.height as f32 / scale),
             redraw: true,
+            stop_wheel: false,
             cursor: Cursor::Default,
             mods: Mods::default(),
             mouse: (-1.0, -1.0),
@@ -938,7 +948,7 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
             cx,
             surface,
             _ctx: ctx,
-            wheel: Wheel { dx: 0.0, dy: 0.0, last: None, active: false },
+            wheel: Wheel::default(),
             press: None,
             last_click: None,
             edge: None,
@@ -1201,6 +1211,7 @@ fn run_headless<A: App>(mut app: A, opts: WindowOpts, out: String) {
         scale,
         size,
         redraw: true,
+        stop_wheel: false,
         cursor: Cursor::Default,
         mods: Mods::default(),
         mouse: (-1.0, -1.0),

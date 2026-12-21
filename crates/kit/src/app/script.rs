@@ -62,6 +62,7 @@ pub(super) fn run<A: App>(mut app: A, opts: WindowOpts, path: String) {
         scale: 1.0,
         size,
         redraw: true,
+        stop_wheel: false,
         cursor: Cursor::Default,
         mods: Mods::default(),
         mouse: (-1.0, -1.0),
@@ -79,7 +80,7 @@ pub(super) fn run<A: App>(mut app: A, opts: WindowOpts, path: String) {
         queue,
         opts,
         buf: Vec::new(),
-        wheel: Wheel { dx: 0.0, dy: 0.0, last: None, active: false },
+        wheel: Wheel::default(),
         snaps: HashMap::new(),
         last_click: None,
         press: None,
@@ -279,6 +280,7 @@ impl<A: App> Script<A> {
         let start = trace.then(Instant::now);
         let mut p = Painter::new(&mut self.buf, pw, ph, self.cx.scale);
         self.app.paint(&mut self.cx, &mut p);
+        self.wheel.finish_frame(&mut self.cx);
         if let Some(start) = start {
             self.frames += 1;
             trace_frame(self.frames, Duration::ZERO, start.elapsed(), Duration::ZERO, 0, (pw, ph));

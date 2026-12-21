@@ -124,7 +124,7 @@ fn video(dir: &str, name: &str) -> VideoFile {
 }
 
 fn folder(name: &str, files: &[String]) -> FolderScan {
-    let mut files: Vec<VideoFile> = files.iter().map(|n| video(name, n)).collect();
+    let mut files: Vec<std::sync::Arc<VideoFile>> = files.iter().map(|n| video(name, n).into()).collect();
     files.sort_by_key(|f| (f.parsed.episode, f.parsed.version));
     FolderScan { path: PathBuf::from("/lib").join(name), name: name.into(), files, modified: 1, category: String::new() }
 }

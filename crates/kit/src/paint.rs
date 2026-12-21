@@ -362,17 +362,30 @@ impl<'a> Painter<'a> {
             return;
         }
         let rad = (radius * self.scale).min(w / 2.0).min(h / 2.0).max(0.0);
-        let band = (rad + bw).ceil() as i32 + 1;
+        // Outside the corner squares the stroke is an integer-width strip.
+        // Paint those spans once and reserve distance calculations for corners.
+        let band = rad.max(bw).ceil() as i32;
         let vis = p.intersect(self.clip);
+        let split = 2 * band <= p.x1 - p.x0 && 2 * band <= p.y1 - p.y0;
+        if split {
+            let b = bw as i32;
+            let (x0, x1) = (p.x0 + band, p.x1 - band);
+            let (y0, y1) = (p.y0 + band, p.y1 - band);
+            self.fill_rect_i(IRect { x0, x1, y0: p.y0, y1: p.y0 + b }, c);
+            self.fill_rect_i(IRect { x0, x1, y0: p.y1 - b, y1: p.y1 }, c);
+            self.fill_rect_i(IRect { y0, y1, x0: p.x0, x1: p.x0 + b }, c);
+            self.fill_rect_i(IRect { y0, y1, x0: p.x1 - b, x1: p.x1 }, c);
+        }
         for y in vis.y0..vis.y1 {
             let ly = y - p.y0;
-            let edge_row = ly < band || (p.y1 - p.y0) - ly <= band;
+            if split && ly >= band && y < p.y1 - band {
+                continue;
+            }
             let mut x = vis.x0;
             while x < vis.x1 {
                 let lx = x - p.x0;
-                // skip the empty interior of middle rows
-                if !edge_row && lx >= bw as i32 + 1 && lx < (p.x1 - p.x0) - bw as i32 - 1 {
-                    x = (p.x1 - bw as i32 - 1).max(x + 1);
+                if split && lx >= band && x < p.x1 - band {
+                    x = p.x1 - band;
                     continue;
                 }
                 let px = lx as f32 + 0.5 - w / 2.0;
@@ -550,6 +563,12 @@ impl<'a> Painter<'a> {
                 let o = ly * iwu + lx0;
                 if plain {
                     s.copy_from_slice(&px[o..o + s.len()]);
+                } else if img.opaque {
+                    // The entire span has the same alpha, including toned posters.
+                    let src = &px[o..o + s.len()];
+                    for (d, &v) in s.iter_mut().zip(src) {
+                        *d = mul255(tone(v), op).wrapping_add(mul255(*d, 255 - op));
+                    }
                 } else {
                     for (i, d) in s.iter_mut().enumerate() {
                         let mut v = px[o + i];

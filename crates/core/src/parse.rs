@@ -97,6 +97,21 @@ static NUMBERED_SUBTITLE: LazyLock<Regex> =
 
 /// A range found in a name, and the name with the range cut down to its first number.
 fn find_range(name: &str) -> Option<((u32, u32), String)> {
+    // Every range has a digit before its separator. Most release names only
+    // have a dash before the episode, so avoid eight regex scans for those.
+    let mut after_digit = false;
+    let possible = name.bytes().any(|b| {
+        if after_digit && matches!(b, b'-' | b'~' | b'+' | b'&' | b'e' | b'E') {
+            return true;
+        }
+        if !matches!(b, b' ' | b'\t'..=b'\r') {
+            after_digit = b.is_ascii_digit();
+        }
+        false
+    });
+    if !possible {
+        return None;
+    }
     for (index, regex) in RANGES.iter().enumerate() {
         for caps in regex.captures_iter(name) {
             let (Some(a), Some(b)) = (caps.get(1), caps.get(2)) else { continue };
@@ -130,14 +145,14 @@ fn find_range(name: &str) -> Option<((u32, u32), String)> {
 
 /// "v2", "[v2]", "ver. 2", REPACK and PROPER (2, or one more than REPACK's number); 1 if none.
 fn find_version(name: &str) -> u32 {
-    if let Some(v) = VERSION_TAG
+    if name.contains(['v', 'V']) && let Some(v) = VERSION_TAG
         .captures(name)
         .and_then(|c| (1..=3).find_map(|i| c.get(i)))
         .and_then(|m| m.as_str().parse::<u32>().ok())
     {
         return v.max(1);
     }
-    if let Some(c) = REPACK.captures(name) {
+    if name.contains(['p', 'P']) && let Some(c) = REPACK.captures(name) {
         return c[1].parse::<u32>().map_or(2, |n| n + 1);
     }
     1

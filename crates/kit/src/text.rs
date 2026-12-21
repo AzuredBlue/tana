@@ -2,6 +2,7 @@
 //! lazily memory-mapped system fallback font for glyphs Inter lacks (CJK titles).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use ab_glyph::{Font, FontRef, GlyphId, PxScale, ScaleFont, point};
 
@@ -70,6 +71,8 @@ pub struct Text {
     cache: HashMap<(u8, u16, u16, u8), Glyph>,
     old: HashMap<(u8, u16, u16, u8), Glyph>,
     cache_bytes: usize,
+    // Short, repeatedly measured captions. Long descriptions bypass this cache.
+    layouts: HashMap<String, (TextStyle, Arc<[G]>)>,
 }
 
 fn px_scale(f: &FontRef<'_>, size_phys: f32) -> PxScale {
@@ -93,10 +96,14 @@ impl Text {
             cache: HashMap::new(),
             old: HashMap::new(),
             cache_bytes: 0,
+            layouts: HashMap::new(),
         }
     }
 
     pub fn set_scale(&mut self, scale: f32) {
+        if self.scale != scale {
+            self.layouts.clear();
+        }
         self.scale = scale;
     }
 
@@ -146,7 +153,11 @@ impl Text {
 
     // ---- layout ---------------------------------------------------------------------------
 
-    fn layout(&mut self, s: &str, size_phys: f32, st: &TextStyle) -> Vec<G> {
+    fn layout(&mut self, s: &str, size_phys: f32, st: &TextStyle) -> Arc<[G]> {
+        let cacheable = s.len() <= 96;
+        if cacheable && let Some((style, glyphs)) = self.layouts.get(s) && style == st {
+            return glyphs.clone();
+        }
         let (weight, track) = (st.weight, st.tracking * self.scale);
         let mut out: Vec<G> = Vec::with_capacity(s.len());
         let mut pen = 0.0f32;
@@ -173,7 +184,14 @@ impl Text {
             pen += adv + track;
             prev = Some((fi, gid));
         }
-        out
+        let glyphs: Arc<[G]> = out.into();
+        if cacheable {
+            if self.layouts.len() >= 128 {
+                self.layouts.clear();
+            }
+            self.layouts.insert(s.to_owned(), (*st, glyphs.clone()));
+        }
+        glyphs
     }
 
     fn width_phys(g: &[G]) -> f32 {
@@ -418,6 +436,18 @@ fn find_system_font(_ch: char) -> Option<(std::path::PathBuf, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caption_layout_tracks_style_and_scale() {
+        let mut t = Text::new(1.0);
+        let st = TextStyle::new(Weight::Regular, 14.0);
+        let width = t.measure("Episode 1", &st);
+        assert_eq!(width, t.measure("Episode 1", &st));
+        assert!(t.measure("Episode 1", &st.tracked(1.0)) > width);
+        assert_eq!(width, t.measure("Episode 1", &st));
+        t.set_scale(2.0);
+        assert_eq!(width, t.measure("Episode 1", &st));
+    }
 
     #[test]
     fn ellipsis_and_wrap() {

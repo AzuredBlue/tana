@@ -20,6 +20,13 @@ pub struct State {
     pub scroll: Scroll,
     /// Row scroll positions by row key; kept while the app runs.
     pub rows: HashMap<u32, HScroll>,
+    search: Option<Search>,
+}
+
+struct Search {
+    generation: u64,
+    query: String,
+    hits: Vec<usize>,
 }
 
 thread_local! {
@@ -34,7 +41,16 @@ const HERO_H: f32 = 302.0;
 pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     let view = st.content;
     let shelf = st.shelf.clone();
-    let filter = st.filter.text().trim().to_string();
+    let filter = st.filter.text().trim();
+    let search = match st.home.search.take() {
+        _ if filter.is_empty() => None,
+        Some(s) if s.generation == st.shelf_gen && s.query == filter => Some(s),
+        _ => {
+            let matches = AppState::title_filter(filter);
+            let hits = (0..shelf.shows.len()).filter(|&i| matches(&shelf.shows[i])).collect();
+            Some(Search { generation: st.shelf_gen, query: filter.to_owned(), hits })
+        }
+    };
     if shelf.shows.is_empty() {
         if shelf.provisional || st.status.syncing {
             card::skeleton_rows(ui, view, 2);
@@ -50,14 +66,15 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     let mut hs = std::mem::take(&mut st.home.rows);
     let page = ((view.w - 2.0 * GUTTER) / STEP).floor().max(1.0) * STEP;
     let cols = (view.w / STEP).ceil() as usize + 2;
-    let rows_in_view = (view.h / (CARD_TOTAL_H + 44.0)).ceil() as usize + 1;
-    card::set_budget(st, cols * rows_in_view + 1);
+    let rows_in_view = ((view.h + CARD_TOTAL_H) / (CARD_TOTAL_H + 80.0)).ceil() as usize;
+    if search.is_none() {
+        card::set_budget(st, cols * rows_in_view + 1);
+    }
 
     ui.vscroll(id("home-scroll", 0), view, &mut scroll, |ui, y0| {
         let w = view.w;
         let mut y = y0 + 24.0;
-        if !filter.is_empty() {
-            let hits: Vec<usize> = (0..shelf.shows.len()).filter(|&i| AppState::matches_filter(&shelf.shows[i], &filter)).collect();
+        if let Some(Search { query: filter, hits, .. }) = &search {
             let b = ui.tx.baseline_in(y, PAGE_TITLE.lh, &PAGE_TITLE.s);
             let tw = ui.tx.draw_ellipsis(ui.p, &format!("Results for \u{201c}{filter}\u{201d}"), GUTTER, b, w - 160.0, &PAGE_TITLE.s, on_surface());
             let count = if hits.len() == shelf.shows.len() { hits.len().to_string() } else { format!("{} of {}", hits.len(), shelf.shows.len()) };
@@ -73,7 +90,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
                 }
                 return y + 200.0 - y0;
             }
-            return y + card::grid(ui, st, out, &shelf, &hits, 0, (y, w)) + 32.0 - y0;
+            return y + card::grid(ui, st, out, &shelf, hits, 0, (y, w)) + 32.0 - y0;
         }
 
         y = missing_notice(ui, st, out, y, w);
@@ -115,7 +132,9 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             row_ys.push(cards_y);
             // a little taller than the cards, so the focus ring is not cut off
             ui.hscroll(id("row-scroll", row.key), Rect::new(0.0, cards_y - 8.0, w, CARD_TOTAL_H + 16.0), s, content_w, |ui, origin| {
-                for (i, &idx) in row.shows.iter().enumerate() {
+                let first = ((-origin.x - GUTTER - CARD_W - STEP) / STEP).ceil() as usize;
+                let end = ((w - origin.x - GUTTER + STEP) / STEP).ceil() as usize;
+                for (i, &idx) in row.shows.iter().enumerate().take(end).skip(first) {
                     let x = origin.x + GUTTER + i as f32 * STEP;
                     if card::near(ui, Rect::new(x, cards_y, CARD_W, CARD_TOTAL_H), STEP, 0.0) {
                         card::card(ui, st, out, &shelf, idx, ri as u32, (x, cards_y));
@@ -125,8 +144,9 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             y += CARD_TOTAL_H + 32.0;
         }
         // arrows move the focus between the cards of the rows
-        let focused = rows.iter().enumerate().find_map(|(ri, row)| row.shows.iter().position(|&idx| ui.is_focused(card::card_id(ri as u32, idx))).map(|pos| (ri, pos)));
-        if let Some(at) = focused {
+        if ui.arrow_pending() && let Some(at) = rows.iter().enumerate().find_map(|(ri, row)| {
+            row.shows.iter().position(|&idx| ui.is_focused(card::card_id(ri as u32, idx))).map(|pos| (ri, pos))
+        }) {
             let lens: Vec<usize> = rows.iter().map(|r| r.shows.len()).collect();
             if let Some((tr, tpos)) = card::arrow_move(ui, at, &lens) {
                 ui.focus_by_key(card::card_id(tr as u32, rows[tr].shows[tpos]));
@@ -147,6 +167,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     st.rows = all_rows;
     st.home.scroll = scroll;
     st.home.rows = hs;
+    st.home.search = search;
 }
 
 /// Home with no shows at all: say why and what to do. Either the library folders are not there
@@ -267,7 +288,9 @@ fn hero_slot(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shel
     let (pw, ph) = st.poster_px();
     let image = match (card::poster_key(show), &show.poster, st.images.as_mut()) {
         (Some(k), Some(path), Some(cache)) => {
-            cache.request(k, Source::Thumbed(path.clone()), pw, ph);
+            if !cache.knows(k) {
+                cache.request(k, Source::Thumbed(path.clone()), pw, ph);
+            }
             cache.get(k)
         }
         _ => None,

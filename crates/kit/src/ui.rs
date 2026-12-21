@@ -242,6 +242,7 @@ pub struct UiState {
     pub reduce_motion: bool,
     /// Set while a modal is up: scroll areas under it ignore the wheel (the modal draws later).
     pub wheel_blocked: bool,
+    wheel_moved: bool,
 }
 
 impl UiState {
@@ -278,6 +279,7 @@ impl UiState {
             clock: 0.0,
             reduce_motion: false,
             wheel_blocked: false,
+            wheel_moved: false,
         }
     }
 
@@ -357,7 +359,10 @@ impl UiState {
     /// Runs `f` as one frame: widgets paint into `p` and return their responses.
     pub fn run<M: Send + 'static>(&mut self, cx: &mut Cx<M>, p: &mut Painter, f: impl FnOnce(&mut Ui)) {
         let (size, scale) = (cx.size(), cx.scale());
+        let wheel = self.input.wheel != (0.0, 0.0);
         let fx = self.frame(size, scale, p, &mut cx.text, f);
+        // A wheel step at a boundary (or outside a scroll area) has no tail.
+        cx.stop_wheel = wheel && !self.wheel_moved;
         cx.set_cursor(fx.cursor);
         if let Some(on) = fx.ime_allowed {
             cx.set_ime_allowed(on);
@@ -376,6 +381,7 @@ impl UiState {
     /// `run` without a window: returns what the window should do afterwards.
     pub fn frame(&mut self, size: (f32, f32), scale: f32, p: &mut Painter, tx: &mut Text, f: impl FnOnce(&mut Ui)) -> Effects {
         self.next.clear();
+        self.wheel_moved = false;
         self.order.clear();
         self.layer = 0;
         let now = std::time::Instant::now();
@@ -992,6 +998,11 @@ impl Ui<'_, '_> {
             None => false,
         }
     }
+
+    /// Skip looking up the focused card in large collections on pointer-only frames.
+    pub fn arrow_pending(&self) -> bool {
+        self.st.input.keys.iter().any(|k| matches!(k.key, Key::Left | Key::Right | Key::Up | Key::Down))
+    }
     /// The part of `r` the current clip leaves visible.
     pub fn visible_rect(&self, r: Rect) -> Rect {
         r.intersect(&self.p.clip_rect())
@@ -1171,7 +1182,7 @@ impl Ui<'_, '_> {
             let dx = std::mem::take(&mut self.st.input.wheel.0);
             if dx != 0.0 {
                 // the wheel is already smoothed by the kit: follow it exactly
-                s.by(dx);
+                self.st.wheel_moved |= s.by(dx);
                 s.offset = s.target;
                 self.snap(akey, s.target);
             }
@@ -1237,7 +1248,7 @@ impl Ui<'_, '_> {
         let (mx, my) = self.st.input.mouse;
         if !self.st.wheel_blocked && view.contains(mx, my) {
             let dy = std::mem::take(&mut self.st.input.wheel.1);
-            s.by(dy);
+            self.st.wheel_moved |= s.by(dy);
         }
         let used = s.offset;
         self.p.push_clip(view);

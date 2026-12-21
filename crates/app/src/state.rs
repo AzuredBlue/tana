@@ -460,14 +460,16 @@ impl AppState {
 
     /// Whether `show` matches the filter text (case-insensitive substring of either title or
     /// the folder name).
-    pub fn matches_filter(show: &Show, q: &str) -> bool {
+    pub fn title_filter(q: &str) -> impl Fn(&Show) -> bool + use<> {
         let q = q.trim().to_lowercase();
-        let has = |s: &str| s.to_lowercase().contains(&q);
-        has(&show.title)
-            || show.folder.as_ref().is_some_and(|f| has(&f.name))
-            || show.media.as_ref().is_some_and(|m| {
-                has(&m.title_romaji) || m.title_english.as_deref().is_some_and(has) || m.title_native.as_deref().is_some_and(has)
-            })
+        move |show| {
+            let has = |s: &str| s.to_lowercase().contains(&q);
+            has(&show.title)
+                || show.folder.as_ref().is_some_and(|f| has(&f.name))
+                || show.media.as_ref().is_some_and(|m| {
+                    has(&m.title_romaji) || m.title_english.as_deref().is_some_and(has) || m.title_native.as_deref().is_some_and(has)
+                })
+        }
     }
 }
 

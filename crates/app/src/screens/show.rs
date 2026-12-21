@@ -241,7 +241,7 @@ pub fn aired_label(show: &Show, n: u32, now: i64) -> Option<String> {
 }
 
 /// Episodes the list shows: those with files and the aired ones without.
-pub fn listed(show: &Show) -> impl Iterator<Item = &Episode> {
+pub fn listed(show: &Show) -> impl Iterator<Item = &Episode> + Clone {
     show.episodes.iter().filter(|e| e.aired || !e.files.is_empty())
 }
 
@@ -331,9 +331,9 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     // images: the poster is the card's, the banner is decoded at the width drawn
     let scale = st.scale;
     let (pw, ph) = st.poster_px();
-    let banner_path = show.banner.clone().or_else(|| media_id.and_then(|m| st.banners.get(&m).cloned()));
+    let banner_path = show.banner.as_ref().or_else(|| media_id.and_then(|m| st.banners.get(&m)));
     let want_w = (((view.w / 160.0).ceil() * 160.0).min(1600.0)) as u32;
-    let poster_src = card::poster_key(show).zip(show.poster.clone());
+    let poster_src = card::poster_key(show).zip(show.poster.as_ref());
     let (mut banner, mut poster) = (None, None);
     if let Some(cache) = st.images.as_mut() {
         if let (Some(mid), Some(path)) = (media_id, banner_path) {
@@ -343,12 +343,16 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
                 st.show.banner_w = want_w;
             }
             st.show.banner_key = Some(k);
-            cache.request(k, Source::Thumbed(path), (want_w as f32 * scale).round() as u32, (BANNER_H * scale).round() as u32);
             banner = cache.get(k);
+            if banner.is_none() && !cache.knows(k) {
+                cache.request(k, Source::Thumbed(path.clone()), (want_w as f32 * scale).round() as u32, (BANNER_H * scale).round() as u32);
+            }
         }
         if let Some((k, path)) = poster_src {
-            cache.request(k, Source::Thumbed(path), pw, ph);
             poster = cache.get(k);
+            if poster.is_none() && !cache.knows(k) {
+                cache.request(k, Source::Thumbed(path.clone()), pw, ph);
+            }
         }
         // the page needs the banner, its poster and a few for the way back
         let banner_bytes = (st.show.banner_w as f32 * scale * BANNER_H * scale * 4.0) as usize;
@@ -637,11 +641,12 @@ fn episodes(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, vi
     // header: heading and count, then the folder path, Open folder and the progress menu
     // a film lists its files, not the parts AniList may count for it
     let movie = is_movie(show);
-    let rows: Vec<&Episode> = listed(show).filter(|e| !movie || !e.files.is_empty()).collect();
+    let rows = listed(show).filter(|e| !movie || !e.files.is_empty());
+    let count = rows.clone().count();
     let b = ui.tx.baseline_in(y, 40.0, &ROW_HEADING.s);
     let tw = ui.tx.draw(ui.p, if movie { "Files" } else { "Episodes" }, GUTTER, b, &ROW_HEADING.s, ui.pal.primary);
     if !pg.provisional && !movie {
-        ui.tx.draw(ui.p, &rows.len().to_string(), GUTTER + tw + 10.0, b, &ROW_COUNT.s, on_surface_variant());
+        ui.tx.draw(ui.p, &count.to_string(), GUTTER + tw + 10.0, b, &ROW_COUNT.s, on_surface_variant());
     }
     let open = Button::new(id("open-folder", 0), "Open folder").icon(Icon::Folder).variant(ButtonVariant::Tonal).size(ButtonSize::S);
     let ow = open.width(ui);
@@ -671,14 +676,17 @@ fn episodes(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, vi
         }
         return y + expect as f32 * (ROW_H + ROW_GAP);
     }
-    if rows.is_empty() {
+    if count == 0 {
         ui.text(Rect::new(GUTTER, y + 16.0, w - 2.0 * GUTTER, 24.0), "No video files in this folder yet.", &BODY.s, on_surface_variant(), Align::Left);
         y += 56.0;
     }
 
     let mut toggled = Vec::new();
-    let count = rows.len();
-    for (ri, ep) in rows.into_iter().enumerate() {
+    for (ri, ep) in rows.enumerate() {
+        if y >= view.bottom() && st.show.expanded.is_empty() {
+            y += (count - ri) as f32 * (ROW_H + ROW_GAP);
+            break;
+        }
         let rect = Rect::new(GUTTER, y, w - 2.0 * GUTTER, ROW_H);
         if ui.visible(rect) {
             // an expanded row is followed by its other files, so its bottom corners are small
@@ -858,13 +866,13 @@ pub fn demo_shelf(base: &Shelf) -> Shelf {
             number: n,
             files: match n {
                 3 => Vec::new(),
-                6 => vec![file(n, 1_300_000_000), file(n, 700_000_000)],
-                _ => vec![file(n, 1_400_000_000)],
+                6 => vec![file(n, 1_300_000_000).into(), file(n, 700_000_000).into()],
+                _ => vec![file(n, 1_400_000_000).into()],
             },
             aired: true,
         })
         .collect();
-    show.extras = vec![file(0, 90_000_000)];
+    show.extras = vec![file(0, 90_000_000).into()];
     show.progress = 5;
     show.next_episode = Some(6);
     show.unwatched_downloaded = 3;
@@ -906,7 +914,7 @@ mod tests {
             parsed: Default::default(),
             in_subfolder: false,
         };
-        Episode { number: n, files: vec![f; files], aired: true }
+        Episode { number: n, files: vec![f.into(); files], aired: true }
     }
 
     fn show() -> Show {

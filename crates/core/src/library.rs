@@ -7,6 +7,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -820,7 +821,7 @@ pub struct Episode {
     /// AniList's number (the offset applied).
     pub number: u32,
     /// Best first: highest version, then newest. Empty for an aired episode not downloaded.
-    pub files: Vec<VideoFile>,
+    pub files: Vec<Arc<VideoFile>>,
     pub aired: bool,
 }
 
@@ -841,7 +842,7 @@ pub struct Show {
     pub list_status: Option<ListStatus>,
     pub episodes: Vec<Episode>,
     /// Openings, endings, recaps, ranges and files in subfolders.
-    pub extras: Vec<VideoFile>,
+    pub extras: Vec<Arc<VideoFile>>,
     pub offset: i32,
     /// The user set the offset by hand (the stepper), instead of it being worked out.
     pub offset_manual: bool,
@@ -879,22 +880,51 @@ impl Show {
     /// The show as saved for the boot shelf: what a card draws, without the file lists and the
     /// long texts.
     pub fn for_boot(&self) -> Show {
-        let mut show = self.clone();
-        show.episodes = Vec::new();
-        show.extras = Vec::new();
-        for folder in show.folder.iter_mut().chain(&mut show.more_folders) {
-            folder.files = Vec::new();
+        let folder = |f: &FolderScan| FolderScan {
+            path: f.path.clone(), name: f.name.clone(), category: f.category.clone(),
+            modified: f.modified, files: Vec::new(),
+        };
+        Show {
+            key: self.key.clone(),
+            title: self.title.clone(),
+            media: self.media.as_ref().map(|m| Media {
+                id: m.id,
+                title_romaji: m.title_romaji.clone(),
+                title_english: m.title_english.clone(),
+                title_native: m.title_native.clone(),
+                format: m.format.clone(),
+                status: m.status.clone(),
+                episodes: m.episodes,
+                duration: m.duration,
+                season: m.season.clone(),
+                season_year: m.season_year,
+                start_year: m.start_year,
+                cover_color: m.cover_color.clone(),
+                average_score: m.average_score,
+                next_airing: m.next_airing,
+                fetched_at: m.fetched_at,
+                palette: m.palette,
+                ..Default::default()
+            }),
+            folder: self.folder.as_ref().map(folder),
+            more_folders: self.more_folders.iter().map(folder).collect(),
+            shares_folder: self.shares_folder,
+            list_status: self.list_status,
+            episodes: Vec::new(),
+            extras: Vec::new(),
+            offset: self.offset,
+            offset_manual: self.offset_manual,
+            progress: self.progress,
+            progress_source: self.progress_source,
+            next_episode: self.next_episode,
+            unwatched_downloaded: self.unwatched_downloaded,
+            total_episodes: self.total_episodes,
+            last_file_at: self.last_file_at,
+            last_watched_at: self.last_watched_at,
+            poster: self.poster.clone(),
+            banner: self.banner.clone(),
+            category: self.category.clone(),
         }
-        if let Some(media) = &mut show.media {
-            media.description = None;
-            media.synonyms = Vec::new();
-            media.genres = Vec::new();
-            media.site_url = None;
-            media.cover_url = None;
-            media.cover_large = None;
-            media.banner_url = None;
-        }
-        show
     }
 
     /// On the AniList Watching list but with no folder.
@@ -917,7 +947,8 @@ impl Show {
 
     /// The file to play for an episode.
     pub fn best_file(&self, ep: u32) -> Option<&VideoFile> {
-        self.episodes.iter().find(|e| e.number == ep).and_then(|e| e.files.first())
+        let index = self.episodes.binary_search_by_key(&ep, |e| e.number).ok()?;
+        self.episodes[index].files.first().map(Arc::as_ref)
     }
 }
 
@@ -1169,7 +1200,7 @@ impl Source<'_> {
         }
     }
 
-    fn files(&self) -> impl Iterator<Item = &VideoFile> {
+    fn files(&self) -> impl Iterator<Item = &Arc<VideoFile>> {
         self.scan.files.iter().filter(|f| self.has(f))
     }
 
@@ -1179,7 +1210,11 @@ impl Source<'_> {
 
     /// The folder as the show sees it: the files that are its own.
     fn folder(&self) -> FolderScan {
-        FolderScan { files: self.files().cloned().collect(), ..self.scan.clone() }
+        let mut folder = self.scan.clone();
+        if self.range.is_some() {
+            folder.files.retain(|f| self.has(f));
+        }
+        folder
     }
 }
 
@@ -1362,7 +1397,7 @@ fn make_show(
         })
         .map(|only| only.path.as_path());
 
-    let mut by_number: BTreeMap<u32, Vec<VideoFile>> = BTreeMap::new();
+    let mut by_number: BTreeMap<u32, Vec<Arc<VideoFile>>> = BTreeMap::new();
     let mut extras = Vec::new();
     for (source, &offset) in sources.iter().zip(&offsets) {
         for file in source.files() {
@@ -1375,12 +1410,18 @@ fn make_show(
                 }
             };
             match number {
-                Some(n) => by_number.entry(n).or_default().push(file.clone()),
+                Some(n) => by_number.entry(n).or_insert_with(|| Vec::with_capacity(1)).push(file.clone()),
                 None => extras.push(file.clone()),
             }
         }
     }
-    let mut episodes: BTreeMap<u32, Episode> = by_number
+    // Fill gaps in the same map before consuming it in episode order.
+    if !sources.is_empty() {
+        for number in 1..=media.and_then(Media::aired_episodes).unwrap_or(0) {
+            by_number.entry(number).or_default();
+        }
+    }
+    let episodes: Vec<Episode> = by_number
         .into_iter()
         .map(|(number, mut files)| {
             files.sort_by(|a, b| {
@@ -1390,28 +1431,20 @@ fn make_show(
                     .then(b.modified.cmp(&a.modified))
                     .then_with(|| a.file_name.cmp(&b.file_name))
             });
-            (number, Episode { number, files, aired: true })
+            Episode { number, files, aired: true }
         })
         .collect();
-    // Aired episodes with no file show as missing.
-    if !sources.is_empty() {
-        for number in 1..=media.and_then(Media::aired_episodes).unwrap_or(0) {
-            episodes.entry(number).or_insert(Episode { number, files: Vec::new(), aired: true });
-        }
-    }
-    let episodes: Vec<Episode> = episodes.into_values().collect();
 
     let local = user.progress.get(&key.as_store_key()).copied();
 
     // The episode after the last one watched, or, when that one isn't on disk (a folder that
     // starts mid-season, or older episodes deleted), the first downloaded episode after it.
-    let next_episode = episodes
+    let mut unwatched = episodes
         .iter()
         .filter(|e| e.number > progress && !e.files.is_empty())
-        .map(|e| e.number)
-        .min();
-    let unwatched_downloaded =
-        episodes.iter().filter(|e| e.number > progress && !e.files.is_empty()).count() as u32;
+        .map(|e| e.number);
+    let next_episode = unwatched.next();
+    let unwatched_downloaded = u32::from(next_episode.is_some()) + unwatched.count() as u32;
 
     let mut folders = sources.iter().map(Source::folder);
     let folder = folders.next();
@@ -1425,7 +1458,7 @@ fn make_show(
 
     // AniList has no count while a show airs: use the last aired episode, then the highest on disk.
     let total_episodes = media.and_then(|m| m.episodes.or_else(|| m.aired_episodes())).or_else(|| {
-        episodes.iter().filter(|e| !e.files.is_empty()).map(|e| e.number).max()
+        episodes.iter().rfind(|e| !e.files.is_empty()).map(|e| e.number)
     });
 
     Show {
@@ -1485,7 +1518,7 @@ mod tests {
     }
 
     fn folder(name: &str, files: &[(&str, i64)]) -> FolderScan {
-        let mut files: Vec<VideoFile> = files.iter().map(|(n, m)| file(n, *m)).collect();
+        let mut files: Vec<Arc<VideoFile>> = files.iter().map(|(n, m)| Arc::new(file(n, *m))).collect();
         files.sort_by_key(|f| (f.parsed.episode, f.parsed.version));
         FolderScan {
             path: PathBuf::from("/lib").join(name),
@@ -2064,7 +2097,7 @@ mod tests {
         let (mut f, cache, user) = heron_setup("MOVIE");
         let mut nced = file("Heron NCED.mkv", 5);
         nced.in_subfolder = true;
-        f.files.push(nced);
+        f.files.push(nced.into());
         let show = &build_shelf(&[f], &cache, &user, 1).shows[0];
         assert_eq!(show.next_episode, Some(1));
         assert_eq!(show.extras.len(), 1);

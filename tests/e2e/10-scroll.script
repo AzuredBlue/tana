@@ -7,6 +7,13 @@ expect_eq scroll 0
 move 1100 420
 wait 500
 snap top
+# Scrolling past the start cancels the wheel animation after the first step.
+mark
+wheel -6
+wait 500
+expect_frames 1
+expect_eq scroll 0
+expect_idle
 wheel 5
 wait 800
 expect_gt scroll 100

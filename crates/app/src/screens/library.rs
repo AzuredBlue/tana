@@ -151,8 +151,9 @@ pub fn sort_shows(shelf: &Shelf, v: &mut [usize], sort: Sort) {
 /// shows `filter` matches.
 pub fn build_sections(shelf: &Shelf, members: &[usize], roots: &[PathBuf], sort: Sort, filter: &str) -> Vec<Section> {
     let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    let matches = AppState::title_filter(filter);
     for &i in members {
-        if filter.is_empty() || AppState::matches_filter(&shelf.shows[i], filter) {
+        if filter.is_empty() || matches(&shelf.shows[i]) {
             by_name.entry(section_name(&shelf.shows[i], roots)).or_default().push(i);
         }
     }

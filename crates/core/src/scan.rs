@@ -4,8 +4,9 @@
 //! A child with no videos of its own but subfolders with videos (`Show/Season 2/`) gives one show
 //! per subfolder. Videos in a show folder's own subfolders (`Extras/`) are kept as extras.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
@@ -34,7 +35,8 @@ pub struct FolderScan {
     /// For display: the folder's name, or "Parent / Sub" for a season subfolder.
     pub name: String,
     /// Sorted by (episode, version, name); files with no episode come last.
-    pub files: Vec<VideoFile>,
+    /// The engine and shelf snapshots share these immutable records.
+    pub files: Vec<Arc<VideoFile>>,
     /// Newest file's modified time, epoch seconds.
     pub modified: i64,
     /// The first folder between the library root and the show: `Seasonal` for
@@ -104,8 +106,10 @@ fn subdirs(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+type Previous<'a> = HashMap<&'a std::ffi::OsStr, &'a Arc<VideoFile>>;
+
 /// Videos in `dir`, and (when `deep`) in the folders below it, marked `in_subfolder`.
-fn collect_videos(dir: &Path, deep: bool, depth: usize, in_subfolder: bool, out: &mut Vec<VideoFile>) {
+fn collect_videos(dir: &Path, deep: bool, depth: usize, previous: &Previous, out: &mut Vec<Arc<VideoFile>>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let file_name = entry.file_name().to_string_lossy().into_owned();
@@ -116,7 +120,7 @@ fn collect_videos(dir: &Path, deep: bool, depth: usize, in_subfolder: bool, out:
         // The entry's own type comes with the listing; only a link needs a look at its target.
         if entry_is_dir(&entry) {
             if deep && depth < MAX_DEPTH {
-                collect_videos(&path, true, depth + 1, true, out);
+                collect_videos(&path, true, depth + 1, previous, out);
             }
             continue;
         }
@@ -124,39 +128,48 @@ fn collect_videos(dir: &Path, deep: bool, depth: usize, in_subfolder: bool, out:
             continue;
         }
         let Ok(meta) = entry.metadata() else { continue };
-        out.push(VideoFile {
+        let in_subfolder = depth != 0;
+        let modified = epoch(meta.modified());
+        if let Some(&old) = previous.get(path.as_os_str())
+            && old.in_subfolder == in_subfolder && old.size == meta.len() && old.modified == modified
+        {
+            out.push(old.clone());
+            continue;
+        }
+        out.push(Arc::new(VideoFile {
             parsed: parse_file_name(&file_name),
             file_name,
             size: meta.len(),
-            modified: epoch(meta.modified()),
+            modified,
             path,
             in_subfolder,
-        });
+        }));
     }
 }
 
-fn sort_files(files: &mut [VideoFile]) {
+fn sort_files(files: &mut [Arc<VideoFile>]) {
     files.sort_by(|a, b| {
-        let key = |f: &VideoFile| (f.parsed.episode.is_none(), f.parsed.episode, f.parsed.version, f.file_name.clone());
-        key(a).cmp(&key(b))
+        let key = |f: &VideoFile| (f.parsed.episode.is_none(), f.parsed.episode, f.parsed.version);
+        key(a).cmp(&key(b)).then_with(|| a.file_name.cmp(&b.file_name))
     });
 }
 
 /// A folder whose only numbered files are season 0 ("S00E01") holds an OVA or a special on its own:
 /// those files are its episodes, not extras of some other show.
-fn promote_specials(files: &mut [VideoFile]) {
+fn promote_specials(files: &mut [Arc<VideoFile>]) {
     let has_episodes = files.iter().any(|f| !f.in_subfolder && !f.parsed.extra && f.parsed.episode.is_some());
     if has_episodes {
         return;
     }
     for file in files.iter_mut().filter(|f| !f.in_subfolder && f.parsed.special.is_some()) {
+        let file = Arc::make_mut(file);
         file.parsed.episode = file.parsed.special.take();
         file.parsed.extra = false;
         file.parsed.version = file.parsed.version.max(1);
     }
 }
 
-fn make_scan(path: PathBuf, name: String, mut files: Vec<VideoFile>) -> FolderScan {
+fn make_scan(path: PathBuf, name: String, mut files: Vec<Arc<VideoFile>>) -> FolderScan {
     promote_specials(&mut files);
     sort_files(&mut files);
     let modified = files.iter().map(|f| f.modified).max().unwrap_or(0);
@@ -175,14 +188,22 @@ const MAX_NEST: usize = 4;
 /// - A video that is no episode of anything, because it sits loose in a library folder or among
 ///   unrelated films (`Movies/`), is a show of its own: a film. The show's path is the file.
 pub fn scan_library(roots: &[PathBuf]) -> Vec<FolderScan> {
+    rescan_library(roots, &[])
+}
+
+pub(crate) fn rescan_library(roots: &[PathBuf], last: &[FolderScan]) -> Vec<FolderScan> {
+    // Season-zero files may have been promoted based on their old neighbours.
+    let previous: Previous = last.iter().flat_map(|s| &s.files)
+        .filter(|f| f.parsed.season != Some(0))
+        .map(|f| (f.path.as_os_str(), f)).collect();
     let mut out = Vec::new();
     for root in roots {
         let mut found = Vec::new();
         let mut loose = Vec::new();
-        collect_videos(root, false, 0, false, &mut loose);
+        collect_videos(root, false, 0, &previous, &mut loose);
         found.extend(group_loose(loose));
         for child in subdirs(root) {
-            scan_dir(&child, name_of(&child), 1, &mut found);
+            scan_dir(&child, name_of(&child), 1, &previous, &mut found);
         }
         for scan in &mut found {
             scan.category = category_of(root, &scan.path);
@@ -194,7 +215,7 @@ pub fn scan_library(roots: &[PathBuf]) -> Vec<FolderScan> {
 }
 
 /// A video that is a show by itself.
-fn film_scan(file: VideoFile) -> FolderScan {
+fn film_scan(file: Arc<VideoFile>) -> FolderScan {
     let name = file.path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let path = file.path.clone();
     make_scan(path, name, vec![file])
@@ -213,8 +234,8 @@ fn loose_key(file: &VideoFile) -> Option<(String, Option<u32>, Option<u32>)> {
 /// Videos with no folder of their own: episodes of the same show (two or more) are one show, named
 /// by their title and keyed by the first episode's file; every other video, a film or a lone
 /// episode, is a show by itself.
-fn group_loose(files: Vec<VideoFile>) -> Vec<FolderScan> {
-    let mut groups: std::collections::BTreeMap<_, Vec<VideoFile>> = std::collections::BTreeMap::new();
+fn group_loose(files: Vec<Arc<VideoFile>>) -> Vec<FolderScan> {
+    let mut groups: std::collections::BTreeMap<_, Vec<Arc<VideoFile>>> = std::collections::BTreeMap::new();
     let mut out = Vec::new();
     for file in files {
         match loose_key(&file) {
@@ -237,8 +258,15 @@ fn group_loose(files: Vec<VideoFile>) -> Vec<FolderScan> {
 
 /// A folder that holds loose episodes of three or more unrelated shows is a category, not a show
 /// ("Seasonal/" with this week's downloads): the shows in it, if none is named like the folder.
-fn split_category(dir: &Path, files: &[VideoFile]) -> Option<Vec<FolderScan>> {
-    let mut keys: Vec<_> = files.iter().filter_map(loose_key).map(|(base, ..)| base).collect();
+fn split_category(dir: &Path, files: &[Arc<VideoFile>]) -> Option<Vec<FolderScan>> {
+    // A season usually repeats the same title on every episode.
+    let titles: HashSet<_> = files.iter()
+        .filter(|f| !f.parsed.extra && f.parsed.episode.is_some() && !f.parsed.title.is_empty())
+        .map(|f| f.parsed.title.as_str()).collect();
+    if titles.len() < 3 {
+        return None;
+    }
+    let mut keys: Vec<_> = titles.into_iter().map(|t| crate::matcher::title_key(t).base).collect();
     keys.sort();
     keys.dedup();
     let own = crate::matcher::title_key(&name_of(dir)).base;
@@ -295,7 +323,7 @@ fn dir_has_show_videos(dir: &Path, depth: usize) -> bool {
         return false;
     }
     let mut direct = Vec::new();
-    collect_videos(dir, false, 0, false, &mut direct);
+    collect_videos(dir, false, 0, &Previous::new(), &mut direct);
     if direct.iter().any(|f| !f.parsed.extra && !crate::parse::is_promo_or_menu(&f.file_name)) {
         return true;
     }
@@ -304,8 +332,11 @@ fn dir_has_show_videos(dir: &Path, depth: usize) -> bool {
 
 /// Direct videos that look like loose films rather than episodes of one show: multiple distinct
 /// titles (mostly unnumbered), or unnumbered film(s) next to subfolders holding their own shows.
-fn should_split_films(dir: &Path, direct: &[VideoFile], depth: usize) -> bool {
-    let features: Vec<&VideoFile> = direct
+fn should_split_films(dir: &Path, direct: &[Arc<VideoFile>], depth: usize) -> bool {
+    if !direct.iter().any(|f| f.parsed.episode.is_none() && f.parsed.range.is_none() && !f.parsed.extra) {
+        return false;
+    }
+    let features: Vec<&Arc<VideoFile>> = direct
         .iter()
         .filter(|f| !f.parsed.extra && !crate::parse::is_promo_or_menu(&f.file_name))
         .collect();
@@ -347,9 +378,9 @@ fn strip_ordinal(name: &str) -> Option<&str> {
     (!title.is_empty()).then_some(title)
 }
 
-fn scan_dir(dir: &Path, name: String, depth: usize, out: &mut Vec<FolderScan>) {
+fn scan_dir(dir: &Path, name: String, depth: usize, previous: &Previous, out: &mut Vec<FolderScan>) {
     let mut files = Vec::new();
-    collect_videos(dir, false, 0, false, &mut files);
+    collect_videos(dir, false, 0, previous, &mut files);
     if files.is_empty() {
         // A pack or a category: its subfolders are the shows.
         if depth < MAX_NEST {
@@ -364,7 +395,7 @@ fn scan_dir(dir: &Path, name: String, depth: usize, out: &mut Vec<FolderScan>) {
                 let own = name_of(&sub);
                 let own = if numbered { strip_ordinal(&own).unwrap_or(&own).to_string() } else { own };
                 let display = if crate::matcher::is_season_only(&own) { format!("{} / {own}", name_of(dir)) } else { own };
-                scan_dir(&sub, display, depth + 1, out);
+                scan_dir(&sub, display, depth + 1, previous, out);
             }
         }
         return;
@@ -384,7 +415,7 @@ fn scan_dir(dir: &Path, name: String, depth: usize, out: &mut Vec<FolderScan>) {
         if depth < MAX_NEST {
             for sub in subdirs(dir) {
                 if !is_extras_subdir(&sub) {
-                    scan_dir(&sub, name_of(&sub), depth + 1, out);
+                    scan_dir(&sub, name_of(&sub), depth + 1, previous, out);
                 }
             }
         }
@@ -392,7 +423,7 @@ fn scan_dir(dir: &Path, name: String, depth: usize, out: &mut Vec<FolderScan>) {
     }
     // A show folder: what is in its subfolders is extra.
     for sub in subdirs(dir) {
-        collect_videos(&sub, true, 1, true, &mut files);
+        collect_videos(&sub, true, 1, previous, &mut files);
     }
     out.push(make_scan(dir.to_path_buf(), name, files));
 }
@@ -498,7 +529,7 @@ pub fn scan_folder(dir: &Path, display_name: Option<&str>) -> Vec<FolderScan> {
     }
     let name = display_name.map(str::to_owned).unwrap_or_else(|| name_of(dir));
     let mut out = Vec::new();
-    scan_dir(dir, name, 1, &mut out);
+    scan_dir(dir, name, 1, &Previous::new(), &mut out);
     out.sort_by(|a, b| a.path.cmp(&b.path));
     out
 }
@@ -917,6 +948,28 @@ mod tests {
         touch(&lone.join("Sequel/[G] Lone Sequel - 01.mkv"), 1);
         let names: Vec<_> = scan_folder(&lone, None).into_iter().map(|s| s.name).collect();
         assert_eq!(names, ["01 - Part", "Sequel"]);
+    }
+
+    #[test]
+    fn rescan_reuses_only_unchanged_files_and_reclassifies_specials() {
+        let dir = TempDir::new();
+        let roots = std::slice::from_ref(&dir.0);
+        let show = dir.0.join("Show");
+        touch(&show.join("Show S00E01.mkv"), 1);
+        let first = scan_library(roots);
+        assert_eq!(first[0].files[0].parsed.episode, Some(1));
+        let regular = show.join("Show S01E01.mkv");
+        touch(&regular, 2);
+        let second = rescan_library(roots, &first);
+        assert_eq!(second, scan_library(roots));
+        assert!(second[0].files[1].parsed.extra);
+        let third = rescan_library(roots, &second);
+        assert!(Arc::ptr_eq(&second[0].files[0], &third[0].files[0]));
+        touch(&regular, 3);
+        let fourth = rescan_library(roots, &third);
+        assert_eq!(fourth[0].files[0].size, 3);
+        std::fs::remove_file(regular).unwrap();
+        assert_eq!(rescan_library(roots, &fourth), first);
     }
 
     #[test]

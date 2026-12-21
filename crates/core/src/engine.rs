@@ -957,7 +957,7 @@ impl Engine {
 
     fn rescan_folders(&mut self) {
         self.scan_missed_dirs = !self.missing_dirs().is_empty();
-        self.library_scans = scan::scan_library(&self.user.settings.library_dirs);
+        self.library_scans = scan::rescan_library(&self.user.settings.library_dirs, &self.library_scans);
         self.extra_scan_cache.clear();
         self.rematch();
     }

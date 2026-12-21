@@ -23,7 +23,13 @@ struct Out<'a> {
     settings: &'a Settings,
     unlinked_folders: &'a [PathBuf],
     missing_dirs: &'a [PathBuf],
-    shows: Vec<Show>,
+    #[serde(serialize_with = "serialize_cards")]
+    shows: &'a [Show],
+}
+
+// Keep only one stripped card alive at a time, even on large shelves.
+fn serialize_cards<S: serde::Serializer>(shows: &[Show], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(shows.iter().map(Show::for_boot))
 }
 
 #[derive(Deserialize)]
@@ -51,7 +57,7 @@ pub fn encode(shelf: &Shelf, settings: &Settings) -> Option<Vec<u8>> {
         settings,
         unlinked_folders: &shelf.unlinked_folders,
         missing_dirs: &shelf.missing_dirs,
-        shows: shelf.shows.iter().map(Show::for_boot).collect(),
+        shows: &shelf.shows,
     };
     serde_json::to_vec(&out).ok()
 }

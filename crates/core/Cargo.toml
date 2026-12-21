@@ -7,7 +7,7 @@ publish.workspace = true
 description = "Library scanning, filename parsing, AniList sync and matching for tana."
 
 [dependencies]
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 ureq.workspace = true
 regex-lite.workspace = true
