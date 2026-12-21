@@ -54,10 +54,6 @@ impl From<Vec<u32>> for Pixels {
 #[cfg(target_os = "linux")]
 mod mapped {
     use std::os::fd::AsRawFd;
-    use std::sync::Mutex;
-
-    /// Address and length of every live mapping, for [`release`].
-    static LIVE: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
     /// A read-only mapping of a whole thumbnail file: `header` bytes, then the pixels.
     pub struct Mapping {
@@ -71,16 +67,29 @@ mod mapped {
     unsafe impl Sync for Mapping {}
 
     impl Mapping {
-        /// Maps the first `len` bytes of `file`, which must be at least that long. `header` is a
-        /// multiple of 4 no larger than `len`.
+        /// Maps the first `len` bytes of `file`, which must be at least that long, and reads them
+        /// in before returning, so that whoever paints them does not wait for the disk. `header`
+        /// is a multiple of 4 no larger than `len`.
         pub fn new(file: &std::fs::File, header: usize, len: usize) -> Option<Mapping> {
             // SAFETY: a new private read-only mapping at an address the kernel picks.
-            let base = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_PRIVATE | libc::MAP_POPULATE, file.as_raw_fd(), 0) };
+            let base = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_PRIVATE, file.as_raw_fd(), 0) };
             if base == libc::MAP_FAILED {
                 return None;
             }
-            LIVE.lock().unwrap().push((base as usize, len));
-            Some(Mapping { base: base as *const u8, len, header })
+            let m = Mapping { base: base as *const u8, len, header };
+            m.prefault();
+            Some(m)
+        }
+
+        fn prefault(&self) {
+            const MADV_POPULATE_READ: libc::c_int = 22; // Linux 5.14
+            // SAFETY: the whole mapping.
+            if unsafe { libc::madvise(self.base as *mut libc::c_void, self.len, MADV_POPULATE_READ) } != 0 {
+                for offset in (0..self.len).step_by(4096) {
+                    // SAFETY: inside the mapping; the read is volatile so it is not optimised out.
+                    unsafe { std::ptr::read_volatile(self.base.add(offset)) };
+                }
+            }
         }
 
         pub fn pixels(&self) -> &[u32] {
@@ -94,30 +103,10 @@ mod mapped {
 
     impl Drop for Mapping {
         fn drop(&mut self) {
-            let mut live = LIVE.lock().unwrap();
-            if let Some(i) = live.iter().position(|&(base, _)| base == self.base as usize) {
-                live.swap_remove(i);
-            }
             // SAFETY: mapped by `new`, and no slice of it outlives `self`.
             unsafe { libc::munmap(self.base as *mut libc::c_void, self.len) };
         }
     }
-
-    /// Drops the page-table entries of every mapping, so their pages stop counting against this
-    /// process. They come back from the page cache at the next read.
-    pub fn release() {
-        // Held during the calls, so no mapping is unmapped meanwhile.
-        for &(base, len) in LIVE.lock().unwrap().iter() {
-            // SAFETY: a live, read-only file mapping: its contents are the file's.
-            unsafe { libc::madvise(base as *mut libc::c_void, len, libc::MADV_DONTNEED) };
-        }
-    }
-}
-
-/// Takes the mapped thumbnails out of this process's resident memory (when the app goes idle).
-pub(crate) fn release_mapped() {
-    #[cfg(target_os = "linux")]
-    mapped::release();
 }
 
 /// Decodes a JPEG to RGB bytes (always 3 channels), freeing nothing else; returns (rgb, w, h).
@@ -243,11 +232,17 @@ fn read_thumb(thumb: &Path, w: u32, h: u32, stamp: (u64, u64)) -> Option<Image> 
         return Some(Image { w, h, px: Pixels(Store::Mapped(m)), opaque: true });
     }
     // Read where files cannot be mapped. Windows would refuse to replace or delete a mapped one.
+    let px = read_pixels(&mut f, n)?;
+    Some(Image { w, h, px: px.into(), opaque: true })
+}
+
+/// Reads `n` pixels straight into their final buffer.
+fn read_pixels(from: &mut impl std::io::Read, n: usize) -> Option<Vec<u32>> {
     let mut px = vec![0u32; n];
     // SAFETY: the bytes of `px`, exactly; any bytes are valid `u32`s.
     let bytes = unsafe { std::slice::from_raw_parts_mut(px.as_mut_ptr().cast::<u8>(), n * 4) };
-    f.read_exact(bytes).ok()?;
-    Some(Image { w, h, px: px.into(), opaque: true })
+    from.read_exact(bytes).ok()?;
+    Some(px)
 }
 
 /// Writes the thumbnail of `img` (opaque pixels) and drops the thumbnails of other sizes of the
@@ -633,9 +628,12 @@ mod tests {
         let back = read_thumb(&thumb, 3, 2, (10, 20)).unwrap();
         assert_eq!((back.w, back.h, back.opaque), (3, 2, true));
         assert_eq!(back.px[..], px[..]);
-        // released pages come back with the same contents, also once the file is gone
+        // the reader used where files are not mapped sees the same pixels
+        let bytes = std::fs::read(&thumb).unwrap();
+        assert_eq!(read_pixels(&mut &bytes[THUMB_HEADER..], 6).unwrap(), px);
+        assert!(read_pixels(&mut &bytes[THUMB_HEADER..], 7).is_none());
+        // the pixels outlive the file
         std::fs::remove_file(&thumb).unwrap();
-        release_mapped();
         assert_eq!(back.px[..], px[..]);
 
         write_thumb(&file, &thumb, &back, (10, 20));
