@@ -1,6 +1,8 @@
 //! Watches the library folders and says when something changed.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -21,8 +23,19 @@ impl LibraryWatcher {
     /// Watches each root that exists (others are skipped with a warning). `on_change` runs on
     /// the debounce thread, once after 1.5 s of quiet and at most every 1.5 s during a long copy.
     pub fn new(roots: &[PathBuf], on_change: impl Fn() + Send + 'static) -> Result<Self> {
-        let (tx, rx) = mpsc::channel::<notify::Result<Event>>();
-        let mut watcher = notify::recommended_watcher(tx).context("starting the file watcher")?;
+        let (tx, rx) = mpsc::channel::<Change>();
+        // Set while a content change waits for its callback. A download writes hundreds of times a
+        // second; only the first write has to wake the debounce thread.
+        let written = Arc::new(AtomicBool::new(false));
+        let seen = written.clone();
+        let mut watcher = notify::recommended_watcher(move |event| {
+            let change = classify(&event);
+            if change == Change::Ignore || (change == Change::Content && seen.swap(true, Ordering::AcqRel)) {
+                return;
+            }
+            let _ = tx.send(change);
+        })
+        .context("starting the file watcher")?;
         for root in roots {
             if !root.is_dir() {
                 log::warn!("not watching {}: it is not a folder that exists", root.display());
@@ -35,7 +48,7 @@ impl LibraryWatcher {
         std::thread::Builder::new()
             .name("tana-watch".into())
             .stack_size(128 * 1024)
-            .spawn(move || debounce(rx, on_change))
+            .spawn(move || debounce(rx, &written, on_change))
             .context("starting the watch thread")?;
         Ok(Self { _watcher: watcher })
     }
@@ -69,33 +82,24 @@ fn classify(event: &notify::Result<Event>) -> Change {
     }
 }
 
-fn debounce(rx: mpsc::Receiver<notify::Result<Event>>, on_change: impl Fn()) {
+fn debounce(rx: mpsc::Receiver<Change>, written: &AtomicBool, on_change: impl Fn()) {
     loop {
-        // Wait for the first relevant event; a closed channel ends the thread.
-        let mut due = loop {
-            match rx.recv() {
-                Ok(e) => match classify(&e) {
-                    Change::Ignore => {}
-                    Change::Content => break Instant::now() + CONTENT_DEBOUNCE,
-                    Change::Structure => break Instant::now() + DEBOUNCE,
-                },
-                Err(_) => return,
-            }
-        };
+        // Wait for the first change; a closed channel ends the thread.
+        let Ok(first) = rx.recv() else { return };
+        let mut due = Instant::now() + if first == Change::Structure { DEBOUNCE } else { CONTENT_DEBOUNCE };
         // Events until `due` fold into this one callback. A burst that never goes quiet (a long
         // copy) therefore fires once per 1.5 s, and a stream of writes to existing files once
         // per 30 s; a new or removed file brings the callback forward to 1.5 s after it.
         loop {
             match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
-                Ok(e) => {
-                    if classify(&e) == Change::Structure {
-                        due = due.min(Instant::now() + DEBOUNCE);
-                    }
-                }
+                Ok(Change::Structure) => due = due.min(Instant::now() + DEBOUNCE),
+                Ok(_) => {}
                 Err(RecvTimeoutError::Timeout) => break,
                 Err(RecvTimeoutError::Disconnected) => return,
             }
         }
+        // Before the callback, so that a write during the rescan asks for another one.
+        written.store(false, Ordering::Release);
         on_change();
     }
 }
@@ -103,8 +107,7 @@ fn debounce(rx: mpsc::Receiver<notify::Result<Event>>, on_change: impl Fn()) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn writes_to_existing_files_wait_longer_than_new_files() {
