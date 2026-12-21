@@ -507,6 +507,10 @@ struct State<M: Send + 'static> {
     released: bool,
     /// Frames still to paint into a buffer whose pages were released (see `populate_pages`).
     cold: u8,
+    /// Free the hidden buffer's memory when idle (see `PUNCH_REFILL_MAX`).
+    punch: bool,
+    /// Address of the buffer whose memory was freed and not yet filled again, or 0.
+    punched: usize,
     /// Shortest time between two frames (one refresh of the window's monitor), or zero where
     /// presenting already waits for the compositor. See `frame_gap`.
     frame_gap: Duration,
@@ -545,6 +549,11 @@ fn want_frame<M: Send + 'static>(st: &mut State<M>) {
         st.redraw_at = Some(due);
     }
 }
+
+/// Filling a freed buffer again delays the first frame after idle. It takes about 0.1 ms with
+/// huge pages and 1 ms without at 1080p on a fast machine, but several on a slow one: after one
+/// refill longer than this, the run only drops the buffer's page-table entries instead.
+const PUNCH_REFILL_MAX: Duration = Duration::from_micros(1500);
 
 /// A wait for a free buffer longer than this may have queued input events the frame should show.
 const YIELD_AFTER: Duration = Duration::from_millis(1);
@@ -642,23 +651,21 @@ fn huge_extent(_: usize, _: bool) -> usize {
 /// Maps back the pages `release_pages` dropped, in one call: `MADV_POPULATE_WRITE` (Linux 5.14)
 /// skips the trap of every first-touch fault, which made the first frame after a release 13 to
 /// 15 ms at 1080p and 1440p. Where the kernel lacks it the call fails and the faults happen as
-/// before.
+/// before. Returns whether the pages are in.
 #[cfg(target_os = "linux")]
-fn populate_pages(buf: &mut [u32]) {
+fn populate_pages(buf: &mut [u32]) -> bool {
     const PAGE: usize = 4096;
     const MADV_POPULATE_WRITE: libc::c_int = 23;
     let (ptr, len) = (buf.as_mut_ptr() as usize, buf.len() * 4);
     let start = (ptr + PAGE - 1) & !(PAGE - 1);
     let end = (ptr + len) & !(PAGE - 1);
-    if end > start {
-        // SAFETY: the range lies inside `buf`, which is mapped and writable.
-        unsafe {
-            libc::madvise(start as *mut libc::c_void, end - start, MADV_POPULATE_WRITE);
-        }
-    }
+    // SAFETY: the range lies inside `buf`, which is mapped and writable.
+    end <= start || unsafe { libc::madvise(start as *mut libc::c_void, end - start, MADV_POPULATE_WRITE) } == 0
 }
 #[cfg(not(target_os = "linux"))]
-fn populate_pages(_: &mut [u32]) {}
+fn populate_pages(_: &mut [u32]) -> bool {
+    false
+}
 
 #[cfg(target_os = "linux")]
 fn release_code() {
@@ -862,7 +869,13 @@ impl<A: App> Runner<A> {
         }
         if st.cold > 0 {
             st.cold -= 1;
-            populate_pages(&mut buf);
+            let start = Instant::now();
+            let filled = populate_pages(&mut buf);
+            // Without the call the refill happens unseen, during the paint.
+            let slow = std::mem::take(&mut st.punched) == ptr && start.elapsed() > PUNCH_REFILL_MAX;
+            if slow || !filled {
+                st.punch = false;
+            }
         }
         let paint_start = trace_frames().then(Instant::now);
         {
@@ -1050,6 +1063,9 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
             release_pending: false,
             released: false,
             cold: 0,
+            // Only Wayland has two shared buffers of which one is known to be free.
+            punch: wayland,
+            punched: 0,
             frame_gap: frame_gap(monitor.as_ref()),
             monitor,
             // No frame yet: the first one is never held back.
@@ -1098,8 +1114,9 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
                         st.cold = 2;
                     }
                     if let Some(hidden) = st.other_buf.filter(|b| b.1 <= RELEASE_MAX_BUF) {
-                        if st.wayland {
+                        if st.punch {
                             free_pages(hidden);
+                            st.punched = hidden.0;
                         } else {
                             release_pages(hidden);
                         }
