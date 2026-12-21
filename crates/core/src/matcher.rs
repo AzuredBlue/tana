@@ -41,11 +41,27 @@ pub struct TitleKey {
 }
 
 /// What [`similarity`] needs of a name: its character bigrams (spaces ignored), sorted, and its
-/// length in bytes without spaces.
-#[derive(Debug, Clone, PartialEq)]
+/// length in bytes without spaces. The two signatures let [`may_reach`] rule a pair out early.
+#[derive(Clone, PartialEq)]
 struct Grams {
     bytes: usize,
     sorted: Box<[u64]>,
+    /// One bit per bigram, by hash.
+    bigram_bits: u128,
+    /// One bit per word, by hash.
+    word_bits: u64,
+}
+
+/// The signatures only repeat what the other fields say, so they are left out.
+impl std::fmt::Debug for Grams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Grams").field("bytes", &self.bytes).field("sorted", &self.sorted).finish()
+    }
+}
+
+/// Which bit of a signature of `1 << bits` bits a value sets: the top of a multiplicative hash.
+fn hash_bit(value: u64, bits: u32) -> u32 {
+    (value.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - bits)) as u32
 }
 
 impl Grams {
@@ -54,7 +70,12 @@ impl Grams {
         let bytes = chars.iter().map(|c| c.len_utf8()).sum();
         let mut sorted: Vec<u64> = chars.windows(2).map(|w| (u64::from(w[0]) << 32) | u64::from(w[1])).collect();
         sorted.sort_unstable();
-        Grams { bytes, sorted: sorted.into_boxed_slice() }
+        let bigram_bits = sorted.iter().fold(0u128, |bits, &g| bits | 1 << hash_bit(g, 7));
+        let word_bits = base.split_whitespace().fold(0u64, |bits, word| {
+            let hash = word.bytes().fold(0u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+            bits | 1 << hash_bit(hash, 6)
+        });
+        Grams { bytes, sorted: sorted.into_boxed_slice(), bigram_bits, word_bits }
     }
 }
 
@@ -437,7 +458,7 @@ fn similarity(a: &TitleKey, b: &TitleKey) -> f64 {
     }
     let (ga, gb) = (&a.grams, &b.grams);
     let squeeze = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<Vec<char>>();
-    if ga == gb && squeeze(&a.base) == squeeze(&b.base) {
+    if ga.bytes == gb.bytes && ga.sorted == gb.sorted && squeeze(&a.base) == squeeze(&b.base) {
         return 0.99;
     }
     if ga.bytes < 2 || gb.bytes < 2 {
@@ -599,6 +620,34 @@ pub fn score_keys(disk: &TitleKey, title: &TitleKey) -> f64 {
     score
 }
 
+/// The most that [`score_keys`] and [`score_one`] can add to the similarity of two names: the
+/// same seasons (0.05), the same part (0.03), the name as written (0.03) and the year (0.05).
+const MAX_BONUS: f64 = 0.16;
+
+/// Whether the two keys could score `floor` or more; `false` only when they certainly cannot.
+fn may_reach(a: &TitleKey, b: &TitleKey, floor: f64) -> bool {
+    let (ga, gb) = (&a.grams, &b.grams);
+    // All the words of one name among the other's: [`score_keys`] may raise the score whatever the
+    // letters say. This covers equal bases too.
+    if ga.word_bits & !gb.word_bits == 0 || gb.word_bits & !ga.word_bits == 0 {
+        return true;
+    }
+    if ga.bytes == gb.bytes && ga.sorted == gb.sorted {
+        return true;
+    }
+    let similarity = if ga.bytes < 2 || gb.bytes < 2 {
+        0.0
+    } else {
+        // A bit only one side sets stands for at least one bigram the other does not have.
+        let only_a = (ga.bigram_bits & !gb.bigram_bits).count_ones() as usize;
+        let only_b = (gb.bigram_bits & !ga.bigram_bits).count_ones() as usize;
+        let shared = (ga.sorted.len() - only_a).min(gb.sorted.len() - only_b);
+        (2 * shared) as f64 / (ga.bytes + gb.bytes - 2) as f64
+    };
+    // The margin keeps rounding from ruling out a score that lands on the floor.
+    similarity + MAX_BONUS >= floor - 1e-9
+}
+
 /// Every title AniList knows the show by.
 pub fn media_titles(media: &Media) -> Vec<&str> {
     let mut titles: Vec<&str> = Vec::with_capacity(4 + media.synonyms.len());
@@ -706,36 +755,57 @@ pub fn title_keys(title: &str) -> Rc<TitleKeys> {
     })
 }
 
+/// A media with the keys of its titles, worked out once and scored against many folders.
+pub(crate) struct Candidate<'a> {
+    pub media: &'a Media,
+    pub keys: Vec<Rc<TitleKeys>>,
+}
+
+impl<'a> Candidate<'a> {
+    pub(crate) fn new(media: &'a Media) -> Self {
+        Candidate { media, keys: media_titles(media).into_iter().map(title_keys).collect() }
+    }
+
+    /// [`score_media`], skipping the pairs of names that cannot reach `floor`: the result is exact
+    /// when it is `floor` or more, and below `floor` otherwise (`f64::MIN` when all were skipped).
+    pub(crate) fn score(&self, disk_names: &[TitleKey], floor: f64) -> f64 {
+        let media = self.media;
+        let year = media.season_year.or(media.start_year);
+        // AniList lists some films cut into episodes as series ("Love is War Movie", 4 episodes).
+        let film = is_film_like(media)
+            || (disk_names.iter().any(|k| k.movie) && self.keys.iter().any(|k| k.key.movie));
+        // A series title in the file cannot override an explicit film folder,
+        // even at the lower confidence threshold used for cached searches.
+        if !film && disk_names.first().is_some_and(|k| k.movie) {
+            return 0.0;
+        }
+        let one = |disk: &TitleKey, key: &TitleKey| {
+            if may_reach(disk, key, floor) { score_one(disk, key, year, film) } else { f64::MIN }
+        };
+        let mut best = f64::MIN;
+        for keys in &self.keys {
+            for disk in disk_names {
+                let mut score = one(disk, &keys.key);
+                if let Some(key) = &keys.numbered {
+                    score = score.max(one(disk, key));
+                }
+                if let Some(key) = &keys.bracketed {
+                    // "Fate/stay night" is only part of "Fate/stay night [Unlimited Blade Works]".
+                    if !disk.brackets && key.base != keys.key.base {
+                        score = score.min(0.8);
+                    }
+                    score = score.max(one(disk, key));
+                }
+                best = best.max(score);
+            }
+        }
+        best
+    }
+}
+
 /// The best score of any of the names found on disk against any of the media's titles.
 pub fn score_media(disk_names: &[TitleKey], media: &Media) -> f64 {
-    let year = media.season_year.or(media.start_year);
-    // AniList lists some films cut into episodes as series ("Love is War Movie", 4 episodes).
-    let film = is_film_like(media)
-        || (disk_names.iter().any(|k| k.movie) && media_titles(media).into_iter().any(|t| title_keys(t).key.movie));
-    // A series title in the file cannot override an explicit film folder,
-    // even at the lower confidence threshold used for cached searches.
-    if !film && disk_names.first().is_some_and(|k| k.movie) {
-        return 0.0;
-    }
-    let mut best = f64::MIN;
-    for title in media_titles(media) {
-        let keys = title_keys(title);
-        for disk in disk_names {
-            let mut score = score_one(disk, &keys.key, year, film);
-            if let Some(key) = &keys.numbered {
-                score = score.max(score_one(disk, key, year, film));
-            }
-            if let Some(key) = &keys.bracketed {
-                // "Fate/stay night" is only part of "Fate/stay night [Unlimited Blade Works]".
-                if !disk.brackets && key.base != keys.key.base {
-                    score = score.min(0.8);
-                }
-                score = score.max(score_one(disk, key, year, film));
-            }
-            best = best.max(score);
-        }
-    }
-    best
+    Candidate::new(media).score(disk_names, f64::MIN)
 }
 
 /// Whether an entry is one feature (a film, a one-episode special, an OVA) rather than a series.
@@ -790,12 +860,27 @@ pub fn best_match_with<'a>(
     threshold: f64,
     plausible: impl Fn(&Media) -> bool,
 ) -> Option<(&'a Media, f64)> {
-    // (media, raw score, score used for ranking)
-    let mut scored: Vec<(&Media, f64, f64)> = candidates
-        .into_iter()
-        .map(|m| {
-            let raw = score_media(disk_names, m);
-            (m, raw, if plausible(m) { raw } else { raw - IMPLAUSIBLE_PENALTY })
+    let candidates: Vec<Candidate<'a>> = candidates.into_iter().map(Candidate::new).collect();
+    best_candidate(disk_names, &candidates, threshold, plausible)
+}
+
+/// [`best_match_with`] over candidates whose keys are already worked out.
+pub(crate) fn best_candidate<'a>(
+    disk_names: &[TitleKey],
+    candidates: &[Candidate<'a>],
+    threshold: f64,
+    plausible: impl Fn(&Media) -> bool,
+) -> Option<(&'a Media, f64)> {
+    // Only entries scoring `threshold - 0.05` or more can change the result: the winner needs
+    // `threshold`, it ranks at most IMPLAUSIBLE_PENALTY (0.03) below that, and its rivals are
+    // those ranked within 0.02 of it. Lower scores need not be exact.
+    let floor = threshold - 0.06;
+    // (candidate, raw score, score used for ranking)
+    let mut scored: Vec<(&Candidate<'a>, f64, f64)> = candidates
+        .iter()
+        .filter_map(|c| {
+            let raw = c.score(disk_names, floor);
+            (raw > f64::MIN).then(|| (c, raw, if plausible(c.media) { raw } else { raw - IMPLAUSIBLE_PENALTY }))
         })
         .collect();
     scored.sort_by(|a, b| b.2.total_cmp(&a.2));
@@ -806,12 +891,12 @@ pub fn best_match_with<'a>(
     // Two different shows that fit equally well: let the user decide. (An exact tie is a tie too:
     // taking the first one in list order is how a sequel got linked to its first season.)
     if let Some(&(second, _, second_ranked)) = scored.get(1)
-        && second.id != best.id
+        && second.media.id != best.media.id
         && ranked - second_ranked < 0.02
     {
         return decided_by_folder_name(disk_names, &scored, ranked, threshold);
     }
-    Some((best, raw))
+    Some((best.media, raw))
 }
 
 /// How much better the folder's own name must fit one of the tied entries than the others for
@@ -823,7 +908,7 @@ const FOLDER_LEAD: f64 = 0.1;
 /// entry it fits clearly better, if it is also a confident match.
 fn decided_by_folder_name<'a>(
     disk_names: &[TitleKey],
-    scored: &[(&'a Media, f64, f64)],
+    scored: &[(&Candidate<'a>, f64, f64)],
     best_ranked: f64,
     threshold: f64,
 ) -> Option<(&'a Media, f64)> {
@@ -836,7 +921,7 @@ fn decided_by_folder_name<'a>(
     let mut tied: Vec<(&Media, f64, f64)> = scored
         .iter()
         .take_while(|(_, _, ranked)| best_ranked - ranked < 0.02)
-        .map(|&(m, raw, _)| (m, raw, score_media(&disk_names[..1], m)))
+        .map(|&(c, raw, _)| (c.media, raw, c.score(&disk_names[..1], f64::MIN)))
         .collect();
     tied.sort_by(|a, b| b.2.total_cmp(&a.2));
     let (m, raw, own) = tied[0];
@@ -877,6 +962,72 @@ mod tests {
                 assert_eq!(similarity(&key(a), &key(b)), want, "{a:?} vs {b:?}");
             }
         }
+    }
+
+    #[test]
+    fn skipping_hopeless_pairs_does_not_change_the_best_match() {
+        let titles = [
+            "Sousou no Frieren", "Frieren: Beyond Journey's End", "葬送のフリーレン", "Sousou no Frieren 2nd Season",
+            "Aoashi", "Aoashi Season 2", "Ao Ashi", "Blue Box", "Ao no Hako", "アオのハコ",
+            "Mob Psycho 100", "Mob Psycho 100 II", "Steins;Gate", "Steins;Gate 0", "Love Live!", "Love Live! Sunshine!!",
+            "K-ON!", "K-ON!!", "Nana", "86", "86 Eighty Six", "Kaiju No. 8", "Zom 100", "Overlord", "Overlord II", "Overlord 3",
+            "[Oshi no Ko]", "[Oshi no Ko] 2nd Season", "Fate/stay night [Unlimited Blade Works]", "Fate/stay night",
+            "SPY×FAMILY", "SPY×FAMILY Part 2", "Spy x Family Season 1 Part 2", "Mushoku Tensei Season 2 Part 2",
+            "STEEL BALL RUN JoJo's Bizarre Adventure 2nd - 3rd STAGE", "JoJo's Bizarre Adventure", "Uma Musume: BNW no Chikai",
+            "Uma Musume Pretty Derby - BNW no Chikai", "Ranma 1/2 (2024)", "Ranma½", "Paprika", "Paprika Movie",
+            "Grand Blue", "Grand Blue Dreaming", "Ya", "A", "Girls Band Cry", "ぼっち・ざ・ろっく！", "Bocchi the Rock!",
+            "Kizumonogatari Part 2: Nekketsu", "Kizumonogatari Part 2", "Title - Subtitle?", "Title: Subtitle",
+        ];
+        let media: Vec<Media> = titles
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| Media {
+                id: i as i32,
+                title_romaji: t.to_string(),
+                synonyms: if i % 5 == 0 { vec![titles[(i * 7 + 3) % titles.len()].to_string()] } else { Vec::new() },
+                format: (i % 11 == 0).then(|| "MOVIE".to_string()),
+                season_year: (i % 3 == 0).then_some(2024),
+                ..Media::default()
+            })
+            .collect();
+        let all: Vec<Candidate> = media.iter().map(Candidate::new).collect();
+        let plausible = |m: &Media| m.id % 4 != 0;
+        let (mut found, mut skipped) = (0, 0);
+        for (i, name) in titles.iter().enumerate() {
+            let dotted = title_key(&titles[(i + 1) % titles.len()].replace(' ', "."));
+            for suffix in ["", " Season 2", " (2024)", " Movie", " Part 2", " OVA"] {
+                let disks = [title_key(&format!("{name}{suffix}")), dotted.clone()];
+                for names in [&disks[..1], &disks[..]] {
+                    for threshold in [0.72, CONFIDENT] {
+                        let floor = threshold - 0.06;
+                        // The same choice made from exact scores.
+                        let mut scored: Vec<(&Candidate, f64, f64)> = all
+                            .iter()
+                            .map(|c| {
+                                let raw = c.score(names, f64::MIN);
+                                let floored = c.score(names, floor);
+                                assert!(floored == raw || (floored < floor && raw < floor), "{name}{suffix}");
+                                skipped += usize::from(floored != raw);
+                                (c, raw, if plausible(c.media) { raw } else { raw - IMPLAUSIBLE_PENALTY })
+                            })
+                            .collect();
+                        scored.sort_by(|a, b| b.2.total_cmp(&a.2));
+                        let (best, raw, ranked) = scored[0];
+                        let want = if raw < threshold {
+                            None
+                        } else if ranked - scored[1].2 < 0.02 {
+                            decided_by_folder_name(names, &scored, ranked, threshold)
+                        } else {
+                            Some((best.media, raw))
+                        };
+                        let got = best_match_with(names, &media, threshold, plausible);
+                        assert_eq!(got.map(|(m, s)| (m.id, s)), want.map(|(m, s)| (m.id, s)), "{name}{suffix} {threshold}");
+                        found += usize::from(got.is_some());
+                    }
+                }
+            }
+        }
+        assert!(found > 100 && skipped > 1000, "{found} {skipped}");
     }
 
     #[test]

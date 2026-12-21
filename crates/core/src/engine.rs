@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use crate::anilist::{AniList, AniListError};
 use crate::{boot, images, memory};
+use crate::matcher::KeyMemo;
 use crate::library::{self, Shelf, ShowKey};
 use crate::model::{Cache, ListEntry, Media, PlayerChoice, Settings, UserData, now};
 use crate::players::{self, DetectedPlayer};
@@ -971,6 +972,8 @@ impl Engine {
     }
 
     fn relink(&mut self) {
+        // Every matching step below shares the title keys.
+        let _memo = KeyMemo::new();
         let before = self.user.links.clone();
         let before_progress = self.user.progress.clone();
         let mut scans = self.library_scans.clone();

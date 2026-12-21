@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::matcher::{CONFIDENT, IMPLAUSIBLE_PENALTY, KeyMemo, TitleKey, best_match, best_match_with, is_season_only, is_tags_only, media_titles, score_media, title_key, title_keys};
+use crate::matcher::{CONFIDENT, Candidate, IMPLAUSIBLE_PENALTY, KeyMemo, TitleKey, best_candidate, best_match_with, is_season_only, is_tags_only, score_media, title_key};
 use crate::model::{Cache, FolderLink, ListEntry, ListStatus, LocalProgress, Media, Settings, UserData};
 use crate::scan::{CandidateDir, FolderScan, VideoFile, dir_key};
 
@@ -157,8 +157,8 @@ fn holds_another_part(p: &Proposal, held: &[u32], media: Option<&Media>) -> bool
 ///   score keeps it and the other is left unmatched.
 pub fn match_locally(scans: &[FolderScan], cache: &Cache, user: &mut UserData) {
     let _memo = KeyMemo::new();
-    let list_media: Vec<&Media> =
-        cache.list.iter().filter_map(|e| cache.media.get(&e.media_id)).collect();
+    let list_media: Vec<Candidate> =
+        cache.list.iter().filter_map(|e| cache.media.get(&e.media_id)).map(Candidate::new).collect();
 
     // With a username and a complete list for it, the list decides every non-manual link.
     let from_list_only = list_is_complete(cache, user);
@@ -181,7 +181,7 @@ pub fn match_locally(scans: &[FolderScan], cache: &Cache, user: &mut UserData) {
         let names = folder_name_keys(scan);
         let numbers = episode_numbers(scan);
         let plausible = |m: &Media| episodes_fit(&numbers, m);
-        let from_list = best_match_with(&names, list_media.iter().copied(), CONFIDENT, plausible)
+        let from_list = best_candidate(&names, &list_media, CONFIDENT, plausible)
             .map(|(m, score)| (m.id, score))
             .or_else(|| sequel_by_subtitle(&names, &list_media, plausible).map(|id| (id, CONFIDENT + 0.01)))
             .or_else(|| absolute_season_by_subtitle(&names, &list_media, plausible).map(|id| (id, CONFIDENT + 0.01)));
@@ -441,27 +441,28 @@ pub fn match_by_search(scans: &[FolderScan], cache: &Cache, user: &mut UserData)
 /// when a single entry (not a film, and one the folder's episodes can fit) qualifies.
 fn sequel_by_subtitle(
     names: &[TitleKey],
-    list_media: &[&Media],
+    list_media: &[Candidate],
     plausible: impl Fn(&Media) -> bool,
 ) -> Option<i32> {
     let disk = names.iter().find(|k| k.season.is_some_and(|s| s >= 2))?;
     let prefix = format!("{} ", disk.base);
     // The first season, which the folder's plain name is, must be on the list as well: a title
     // that merely extends the name ("Grand Blue Dreaming" for "Grand Blue") is that season itself.
-    let named = |m: &Media| media_titles(m).into_iter().any(|t| title_keys(t).key.base == disk.base);
-    let first_season = list_media.iter().filter(|m| named(m)).filter_map(|m| m.season_year.or(m.start_year)).min()?;
-    let mut found = list_media.iter().filter(|m| {
-        !m.is_single_feature()
-            && !named(m)
-            && m.season_year.or(m.start_year) > Some(first_season)
-            && plausible(m)
-            && media_titles(m).into_iter().any(|t| {
-                let k = &title_keys(t).key;
+    let named = |c: &Candidate| c.keys.iter().any(|k| k.key.base == disk.base);
+    let year = |c: &Candidate| c.media.season_year.or(c.media.start_year);
+    let first_season = list_media.iter().filter(|c| named(c)).filter_map(year).min()?;
+    let mut found = list_media.iter().filter(|c| {
+        !c.media.is_single_feature()
+            && !named(c)
+            && year(c) > Some(first_season)
+            && plausible(c.media)
+            && c.keys.iter().any(|k| {
+                let k = &k.key;
                 k.season.is_none() && k.part.is_none() && k.base.starts_with(&prefix)
             })
     });
     let first = found.next()?;
-    found.next().is_none().then_some(first.id)
+    found.next().is_none().then_some(first.media.id)
 }
 
 /// Absolute season numbers: a long series that AniList keeps as one entry ("BLEACH", 366
@@ -474,17 +475,17 @@ fn sequel_by_subtitle(
 /// number of a short series ("Re Zero Season 4") never gets here.
 fn absolute_season_by_subtitle(
     names: &[TitleKey],
-    list_media: &[&Media],
+    list_media: &[Candidate],
     plausible: impl Fn(&Media) -> bool,
 ) -> Option<i32> {
     /// An entry this long cannot be one season: a release group counts its seasons on.
     const LONG_SERIES: u32 = 50;
     let folder = names.first().filter(|k| k.season.is_some_and(|s| s >= 2))?;
     let prefix = format!("{} ", folder.base);
-    let long_root = list_media.iter().any(|m| {
-        m.episodes.is_some_and(|e| e >= LONG_SERIES)
-            && media_titles(m).into_iter().any(|t| {
-                let k = &title_keys(t).key;
+    let long_root = list_media.iter().any(|c| {
+        c.media.episodes.is_some_and(|e| e >= LONG_SERIES)
+            && c.keys.iter().any(|k| {
+                let k = &k.key;
                 k.base == folder.base && k.season.is_none() && k.part.is_none()
             })
     });
@@ -498,14 +499,14 @@ fn absolute_season_by_subtitle(
             // The files' own name, without the folder's season: a part ("pt.2") stays.
             let mut own = k.clone();
             own.season = k.part.map(|_| 1);
-            best_match_with(&[own], list_media.iter().copied(), CONFIDENT, &plausible).map(|(m, _)| m.id)
+            best_candidate(&[own], list_media, CONFIDENT, &plausible).map(|(m, _)| m.id)
         })
 }
 
 /// A folder of films numbered 1 to n ("Fate Stay Night Heaven's Feel - 01..03") that no entry is
 /// named like, but exactly n single-feature entries on the list carry its name: one film each,
 /// in release order. Empty when anything else is the case.
-fn film_series(names: &[TitleKey], numbers: &[u32], list_media: &[&Media]) -> Vec<i32> {
+fn film_series(names: &[TitleKey], numbers: &[u32], list_media: &[Candidate]) -> Vec<i32> {
     let mut sorted = numbers.to_vec();
     sorted.sort_unstable();
     if sorted.len() < 2 || sorted.iter().enumerate().any(|(i, &n)| n as usize != i + 1) {
@@ -513,8 +514,8 @@ fn film_series(names: &[TitleKey], numbers: &[u32], list_media: &[&Media]) -> Ve
     }
     let mut films: Vec<&Media> = list_media
         .iter()
-        .copied()
-        .filter(|m| m.is_single_feature() && score_media(names, m) >= 0.75)
+        .filter(|c| c.media.is_single_feature() && c.score(names, 0.75) >= 0.75)
+        .map(|c| c.media)
         .collect();
     if films.len() != sorted.len() {
         return Vec::new();
@@ -527,19 +528,15 @@ fn film_series(names: &[TitleKey], numbers: &[u32], list_media: &[&Media]) -> Ve
 /// The seasons that follow `first` on the list under the same name, in order ("Fate/Zero" then
 /// "Fate/Zero 2nd Season"): TV entries whose title has the same words and the next season number.
 /// Stops at the first season that is missing or named twice.
-fn sequel_chain<'a>(first: &Media, list_media: &[&'a Media]) -> Vec<&'a Media> {
-    let bases: Vec<String> = media_titles(first)
-        .into_iter()
-        .map(|t| title_keys(t).key.base.clone())
-        .filter(|b| b.len() >= 5)
-        .collect();
+fn sequel_chain<'a>(first: &Candidate, list_media: &[Candidate<'a>]) -> Vec<&'a Media> {
+    let bases: Vec<&str> = first.keys.iter().map(|k| k.key.base.as_str()).filter(|b| b.len() >= 5).collect();
     // A title of the same name and its season; no season is the first.
-    let season_of = |m: &Media| -> Option<(u32, bool)> {
-        media_titles(m)
-            .into_iter()
-            .filter_map(|t| {
-                let k = &title_keys(t).key;
-                bases.contains(&k.base).then(|| (k.season.unwrap_or(1), k.part.is_some()))
+    let season_of = |c: &Candidate| -> Option<(u32, bool)> {
+        c.keys
+            .iter()
+            .filter_map(|k| {
+                let k = &k.key;
+                bases.contains(&k.base.as_str()).then(|| (k.season.unwrap_or(1), k.part.is_some()))
             })
             .max()
     };
@@ -548,15 +545,16 @@ fn sequel_chain<'a>(first: &Media, list_media: &[&'a Media]) -> Vec<&'a Media> {
     let mut next = own + 1;
     let mut out: Vec<&Media> = Vec::new();
     loop {
-        let mut found = list_media.iter().copied().filter(|m| {
-            m.id != first.id
+        let mut found = list_media.iter().filter(|c| {
+            let m = c.media;
+            m.id != first.media.id
                 && !m.is_single_feature()
                 && m.episodes.is_some_and(|e| e > 0)
                 && !matches!(m.format.as_deref(), Some("SPECIAL" | "MOVIE" | "MUSIC"))
-                && season_of(m) == Some((next, false))
+                && season_of(c) == Some((next, false))
         });
         match (found.next(), found.next()) {
-            (Some(m), None) => out.push(m),
+            (Some(c), None) => out.push(c.media),
             _ => return out,
         }
         next += 1;
@@ -567,14 +565,14 @@ fn sequel_chain<'a>(first: &Media, list_media: &[&'a Media]) -> Vec<&'a Media> {
 /// them: 25 files "1..25" for "Fate/Zero" (13 episodes) and "Fate/Zero 2nd Season" (12). The
 /// first episode of each later entry must be there, and the last file inside the last entry.
 /// Empty for a folder that fits `first` or starts past it (a later season numbered on).
-fn split_chain(numbers: &[u32], first: &Media, list_media: &[&Media]) -> Vec<i32> {
+fn split_chain(numbers: &[u32], first: &Media, list_media: &[Candidate]) -> Vec<i32> {
     let (Some(&min), Some(&max)) = (numbers.iter().min(), numbers.iter().max()) else { return Vec::new() };
     let Some(total) = first.episodes.filter(|&t| t > 0) else { return Vec::new() };
     if min > total || max <= total {
         return Vec::new();
     }
     let (mut covered, mut also) = (total, Vec::new());
-    for next in sequel_chain(first, list_media) {
+    for next in sequel_chain(&Candidate::new(first), list_media) {
         if !numbers.contains(&(covered + 1)) {
             return Vec::new();
         }
@@ -683,6 +681,7 @@ pub fn rank_search_candidates(
         return Vec::new();
     }
     let _memo = KeyMemo::new();
+    let missing: Vec<Candidate> = missing_media.iter().copied().map(Candidate::new).collect();
     let mut proposals = Vec::new();
     for dir in candidates {
         if user.links.get(&link_key(&dir.path)).is_some_and(|l| l.manual) {
@@ -691,7 +690,7 @@ pub fn rank_search_candidates(
         let display_name = candidate_display_name(dir);
         let key_name = display_name.as_deref().unwrap_or(&dir.name);
         let names = [title_key(key_name)];
-        if let Some((media, score)) = best_match(&names, missing_media.iter().copied(), CONFIDENT) {
+        if let Some((media, score)) = best_candidate(&names, &missing, CONFIDENT, |_| true) {
             proposals.push(SearchMatch {
                 path: dir.path.clone(),
                 display_name,
@@ -722,6 +721,7 @@ pub fn accept_scanned_search_match(
     let _memo = KeyMemo::new();
     let mut accepted = Vec::new();
     let mut local_taken = HashSet::new();
+    let missing: Vec<Candidate> = missing_media.iter().copied().map(Candidate::new).collect();
     for scan in scanned {
         let key = link_key(&scan.path);
         if user.links.get(&key).is_some_and(|l| l.manual) {
@@ -729,7 +729,7 @@ pub fn accept_scanned_search_match(
         }
         let names = folder_name_keys(scan);
         let numbers = episode_numbers(scan);
-        let Some((media, _)) = best_match_with(&names, missing_media.iter().copied(), CONFIDENT, |m| episodes_fit(&numbers, m)) else {
+        let Some((media, _)) = best_candidate(&names, &missing, CONFIDENT, |m| episodes_fit(&numbers, m)) else {
             continue;
         };
         if taken.contains(&media.id) || !local_taken.insert(media.id) {
