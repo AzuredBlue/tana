@@ -491,7 +491,10 @@ struct State<M: Send + 'static> {
     first_done: bool,
     /// Frames painted (the `TANA_TRACE_FRAMES` counter).
     frames: u64,
-    /// Address and byte length of the last frame's buffer.
+    /// Wayland, where the frame buffers are shared memory in a pool the next power of two in size.
+    wayland: bool,
+    /// Address and byte length of the last frame's buffer (see `huge_extent`). Both this and
+    /// `other_buf` are forgotten when the size changes, as the buffers may then be mapped anew.
     prev_buf: Option<(usize, usize)>,
     /// The other buffer's address and length.
     other_buf: Option<(usize, usize)>,
@@ -582,6 +585,53 @@ fn release_pages((ptr, len): (usize, usize)) {
 }
 #[cfg(not(any(target_os = "linux", windows)))]
 fn release_pages(_: (usize, usize)) {}
+
+/// Frees the memory behind a shared buffer whose contents are dead, not only our view of it
+/// (`MADV_REMOVE` punches a hole in the file it maps), so it stops counting against the system.
+/// Where the buffer is not shared memory the call fails and `release_pages` does what it can.
+#[cfg(target_os = "linux")]
+fn free_pages(buf: (usize, usize)) {
+    const PAGE: usize = 4096;
+    let start = (buf.0 + PAGE - 1) & !(PAGE - 1);
+    let end = (buf.0 + buf.1) & !(PAGE - 1);
+    // SAFETY: the range lies inside a frame buffer that is mapped, and whose contents are never
+    // read again before the next frame into it repaints every pixel.
+    if end > start && unsafe { libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_REMOVE) } != 0 {
+        release_pages(buf);
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn free_pages(buf: (usize, usize)) {
+    release_pages(buf);
+}
+
+/// Asks for huge pages behind `len` bytes at the start of a frame buffer: refilling a freed
+/// 1080p buffer then takes 0.14 ms instead of 0.94 ms. It works for shared memory where
+/// `/sys/kernel/mm/transparent_hugepage/shmem_enabled` allows it, and does nothing elsewhere.
+#[cfg(target_os = "linux")]
+fn advise_huge(ptr: usize, len: usize) {
+    if len > 0 {
+        // SAFETY: advice only, on a range inside the buffer's mapping (see `huge_extent`).
+        unsafe { libc::madvise(ptr as *mut libc::c_void, len, libc::MADV_HUGEPAGE) };
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn advise_huge(_: usize, _: usize) {}
+
+/// How much of a buffer of `len` bytes goes into 2 MB pages. The last one is included when that
+/// wastes at most 256 KB and the mapping is `pooled`: softbuffer's Wayland pools are the next
+/// power of two of the frame size, so the range is still inside the mapping. Otherwise the length
+/// is rounded down.
+#[cfg(target_os = "linux")]
+fn huge_extent(len: usize, pooled: bool) -> usize {
+    const HUGE: usize = 2 << 20;
+    let up = len.next_multiple_of(HUGE);
+    if pooled && up - len <= 256 << 10 && up <= len.next_power_of_two() { up } else { len / HUGE * HUGE }
+}
+#[cfg(not(target_os = "linux"))]
+fn huge_extent(_: usize, _: bool) -> usize {
+    0
+}
 
 /// Maps back the pages `release_pages` dropped, in one call: `MADV_POPULATE_WRITE` (Linux 5.14)
 /// skips the trap of every first-touch fault, which made the first frame after a release 13 to
@@ -766,6 +816,11 @@ impl<A: App> Runner<A> {
 
         st.frame_began = Instant::now();
         st.redraw_at = None;
+        if st.painted != (size.width, size.height) {
+            // softbuffer may map the buffers anew: the old addresses must not be advised again.
+            st.prev_buf = None;
+            st.other_buf = None;
+        }
         st.surface.resize(w, h).ok();
         st.painted = (size.width, size.height);
         st.cx.redraw = false;
@@ -779,6 +834,13 @@ impl<A: App> Runner<A> {
         let Ok(mut buf) = st.surface.buffer_mut() else { return };
         if first {
             trace("buffer mapped");
+        }
+        let (ptr, len) = (buf.as_ptr() as usize, buf.len() * 4);
+        let huge = huge_extent(len, st.wayland);
+        // What the release below works on: the frame, and the rest of its last huge page.
+        let cur = (ptr, len.max(huge));
+        if st.prev_buf != Some(cur) && st.other_buf != Some(cur) {
+            advise_huge(ptr, huge);
         }
         if st.cold > 0 {
             st.cold -= 1;
@@ -798,7 +860,6 @@ impl<A: App> Runner<A> {
         // answered until a commit that follows the last configure ack, and while one is pending
         // winit holds back every later redraw request (the UI freezes after the first frame).
         // softbuffer's own back-buffer release wait paces us instead.
-        let cur = (buf.as_ptr() as usize, buf.len() * 4);
         if let Err(e) = buf.present() {
             // Once: a backend that cannot present would otherwise repeat this every frame.
             static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -920,6 +981,13 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
             }
         };
         trace("surface ready");
+        #[cfg(target_os = "linux")]
+        let wayland = {
+            use winit::platform::wayland::ActiveEventLoopExtWayland;
+            el.is_wayland()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let wayland = false;
         let scale = window.scale_factor() as f32;
         let ps = window.inner_size();
         let mut cx = Cx {
@@ -956,6 +1024,7 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
             painted: (0, 0),
             first_done: false,
             frames: 0,
+            wayland,
             prev_buf: None,
             other_buf: None,
             last_frame: Instant::now(),
@@ -999,14 +1068,24 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
                     // needs comes back as about ten minor faults.
                     release_code();
                     crate::image::release_mapped();
-                    // Both softbuffer buffers: the last one drawn and the one before it. The
-                    // first frame after this faults one of them back in, 0.7 ms per 4 MB, so
-                    // only up to 1080p; bigger buffers stay resident rather than add a stall.
-                    for b in [st.prev_buf, st.other_buf].into_iter().flatten() {
-                        if b.1 <= RELEASE_MAX_BUF {
-                            release_pages(b);
-                            st.cold = 2;
+                    // Both softbuffer buffers. The first frame after this fills one of them
+                    // again, 0.7 to 1 ms per 8 MB, so only up to 1080p; bigger buffers stay
+                    // resident rather than add a stall.
+                    //
+                    // The one drawn last may still be read by the compositor, so only our view
+                    // of it is dropped. The older one was handed back when that frame replaced
+                    // it, and every frame repaints every pixel: its memory can be freed.
+                    if let Some(shown) = st.prev_buf.filter(|b| b.1 <= RELEASE_MAX_BUF) {
+                        release_pages(shown);
+                        st.cold = 2;
+                    }
+                    if let Some(hidden) = st.other_buf.filter(|b| b.1 <= RELEASE_MAX_BUF) {
+                        if st.wayland {
+                            free_pages(hidden);
+                        } else {
+                            release_pages(hidden);
                         }
+                        st.cold = 2;
                     }
                 }
             }
