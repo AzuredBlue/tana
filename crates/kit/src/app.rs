@@ -511,10 +511,10 @@ struct State<M: Send + 'static> {
     punch: bool,
     /// Address of the buffer whose memory was freed and not yet filled again, or 0.
     punched: usize,
-    /// Shortest time between two frames (one refresh of the window's monitor), or zero where
-    /// presenting already waits for the compositor. See `frame_gap`.
+    /// Shortest time between the starts of two frames. See `frame_gap`.
     frame_gap: Duration,
-    /// The monitor `frame_gap` was read from: it is read again only when the window changes monitor.
+    /// The monitor `frame_gap` was read from, `None` until the window system has said which one
+    /// shows the window.
     monitor: Option<winit::monitor::MonitorHandle>,
     /// When the last frame started painting.
     frame_began: Instant,
@@ -525,17 +525,30 @@ struct State<M: Send + 'static> {
     waited: Option<Duration>,
 }
 
-/// On Windows presenting never blocks, so an animation would repaint as fast as the CPU allows
-/// (about 1000 frames a second at 1280x800); frames are spaced one monitor refresh apart instead.
-/// Elsewhere the compositor's buffer release already paces them.
-#[cfg(windows)]
-fn frame_gap(monitor: Option<&winit::monitor::MonitorHandle>) -> Duration {
+/// The shortest time between two frames on `monitor` (60 Hz when its refresh rate is unknown).
+/// Presenting does not wait everywhere: not on Windows, not on X11, nor on compositors that release
+/// a buffer as soon as it is committed, and there an animation would repaint as fast as the CPU
+/// allows (about 1000 frames a second at 1280x800). So frames are spaced one refresh apart. On
+/// Wayland the gap is 3/4 of that, so that a compositor which does pace with its buffer releases
+/// still picks the exact moment and no refresh is missed.
+#[cfg(any(windows, target_os = "linux"))]
+fn frame_gap(monitor: Option<&winit::monitor::MonitorHandle>, wayland: bool) -> Duration {
     let mhz = monitor.and_then(|m| m.refresh_rate_millihertz()).filter(|&m| m >= 24_000).unwrap_or(60_000);
-    Duration::from_nanos(1_000_000_000_000 / mhz as u64)
+    let refresh = Duration::from_nanos(1_000_000_000_000 / mhz as u64);
+    if wayland { refresh * 3 / 4 } else { refresh }
 }
-#[cfg(not(windows))]
-fn frame_gap(_: Option<&winit::monitor::MonitorHandle>) -> Duration {
+#[cfg(not(any(windows, target_os = "linux")))]
+fn frame_gap(_: Option<&winit::monitor::MonitorHandle>, _: bool) -> Duration {
     Duration::ZERO
+}
+
+/// Reads `frame_gap` again if the window is on another monitor than last time.
+fn follow_monitor<M: Send + 'static>(st: &mut State<M>) {
+    let monitor = st.cx.win().current_monitor();
+    if monitor != st.monitor {
+        st.frame_gap = frame_gap(monitor.as_ref(), st.wayland);
+        st.monitor = monitor;
+    }
 }
 
 /// Asks for the next frame now, or holds it back until one `frame_gap` after the last frame
@@ -923,6 +936,10 @@ impl<A: App> Runner<A> {
             }
             st.cold = 2;
         }
+        // Wayland says which monitor only some time after the first frame is up.
+        if st.monitor.is_none() {
+            follow_monitor(st);
+        }
         st.last_frame = Instant::now();
         st.released = false;
         let idle = !(st.cx.redraw || st.wheel.active);
@@ -1042,7 +1059,6 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
         trace("text ready");
         self.app.init(&mut cx);
         trace("app init done");
-        let monitor = if cfg!(windows) { window.current_monitor() } else { None };
         self.st = Some(State {
             cx,
             surface,
@@ -1066,8 +1082,8 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
             // Only Wayland has two shared buffers of which one is known to be free.
             punch: wayland,
             punched: 0,
-            frame_gap: frame_gap(monitor.as_ref()),
-            monitor,
+            frame_gap: frame_gap(None, wayland),
+            monitor: None,
             // No frame yet: the first one is never held back.
             frame_began: Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now),
             redraw_at: None,
@@ -1102,6 +1118,8 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
                     // Code that ran once (startup, a sync) stops counting; what the next frame
                     // needs comes back as about ten minor faults.
                     release_code();
+                    // Wayland sends nothing when the window moves to a monitor of the same scale.
+                    follow_monitor(st);
                     // Both softbuffer buffers. The first frame after this fills one of them
                     // again, 0.7 to 1 ms per 8 MB, so only up to 1080p; bigger buffers stay
                     // resident rather than add a stall.
@@ -1153,6 +1171,7 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
                 self.flush(el);
             }
             WindowEvent::Resized(s) => {
+                follow_monitor(st);
                 st.cx.size = (s.width as f32 / scale, s.height as f32 / scale);
                 let (w, h) = st.cx.size;
                 if (s.width, s.height) != st.painted {
@@ -1163,17 +1182,12 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
                     self.flush(el);
                 }
             }
-            WindowEvent::Moved(_) if cfg!(windows) => {
-                let monitor = st.cx.win().current_monitor();
-                if monitor != st.monitor {
-                    st.frame_gap = frame_gap(monitor.as_ref());
-                    st.monitor = monitor;
-                }
-            }
+            WindowEvent::Moved(_) => follow_monitor(st),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 let s = scale_factor as f32;
                 st.cx.scale = s;
                 st.cx.text.set_scale(s);
+                follow_monitor(st);
                 if st.first_done {
                     st.cx.redraw = true;
                 }
