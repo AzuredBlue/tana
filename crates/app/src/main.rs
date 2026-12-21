@@ -1,6 +1,4 @@
 //! tana: the shelf of downloaded anime. Thin entry point: load the boot shelf, run the kit.
-//!
-//! malloc tuning (mmap threshold, one arena) is done by `tana_kit::run`.
 
 // The state, actions and theme carry what the screens still to be written will use.
 #![allow(dead_code)]
@@ -285,6 +283,8 @@ impl Tana {
 static WAKER: OnceLock<Arc<dyn Fn() + Send + Sync>> = OnceLock::new();
 
 fn main() {
+    // Before the poster decode threads start, or they get a second arena.
+    tana_kit::tune_malloc();
     let dirs = engine_link::dirs();
     let boot = engine::load_boot(&dirs);
     let mut st = AppState::new(boot);

@@ -22,7 +22,7 @@ pub mod tokens;
 pub mod ui;
 pub mod widgets;
 
-pub use app::{App, Cursor, Cx, Event, ImeEvent, Key, KeyEvent, Mods, MouseButton, Proxy, WindowOpts, run};
+pub use app::{App, Cursor, Cx, Event, ImeEvent, Key, KeyEvent, Mods, MouseButton, Proxy, WindowOpts, run, tune_malloc};
 pub use components::{Chip, ChipKind, ChipResponse, DialogResult, DialogSpec, GroupButton, GroupItem, IconButton, IconVariant, IconWidth, SheetFrame, SnackTone, Tab, TabKind};
 pub use hct::{Accents, Variant};
 pub use icons::{Icon, Mask, icon};

@@ -1327,8 +1327,11 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
     }
 }
 
+/// Sets up glibc's allocator for a small resident size; does nothing elsewhere. [`run`] calls it,
+/// but it only limits the arenas if it runs before the first thread is started, so an app that
+/// starts threads of its own earlier calls it first.
 #[cfg(target_os = "linux")]
-fn tune_malloc() {
+pub fn tune_malloc() {
     // A fixed mmap threshold stops glibc from growing it after the first big free, so large
     // decode buffers keep being returned to the OS instead of fragmenting the heap.
     unsafe {
@@ -1337,7 +1340,7 @@ fn tune_malloc() {
     }
 }
 #[cfg(not(target_os = "linux"))]
-fn tune_malloc() {}
+pub fn tune_malloc() {}
 
 /// Headless render for screenshots: `TANA_SCREENSHOT=<out.png>` (size `TANA_SCREENSHOT_SIZE=WxH`
 /// logical, `TANA_SCREENSHOT_SCALE`, hover `TANA_SCREENSHOT_HOVER=x,y`). No window, no event
