@@ -5,6 +5,7 @@
 //! - scene/web: `Blue.Box.S02E05.Its.Back.1080p.NF.WEB-DL.mkv`
 //! - plain: `Title Episode 5.mkv`, `Title E05.mkv`, `Title 05.mkv`
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -37,6 +38,202 @@ pub struct ParsedName {
     /// episode itself in a folder that holds nothing else (an OVA released as "S00E01..03").
     #[serde(default)]
     pub special: Option<u32>,
+}
+
+// Running a pattern costs far more than looking at the bytes of a short name, so most patterns are
+// behind one of these. Each is true for every name its pattern could match. Like the patterns,
+// they take digits, spaces, word boundaries and letter case as ASCII.
+
+/// A space as `\s` sees it.
+fn is_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t'..=b'\r')
+}
+
+/// A digit, a dot and a digit ("12.5", "5.1").
+fn has_decimal(s: &str) -> bool {
+    s.as_bytes().windows(3).any(|w| w[1] == b'.' && w[0].is_ascii_digit() && w[2].is_ascii_digit())
+}
+
+/// `needle` in any letter case.
+pub(crate) fn contains_ignore_case(s: &str, needle: &str) -> bool {
+    s.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+/// `letter` in either case right before a digit ("S2", "v2").
+fn has_letter_digit(s: &str, letter: u8) -> bool {
+    s.as_bytes().windows(2).any(|w| w[0].eq_ignore_ascii_case(&letter) && w[1].is_ascii_digit())
+}
+
+/// " - 5" or " - #5".
+fn has_dash_number(s: &str) -> bool {
+    s.as_bytes().windows(4).any(|w| is_space(w[0]) && w[1] == b'-' && is_space(w[2]) && (w[3] == b'#' || w[3].is_ascii_digit()))
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// The words as `\b` bounds them, each with everything from its start on.
+fn words(s: &str) -> impl Iterator<Item = (&[u8], &[u8])> {
+    let bytes = s.as_bytes();
+    (0..bytes.len())
+        .filter(move |&i| is_word_byte(bytes[i]) && (i == 0 || !is_word_byte(bytes[i - 1])))
+        .map(move |i| {
+            let rest = &bytes[i..];
+            let len = rest.iter().position(|&b| !is_word_byte(b)).unwrap_or(rest.len());
+            (&rest[..len], rest)
+        })
+}
+
+fn starts_with_ignore_case(word: &[u8], prefix: &str) -> bool {
+    word.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+fn has_word_starting(s: &str, prefixes: &[&str]) -> bool {
+    words(s).any(|(word, _)| prefixes.iter().any(|p| starts_with_ignore_case(word, p)))
+}
+
+/// Whether a release tag (a resolution, codec, source or the like) may be in `s`: what the noise
+/// patterns here and in the title keys need.
+pub(crate) fn may_have_release_tag(s: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "aac", "ac3", "adn", "amzn", "av1", "avc", "batch", "bd", "blu", "complete", "cr", "dd", "dsnp", "dts",
+        "dual", "dvd", "eac3", "eng", "flac", "h26", "hdtv", "hevc", "hi10", "hidive", "jpn", "lpcm", "msubs",
+        "multi", "nf", "opus", "proper", "remux", "repack", "truehd", "uhd", "uncensored", "uncut", "web", "x26",
+    ];
+    let mut after_number = false;
+    words(s).any(|(word, rest)| {
+        // "10 bits": the number and its unit are two words.
+        let unit = after_number && starts_with_ignore_case(word, "bit");
+        let digits = word.iter().take_while(|b| b.is_ascii_digit()).count();
+        after_number = digits > 0 && digits == word.len();
+        unit || if digits > 0 {
+            // "1080p", "1920x1080", "10bit", "4k".
+            word.get(digits).is_some_and(|b| matches!(b.to_ascii_lowercase(), b'p' | b'x' | b'b' | b'k'))
+        } else if matches!(word, [b'x' | b'X' | b'h' | b'H']) {
+            rest[1..].starts_with(b".26")
+        } else {
+            PREFIXES.iter().any(|p| starts_with_ignore_case(word, p))
+        }
+    })
+}
+
+/// Whether `s` can end in a scene group: "-GROUP" after the last dash.
+pub(crate) fn may_have_scene_group(s: &str) -> bool {
+    let end = s.trim_end_matches(|c: char| c.is_ascii() && is_space(c as u8));
+    let head = end.trim_end_matches(|c: char| c.is_ascii_alphanumeric());
+    head.len() < end.len() && head.ends_with('-')
+}
+
+/// Whether `s` ends in a roman season number ("II" to "VI"), bar spaces and dashes.
+fn has_roman_tail(s: &str) -> bool {
+    let end = s.trim_end_matches(|c: char| c.is_ascii() && (c == '-' || is_space(c as u8)));
+    let tail = end.bytes().rev().take_while(|&b| is_word_byte(b)).count();
+    let word = &end.as_bytes()[end.len() - tail..];
+    ["ii", "iii", "iv", "v", "vi"].iter().any(|r| word.eq_ignore_ascii_case(r.as_bytes()))
+}
+
+/// Two digit runs joined by one of `separators`, with or without spaces and an "E" or "EP" before
+/// the second ("01-12", "E01 - E12").
+fn has_span(s: &str, separators: &[u8]) -> bool {
+    let bytes = s.as_bytes();
+    let skip = |from: usize, skipped: fn(u8) -> bool| from + bytes[from..].iter().take_while(|&&b| skipped(b)).count();
+    (0..bytes.len()).filter(|&i| separators.contains(&bytes[i])).any(|i| {
+        let after = skip(skip(skip(i + 1, is_space), |b| matches!(b, b'e' | b'E' | b'p' | b'P')), is_space);
+        bytes.get(after).is_some_and(u8::is_ascii_digit)
+            && bytes[..i].iter().rfind(|&&b| !is_space(b)).is_some_and(u8::is_ascii_digit)
+    })
+}
+
+/// What the pattern `RANGES[index]` needs.
+fn may_hold_range(index: usize, name: &str) -> bool {
+    match index {
+        1 => name.contains(['[', '(']) && has_span(name, b"-~"),
+        2 => has_span(name, b"~"),
+        6 => has_span(name, b"+&"),
+        7 => episode_letters(name) >= 2,
+        _ => has_span(name, b"-"),
+    }
+}
+
+fn may_have_version(name: &str) -> bool {
+    has_letter_digit(name, b'v') || contains_ignore_case(name, "ver")
+}
+
+fn may_be_repack(name: &str) -> bool {
+    contains_ignore_case(name, "repack") || contains_ignore_case(name, "proper")
+}
+
+fn may_have_tech_digits(s: &str) -> bool {
+    has_decimal(s) || s.contains("26") || contains_ignore_case(s, "fps") || contains_ignore_case(s, "bit")
+}
+
+/// A digit, "x", digit ("1x05").
+fn has_cross(s: &str) -> bool {
+    s.as_bytes().windows(3).any(|w| w[1].eq_ignore_ascii_case(&b'x') && w[0].is_ascii_digit() && w[2].is_ascii_digit())
+}
+
+/// Whether a number follows the end of "episode", "ep", "e" or "episodio", with at most a space, a
+/// dot and a space between.
+fn may_mark_episode(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    (1..bytes.len()).filter(|&i| bytes[i].is_ascii_digit()).any(|i| {
+        let mut head = &bytes[..i];
+        for skipped in [is_space as fn(u8) -> bool, |b| b == b'.', is_space] {
+            if let Some((_, rest)) = head.split_last().filter(|&(&b, _)| skipped(b)) {
+                head = rest;
+            }
+        }
+        head.last().is_some_and(|b| matches!(b.to_ascii_lowercase(), b'e' | b'p' | b'o'))
+    })
+}
+
+const EXTRA_WORDS: &[&str] = &["nc", "op", "ed", "creditless", "pv", "preview", "trailer", "teaser", "menu", "cm", "sp", "oad", "recap"];
+const OVA_WORDS: &[&str] = &["ova", "oad", "ona"];
+
+/// How many times an "E" stands between two digits ("S01E01E02" has two).
+fn episode_letters(s: &str) -> usize {
+    s.as_bytes().windows(3).filter(|w| w[1].eq_ignore_ascii_case(&b'e') && w[0].is_ascii_digit() && w[2].is_ascii_digit()).count()
+}
+
+/// An ordinal such as "2nd".
+pub(crate) fn has_ordinal(s: &str) -> bool {
+    s.as_bytes().windows(3).any(|w| w[0].is_ascii_digit() && ["st", "nd", "rd", "th"].iter().any(|o| w[1..].eq_ignore_ascii_case(o.as_bytes())))
+}
+
+/// Whether a season number may be in `s`: a digit after the last letter of "S", "Season",
+/// "Stage", "Part", "Pt." and the like, an ordinal ("2nd"), or a roman number at the end.
+pub(crate) fn may_name_season(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    has_roman_tail(s)
+        || has_ordinal(s)
+        || (0..bytes.len()).filter(|&i| bytes[i].is_ascii_digit()).any(|i| {
+            let marker = bytes[..i].iter().rfind(|&&b| !is_space(b));
+            marker.is_some_and(|b| matches!(b.to_ascii_lowercase(), b's' | b'n' | b'a' | b'l' | b'e' | b't' | b'r' | b'.'))
+        })
+}
+
+/// Every "[...]" and "{...}" turned into a space.
+pub(crate) fn without_brackets(s: &str) -> Cow<'_, str> {
+    let mut out = String::new();
+    let (mut copied, mut from) = (0, 0);
+    while let Some(at) = s[from..].find(['[', '{']).map(|at| from + at) {
+        let close = if s.as_bytes()[at] == b'[' { ']' } else { '}' };
+        match s[at + 1..].find(close) {
+            Some(len) => {
+                out.push_str(&s[copied..at]);
+                out.push(' ');
+                copied = at + len + 2;
+                from = copied;
+            }
+            None => from = at + 1,
+        }
+    }
+    if copied == 0 {
+        return Cow::Borrowed(s);
+    }
+    out.push_str(&s[copied..]);
+    Cow::Owned(out)
 }
 
 /// Episode ranges, as in kisetsu's batch detection: groups 1 and 2 are the first and last number.
@@ -97,22 +294,11 @@ static NUMBERED_SUBTITLE: LazyLock<Regex> =
 
 /// A range found in a name, and the name with the range cut down to its first number.
 fn find_range(name: &str) -> Option<((u32, u32), String)> {
-    // Every range has a digit before its separator. Most release names only
-    // have a dash before the episode, so avoid eight regex scans for those.
-    let mut after_digit = false;
-    let possible = name.bytes().any(|b| {
-        if after_digit && matches!(b, b'-' | b'~' | b'+' | b'&' | b'e' | b'E') {
-            return true;
-        }
-        if !matches!(b, b' ' | b'\t'..=b'\r') {
-            after_digit = b.is_ascii_digit();
-        }
-        false
-    });
-    if !possible {
-        return None;
-    }
     for (index, regex) in RANGES.iter().enumerate() {
+        // Most names have no two numbers joined, and skip all eight.
+        if !may_hold_range(index, name) {
+            continue;
+        }
         for caps in regex.captures_iter(name) {
             let (Some(a), Some(b)) = (caps.get(1), caps.get(2)) else { continue };
             let (Ok(first), Ok(last)) = (a.as_str().parse::<u32>(), b.as_str().parse::<u32>()) else {
@@ -126,7 +312,7 @@ fn find_range(name: &str) -> Option<((u32, u32), String)> {
             // "Ranma - 1-2 - 05": a number after the span is the episode, and "1-2" a title.
             // Parenthesised tags hold digits too (" - 01-24 (BD 1080p)").
             if DASH_RANGES.contains(&index) {
-                let after = BRACKETS.replace_all(&name[whole.end()..], " ");
+                let after = without_brackets(&name[whole.end()..]);
                 let after = PARENS.replace_all(&after, " ");
                 if after.chars().any(|c| c.is_ascii_digit()) {
                     continue;
@@ -145,14 +331,14 @@ fn find_range(name: &str) -> Option<((u32, u32), String)> {
 
 /// "v2", "[v2]", "ver. 2", REPACK and PROPER (2, or one more than REPACK's number); 1 if none.
 fn find_version(name: &str) -> u32 {
-    if name.contains(['v', 'V']) && let Some(v) = VERSION_TAG
+    if may_have_version(name) && let Some(v) = VERSION_TAG
         .captures(name)
         .and_then(|c| (1..=3).find_map(|i| c.get(i)))
         .and_then(|m| m.as_str().parse::<u32>().ok())
     {
         return v.max(1);
     }
-    if name.contains(['p', 'P']) && let Some(c) = REPACK.captures(name) {
+    if may_be_repack(name) && let Some(c) = REPACK.captures(name) {
         return c[1].parse::<u32>().map_or(2, |n| n + 1);
     }
     1
@@ -254,6 +440,9 @@ fn roman_num(s: &str) -> Option<u32> {
 }
 
 fn season_in(text: &str) -> Option<u32> {
+    if !may_name_season(text) {
+        return None;
+    }
     let caps = SEASON_IN_TITLE.captures(text)?;
     (1..=5)
         .find_map(|i| caps.get(i).and_then(|m| m.as_str().parse().ok()))
@@ -263,6 +452,9 @@ fn season_in(text: &str) -> Option<u32> {
 /// " - 1000 Years Later": a dash segment that opens a subtitle with a number. When the part before
 /// it already names an episode ("Frieren 05 - 1000 Years Later"), the subtitle is cut off.
 fn cut_numbered_subtitle(name: &str) -> &str {
+    if !has_dash_number(name) {
+        return name;
+    }
     for m in NUMBERED_SUBTITLE.find_iter(name) {
         if name[..m.start()].chars().any(|c| c.is_ascii_digit()) {
             return &name[..m.start()];
@@ -291,6 +483,9 @@ fn is_decimal_part(s: &str, start: usize, end: usize) -> bool {
 
 /// "Episode 7", "Ep. 7", "E07": a word marker. "Class 3-E 05": the E belongs to "3-E".
 fn word_episode(name: &str) -> Option<(u32, u32, usize)> {
+    if !may_mark_episode(name) {
+        return None;
+    }
     for caps in WORD_EP.captures_iter(name) {
         let whole = caps.get(0).unwrap();
         if whole.as_str().trim_start().starts_with(['e', 'E']) {
@@ -380,27 +575,31 @@ fn parse_stem(stem: &str, version: u32) -> ParsedName {
     // title ("Ranma 1/2 (2024)"), so only those are kept. Digits of audio layouts, codecs and
     // bit depths go first: once dots become spaces, "AAC2.0", "H.264" and "10-bit" would look
     // like episode numbers.
-    let bare = BRACKETS.replace_all(stem, " ");
+    let bare = without_brackets(stem);
     let had_spaces = bare.trim().contains(' ') && !bare.contains('_');
-    let stem = SCENE_GROUP.replace(stem, "$1");
-    let stem = TECH_DIGITS.replace_all(&stem, " ");
+    let stem = if may_have_scene_group(stem) { SCENE_GROUP.replace(stem, "$1") } else { Cow::Borrowed(stem) };
+    let stem = if may_have_tech_digits(&stem) { TECH_DIGITS.replace_all(&stem, " ") } else { Cow::Borrowed(&*stem) };
     // "12.5": a recap between episodes. Kept as 12 so the title is read normally, then marked an
     // extra. "2.22" (a film's numbering) has two decimals and stays a title.
     // Tags in brackets hold decimals too ("[Dual Audio 5.1]"): only the name itself counts.
     // A decimal that opens the title is part of it ("2.5 Jigen no Ririsa - 05"), when an episode
     // marker follows.
-    let lead = LEADING_DECIMAL
-        .find(&stem)
-        .map(|m| m.end() - 1)
-        .filter(|&end| SXXEYY.is_match(&stem[end..]) || DASH_EP.is_match(&stem[end..]))
-        .unwrap_or(0);
-    let (head, tail) = stem.split_at(lead);
-    let recap = DECIMAL_RECAP.is_match(&BRACKETS.replace_all(tail, " "));
-    let stem = format!("{head}{}", DECIMAL_RECAP.replace_all(tail, |caps: &regex_lite::Captures| caps[1].to_string()));
-    let mut text = BRACKETS.replace_all(&stem, " ").into_owned();
+    let mut recap = false;
+    let mut stem = stem;
+    if has_decimal(&stem) {
+        let lead = LEADING_DECIMAL
+            .find(&stem)
+            .map(|m| m.end() - 1)
+            .filter(|&end| SXXEYY.is_match(&stem[end..]) || DASH_EP.is_match(&stem[end..]))
+            .unwrap_or(0);
+        let (head, tail) = stem.split_at(lead);
+        recap = DECIMAL_RECAP.is_match(&without_brackets(tail));
+        stem = Cow::Owned(format!("{head}{}", DECIMAL_RECAP.replace_all(tail, |caps: &regex_lite::Captures| caps[1].to_string())));
+    }
+    let mut text = without_brackets(&stem);
     let mut paren_season = None;
-    text = PARENS
-        .replace_all(&text, |caps: &regex_lite::Captures| {
+    if text.contains('(') {
+        let replaced = PARENS.replace_all(&text, |caps: &regex_lite::Captures| {
             let inner = caps[1].trim();
             if inner.len() == 4 && inner.chars().all(|c| c.is_ascii_digit()) {
                 format!(" ({inner}) ")
@@ -408,16 +607,17 @@ fn parse_stem(stem: &str, version: u32) -> ParsedName {
                 paren_season = paren_season.or_else(|| season_in(inner));
                 " ".to_string()
             }
-        })
-        .into_owned();
+        });
+        text = Cow::Owned(replaced.into_owned());
+    }
 
     // Scene names separate words with dots or underscores. Spaces in the name itself keep the
     // dots ("Kaiju No. 8", "Ranma 1-2 (2024)"), spaces that only a removed [group] tag carried
     // do not ("[VARYG] Blue.Box.S02E05").
-    let spaced: String = if had_spaces {
-        text.clone()
+    let spaced: Cow<str> = if had_spaces || !text.contains(['.', '_']) {
+        text
     } else {
-        text.replace(['.', '_'], " ")
+        Cow::Owned(text.replace(['.', '_'], " "))
     };
     let spaced = collapse_spaces(&spaced);
     let spaced = cut_numbered_subtitle(&spaced);
@@ -430,7 +630,9 @@ fn parse_stem(stem: &str, version: u32) -> ParsedName {
     // The last " - 05": "Title - 2024 - 05" is episode 5, its year part of the title.
     let mut dash: Option<(usize, u32, u32)> = None;
     let mut from = 0;
-    while let Some(caps) = DASH_EP.captures(&spaced[from..]) {
+    while has_dash_number(&spaced[from..])
+        && let Some(caps) = DASH_EP.captures(&spaced[from..])
+    {
         let whole = caps.get(0).unwrap();
         let at = from + whole.start();
         let number = caps.get(1).unwrap().as_str();
@@ -442,12 +644,14 @@ fn parse_stem(stem: &str, version: u32) -> ParsedName {
         from = at + 1;
     }
 
-    if let Some(caps) = SXXEYY.captures(spaced) {
+    let season_marker = if has_letter_digit(spaced, b's') { SXXEYY.captures(spaced) } else { None };
+    let has_season_marker = season_marker.is_some();
+    if let Some(caps) = season_marker {
         parsed.season = caps[1].parse().ok();
         parsed.episode = caps[2].parse().ok();
         parsed.version = caps.get(3).and_then(|m| m.as_str().parse().ok()).unwrap_or(1);
         title_end = Some(caps.get(0).unwrap().start());
-    } else if let Some(caps) = NXNN.captures(spaced) {
+    } else if let Some(caps) = has_cross(spaced).then(|| NXNN.captures(spaced)).flatten() {
         parsed.season = caps[1].parse().ok();
         parsed.episode = caps[2].parse().ok();
         parsed.version = 1;
@@ -467,8 +671,12 @@ fn parse_stem(stem: &str, version: u32) -> ParsedName {
     } else {
         // A bare number: the last one that is not a resolution, codec, year, season or part of a
         // numbered title ("Steins;Gate 0", "Yamato 2199").
-        let cleaned = NOISE.replace_all(spaced, |caps: &regex_lite::Captures| " ".repeat(caps[0].len()));
-        let year_at = PAREN_YEAR.find(spaced).map(|m| m.start());
+        let cleaned = if may_have_release_tag(spaced) {
+            NOISE.replace_all(spaced, |caps: &regex_lite::Captures| " ".repeat(caps[0].len()))
+        } else {
+            Cow::Borrowed(spaced)
+        };
+        let year_at = if spaced.contains('(') { PAREN_YEAR.find(spaced).map(|m| m.start()) } else { None };
         let mut best: Option<(usize, u32, u32)> = None;
         for caps in BARE_NUM.captures_iter(&cleaned) {
             let m = caps.get(1).unwrap();
@@ -540,10 +748,11 @@ fn parse_stem(stem: &str, version: u32) -> ParsedName {
     // "Clannad Episode 24 OVA Another World": an OVA numbered on from the series is no episode of it.
     let ova_numbered = parsed.episode.is_some()
         && title_end.is_some_and(|end| OVA_AFTER_NUMBER.is_match(&spaced[end..]));
-    let named_extra = !SXXEYY.is_match(spaced) && EXTRA.is_match(last_word) && head.trim() != last_word;
+    let is_extra_word = |s: &str| has_word_starting(s, EXTRA_WORDS) && EXTRA.is_match(s);
+    let named_extra = !has_season_marker && is_extra_word(last_word) && head.trim() != last_word;
     if named_extra
         || ova_numbered
-        || (parsed.episode.is_none() && EXTRA.is_match(spaced))
+        || (parsed.episode.is_none() && is_extra_word(spaced))
         || recap
         || parsed.season == Some(0)
     {
@@ -558,7 +767,7 @@ fn parse_stem(stem: &str, version: u32) -> ParsedName {
         Some(end) => &spaced[..end],
         None => spaced,
     };
-    let raw_title = NOISE.replace_all(raw_title, " ");
+    let raw_title = if may_have_release_tag(raw_title) { NOISE.replace_all(raw_title, " ") } else { Cow::Borrowed(raw_title) };
     let mut title = collapse_spaces(raw_title.trim_matches(|c: char| c == '-' || c.is_whitespace()));
 
     if parsed.season.is_none() {
@@ -567,7 +776,8 @@ fn parse_stem(stem: &str, version: u32) -> ParsedName {
     parsed.season = parsed.season.or(paren_season);
     // Markers name what the file is, not the show ("Title OVA - 01", "Title - NCOP2").
     let marker = if parsed.extra { EXTRA.find(&title) } else { None };
-    if let Some(marker) = marker.or_else(|| OVA.find(&title)) {
+    let ova = || has_word_starting(&title, OVA_WORDS).then(|| OVA.find(&title)).flatten();
+    if let Some(marker) = marker.or_else(ova) {
         title.truncate(marker.start());
         title = title.trim_end().to_string();
     }
@@ -605,9 +815,74 @@ fn collapse_spaces(s: &str) -> String {
     out
 }
 
+/// Names strung together at random from the pieces the patterns look for, to check their gates.
+#[cfg(test)]
+pub(crate) fn random_names() -> impl Iterator<Item = String> {
+    const PIECES: &[&str] = &[
+        " ", " ", " ", " ", "-", "-", ".", ".", "_", "[", "]", "{", "}", "(", ")", "~", "+", "&", "#", "\t", "0", "1", "2", "5", "9",
+        "10", "26", "264", "05", "1080", "2024", "E", "e", "S", "s", "v", "V", "x", "h", "p", "P", "k", "ep", "EP", "Episode",
+        "episodio", "Season", "saison", "Temporada", "Staffel", "stage", "Part", "cour", "pt", "st", "nd", "rd", "th", "and",
+        "to", "bit", "bits", "fps", "ver", "version", "repack", "PROPER", "ii", "III", "iv", "v", "vi", "second", "第", "期",
+        "a", "b", "é", "web", "dl", "BD", "Blu", "ray", "hevc", "av1", "AAC", "DDP", "dd", "dts", "hd", "ma", "flac", "opus",
+        "hi10", "dual", "audio", "multi", "subs", "jpn", "cr", "nf", "uhd", "remux", "OVA", "oad", "ona", "NC", "op", "ed",
+        "pv", "menu", "cm", "sp", "special", "recap", "preview", "trailer", "teaser", "creditless", "GRP",
+        // Whole markers, which single pieces seldom line up into.
+        " - ", " - 05", " - 1-2 ", " 01~12 ", "(01-12)", " [2024] ", "(2024)", "2019", "S01E05", "S01E01E02", "1x05", "12.5",
+        "2.0", " 5 + 6 ", "AAC2.0", "H.264", "x264-GRP", "23.976fps", "10-bit", "1080p", " 2nd Season", " 05v2 ", " 01-12 ", " E01-E12 ", "-E12 ", "S01E05-E12", " 2nd & 3rd STAGE",
+    ];
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % below as u64) as usize
+    };
+    (0..60_000).map(move |_| (0..1 + next(12)).map(|_| PIECES[next(PIECES.len())]).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_gate_never_hides_a_match() {
+        type Gate = fn(&str) -> bool;
+        let gates: [(&Regex, Gate); 16] = [
+            (&VERSION_TAG, may_have_version),
+            (&REPACK, may_be_repack),
+            (&TECH_DIGITS, may_have_tech_digits),
+            (&DECIMAL_RECAP, has_decimal),
+            (&LEADING_DECIMAL, has_decimal),
+            (&NUMBERED_SUBTITLE, has_dash_number),
+            (&DASH_EP, has_dash_number),
+            (&SXXEYY, |s| has_letter_digit(s, b's')),
+            (&NXNN, has_cross),
+            (&WORD_EP, may_mark_episode),
+            (&SCENE_GROUP, may_have_scene_group),
+            (&NOISE, may_have_release_tag),
+            (&SEASON_IN_TITLE, may_name_season),
+            (&EXTRA, |s| has_word_starting(s, EXTRA_WORDS)),
+            (&OVA, |s| has_word_starting(s, OVA_WORDS)),
+            (&PAREN_YEAR, |s| s.contains('(')),
+        ];
+        let mut matched = [0; 24];
+        for name in random_names() {
+            for (i, (regex, gate)) in gates.iter().enumerate() {
+                if regex.is_match(&name) {
+                    assert!(gate(&name), "{} in {name:?}", regex.as_str());
+                    matched[i] += 1;
+                }
+            }
+            for (index, regex) in RANGES.iter().enumerate() {
+                if regex.is_match(&name) {
+                    assert!(may_hold_range(index, &name), "range {index} in {name:?}");
+                    matched[16 + index] += 1;
+                }
+            }
+            assert_eq!(without_brackets(&name), BRACKETS.replace_all(&name, " "), "{name:?}");
+        }
+        assert!(matched.iter().all(|&n| n > 0), "{matched:?}");
+    }
 
     fn ep(name: &str) -> (Option<u32>, Option<u32>, String) {
         let p = parse_file_name(name);

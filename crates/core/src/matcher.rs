@@ -13,6 +13,7 @@ use std::sync::LazyLock;
 use regex_lite::Regex;
 
 use crate::model::Media;
+use crate::parse::{self, contains_ignore_case, has_ordinal, may_have_release_tag, may_have_scene_group, may_name_season};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TitleKey {
@@ -66,9 +67,15 @@ fn hash_bit(value: u64, bits: u32) -> u32 {
 
 impl Grams {
     fn of(base: &str) -> Grams {
-        let chars: Vec<char> = base.chars().filter(|c| !c.is_whitespace()).collect();
-        let bytes = chars.iter().map(|c| c.len_utf8()).sum();
-        let mut sorted: Vec<u64> = chars.windows(2).map(|w| (u64::from(w[0]) << 32) | u64::from(w[1])).collect();
+        let mut bytes = 0;
+        let mut previous = None;
+        let mut sorted: Vec<u64> = Vec::with_capacity(base.len());
+        for c in base.chars().filter(|c| !c.is_whitespace()) {
+            bytes += c.len_utf8();
+            if let Some(p) = previous.replace(c) {
+                sorted.push((u64::from(p) << 32) | u64::from(c));
+            }
+        }
         sorted.sort_unstable();
         let bigram_bits = sorted.iter().fold(0u128, |bits, &g| bits | 1 << hash_bit(g, 7));
         let word_bits = base.split_whitespace().fold(0u64, |bits, word| {
@@ -79,7 +86,6 @@ impl Grams {
     }
 }
 
-static BRACKETS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[[^\]]*\]|\{[^}]*\}").unwrap());
 static RELEASE_NOISE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?ix)
@@ -190,6 +196,9 @@ pub fn simplify(s: &str) -> String {
             }
             out.push_str("x ");
             space = true;
+        } else if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+            space = false;
         } else if c.is_alphanumeric() {
             for lower in c.to_lowercase() {
                 out.push(fold_accent(lower));
@@ -257,6 +266,16 @@ fn has_digit_run(s: &str, n: usize) -> bool {
     false
 }
 
+/// Every form of a part has one of these words.
+fn may_name_part(s: &str) -> bool {
+    ["part", "cour", "pt"].iter().any(|word| contains_ignore_case(s, word))
+}
+
+/// [`may_name_season`], and what it does not cover: "Second Season" and "第2期".
+fn may_have_season_marker(s: &str) -> bool {
+    may_name_season(s) || contains_ignore_case(s, "season") || s.contains('第')
+}
+
 fn strip_title_with(title: &str, drop_brackets: bool) -> Stripped {
     // Each pattern only runs on a name holding a literal it cannot match without (a bracket, a
     // dash, a digit...): most titles skip most of them, with the same result.
@@ -264,12 +283,10 @@ fn strip_title_with(title: &str, drop_brackets: bool) -> Stripped {
     // the season is read: "Mob Psycho 100 II [BD 1080p]" is season 2, "[Judas] Nana" is "Nana".
     let without_brackets = if !drop_brackets {
         title.replace(['[', ']', '{', '}'], " ").into()
-    } else if title.contains(['[', '{']) {
-        BRACKETS.replace_all(title, " ")
     } else {
-        Cow::Borrowed(title)
+        parse::without_brackets(title)
     };
-    let without_group = if without_brackets.contains('-') {
+    let without_group = if may_have_scene_group(&without_brackets) {
         SCENE_GROUP.replace(&without_brackets, "$1")
     } else {
         Cow::Borrowed(&*without_brackets)
@@ -279,7 +296,11 @@ fn strip_title_with(title: &str, drop_brackets: bool) -> Stripped {
     } else {
         Cow::Borrowed(&*without_group)
     };
-    let cleaned = RELEASE_NOISE.replace_all(&without_span, " ");
+    let cleaned = if may_have_release_tag(&without_span) {
+        RELEASE_NOISE.replace_all(&without_span, " ")
+    } else {
+        Cow::Borrowed(&*without_span)
+    };
     // "(1080p)" leaves "()" behind, which would hide a roman numeral at the end.
     let cleaned = if cleaned.contains('(') {
         EMPTY_PARENS.replace_all(&cleaned, " ")
@@ -304,34 +325,30 @@ fn strip_title_with(title: &str, drop_brackets: bool) -> Stripped {
                 .and_then(|m| m.as_str().parse().ok());
             " "
         })
-        .into_owned()
     } else {
-        cleaned.into_owned()
+        Cow::Borrowed(&*cleaned)
     };
 
     let mut span: Option<(u32, u32)> = None;
-    let without_range = if !has_digit_run(&without_year, 1) {
-        without_year
+    let without_range = if !has_ordinal(&without_year) {
+        Cow::Borrowed(&*without_year)
     } else {
-        SEASON_RANGE
-            .replace_all(&without_year, |caps: &regex_lite::Captures| {
-                let n = |i: usize| caps.get(i).and_then(|m| m.as_str().parse::<u32>().ok());
-                if span.is_none()
-                    && let (Some(a), Some(b)) = (n(1), n(2))
-                    && a >= 1
-                    && b > a
-                {
-                    span = Some((a, b));
-                }
-                " "
-            })
-            .into_owned()
+        SEASON_RANGE.replace_all(&without_year, |caps: &regex_lite::Captures| {
+            let n = |i: usize| caps.get(i).and_then(|m| m.as_str().parse::<u32>().ok());
+            if span.is_none()
+                && let (Some(a), Some(b)) = (n(1), n(2))
+                && a >= 1
+                && b > a
+            {
+                span = Some((a, b));
+            }
+            " "
+        })
     };
 
     let mut part: Option<u32> = None;
-    // Every form has a digit but "Part II", which has "part".
-    let without_part = if !has_digit_run(&without_range, 1) && !without_range.to_ascii_lowercase().contains("part") {
-        without_range
+    let without_part = if !may_name_part(&without_range) {
+        Cow::Borrowed(&*without_range)
     } else {
         PART.replace_all(&without_range, |caps: &regex_lite::Captures| {
             let found = (1..=2)
@@ -342,12 +359,13 @@ fn strip_title_with(title: &str, drop_brackets: bool) -> Stripped {
             }
             " "
         })
-        .into_owned()
     };
 
     let mut season = None;
-    let without_season = SEASON
-        .replace_all(&without_part, |caps: &regex_lite::Captures| {
+    let without_season = if !may_have_season_marker(&without_part) {
+        Cow::Borrowed(&*without_part)
+    } else {
+        SEASON.replace_all(&without_part, |caps: &regex_lite::Captures| {
             let found = [1, 2, 3, 4, 7]
                 .into_iter()
                 .find_map(|i| caps.get(i).and_then(|m| m.as_str().parse().ok()))
@@ -358,7 +376,7 @@ fn strip_title_with(title: &str, drop_brackets: bool) -> Stripped {
             }
             " "
         })
-        .into_owned();
+    };
 
     let part = part.filter(|&p| p > 0);
     let (season, season_end, part, bare_part) = match span {
@@ -483,11 +501,25 @@ fn similarity(a: &TitleKey, b: &TitleKey) -> f64 {
 /// The name with only the punctuation that can tell two titles apart left in ("?" and "!"), as
 /// "Love is War?" and "K-ON!!" show; colons and dashes may be lost to a file system.
 fn exact_form(s: &str) -> String {
-    let marked: String = s
-        .chars()
-        .map(|c| if c.is_alphanumeric() || c == '?' || c == '!' { c } else { ' ' })
-        .collect();
-    marked.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+    let mut out = String::with_capacity(s.len());
+    let mut space = false;
+    for c in s.chars() {
+        if c.is_alphanumeric() || c == '?' || c == '!' {
+            if space && !out.is_empty() {
+                out.push(' ');
+            }
+            out.push(c);
+            space = false;
+        } else {
+            space = true;
+        }
+    }
+    if out.is_ascii() {
+        out.make_ascii_lowercase();
+        out
+    } else {
+        out.to_lowercase()
+    }
 }
 
 /// Whether two titles have the same words except for some that are numbers on both sides.
@@ -635,17 +667,18 @@ fn may_reach(a: &TitleKey, b: &TitleKey, floor: f64) -> bool {
     if ga.bytes == gb.bytes && ga.sorted == gb.sorted {
         return true;
     }
-    let similarity = if ga.bytes < 2 || gb.bytes < 2 {
-        0.0
-    } else {
-        // A bit only one side sets stands for at least one bigram the other does not have.
-        let only_a = (ga.bigram_bits & !gb.bigram_bits).count_ones() as usize;
-        let only_b = (gb.bigram_bits & !ga.bigram_bits).count_ones() as usize;
-        let shared = (ga.sorted.len() - only_a).min(gb.sorted.len() - only_b);
-        (2 * shared) as f64 / (ga.bytes + gb.bytes - 2) as f64
-    };
     // The margin keeps rounding from ruling out a score that lands on the floor.
-    similarity + MAX_BONUS >= floor - 1e-9
+    let needed = floor - MAX_BONUS - 1e-9;
+    if ga.bytes < 2 || gb.bytes < 2 {
+        return needed <= 0.0;
+    }
+    // The similarity is `2 * shared / total`, and `shared` is at most what either name has, less
+    // one for each bit only it sets (each stands for a bigram the other does not have). The
+    // cheapest of those bounds goes first.
+    let total = needed * (ga.bytes + gb.bytes - 2) as f64;
+    let enough = |shared: usize| (2 * shared) as f64 >= total;
+    let without = |mine: &Grams, other: &Grams| mine.sorted.len() - (mine.bigram_bits & !other.bigram_bits).count_ones() as usize;
+    enough(ga.sorted.len().min(gb.sorted.len())) && enough(without(ga, gb)) && enough(without(gb, ga))
 }
 
 /// Every title AniList knows the show by.
@@ -1028,6 +1061,29 @@ mod tests {
             }
         }
         assert!(found > 100 && skipped > 1000, "{found} {skipped}");
+    }
+
+    #[test]
+    fn a_gate_never_hides_a_title_marker() {
+        type Gate = fn(&str) -> bool;
+        let gates: [(&Regex, Gate); 6] = [
+            (&SCENE_GROUP, may_have_scene_group),
+            (&RELEASE_NOISE, may_have_release_tag),
+            (&YEAR, |s| has_digit_run(s, 4)),
+            (&SEASON_RANGE, has_ordinal),
+            (&PART, may_name_part),
+            (&SEASON, may_have_season_marker),
+        ];
+        let mut matched = [0; 6];
+        for name in parse::random_names() {
+            for (i, (regex, gate)) in gates.iter().enumerate() {
+                if regex.is_match(&name) {
+                    assert!(gate(&name), "{} in {name:?}", regex.as_str());
+                    matched[i] += 1;
+                }
+            }
+        }
+        assert!(matched.iter().all(|&n| n > 0), "{matched:?}");
     }
 
     #[test]
