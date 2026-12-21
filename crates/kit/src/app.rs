@@ -680,19 +680,38 @@ fn populate_pages(_: &mut [u32]) -> bool {
     false
 }
 
+/// Drops the mapped pages of the executable and its libraries: the code, and the read-only data in
+/// front of it (ELF headers and constants). Neither is ever written, so both come back from the
+/// page cache when next used. The read-only mapping after the code is left alone: it can hold
+/// relocated addresses, which exist nowhere else.
 #[cfg(target_os = "linux")]
 fn release_code() {
     let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else { return };
+    let drop_pages = |a: usize, b: usize| {
+        // SAFETY: a file mapping of this process that was never written to.
+        unsafe { libc::madvise(a as *mut libc::c_void, b - a, libc::MADV_DONTNEED) };
+    };
+    // The read-only mapping of a file on the line before: start, end and path.
+    let mut before: Option<(usize, usize, &str)> = None;
     for line in maps.lines() {
         let mut f = line.split_ascii_whitespace();
         let (Some(range), Some(perms)) = (f.next(), f.next()) else { continue };
-        if perms != "r-xp" || !f.nth(3).is_some_and(|p| p.starts_with('/')) {
-            continue;
-        }
+        let previous = before.take();
+        let Some(path) = f.nth(3).filter(|p| p.starts_with('/')) else { continue };
         let Some((a, b)) = range.split_once('-') else { continue };
         let (Ok(a), Ok(b)) = (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16)) else { continue };
-        unsafe {
-            libc::madvise(a as *mut libc::c_void, b - a, libc::MADV_DONTNEED);
+        match perms {
+            "r--p" => before = Some((a, b, path)),
+            "r-xp" => {
+                if let Some((start, end, of)) = previous
+                    && end == a
+                    && of == path
+                {
+                    drop_pages(start, end);
+                }
+                drop_pages(a, b);
+            }
+            _ => {}
         }
     }
 }
