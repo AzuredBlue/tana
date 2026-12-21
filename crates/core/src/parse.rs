@@ -7,9 +7,8 @@
 
 use std::borrow::Cow;
 use std::path::Path;
-use std::sync::LazyLock;
 
-use regex_lite::Regex;
+use crate::pattern::Pattern;
 
 pub const VIDEO_EXTENSIONS: &[&str] = &[
     "mkv", "mp4", "m4v", "avi", "webm", "mov", "ts", "m2ts", "wmv", "flv", "ogm",
@@ -238,68 +237,56 @@ pub(crate) fn without_brackets(s: &str) -> Cow<'_, str> {
 
 /// Episode ranges, as in kisetsu's batch detection: groups 1 and 2 are the first and last number.
 /// A bare "1-2" is left out on purpose, since "Ranma 1-2 (2024)" is a title.
-static RANGES: LazyLock<[Regex; 8]> = LazyLock::new(|| {
-    [
-        // "S01E01-E12" and "S01E01-12", but not "S01E05 - 100 Years Later" (an episode title).
-        r"(?i)\bS\d{1,2}E(\d{1,4})(?:\s*-\s*E|-)(\d{1,4})\b",
-        r"(?i)[\[(]\s*(?:EP?\s*)?(\d{1,4})\s*[-~]\s*(?:EP?\s*)?(\d{1,4})\s*[\])]",
-        r"\b(\d{1,4})\s*~\s*(\d{1,4})\b",
-        r"(?i)(?:^|\s)EP?(\d{1,4})-(?:EP?)?(\d{1,4})(?:\s|$)",
-        r"(?i)(?:^|\s)(\d{2,4})-(\d{2,4})(?:v\d)?(?:\s|$)",
-        r"(?i)\s-\s+(\d{1,4})-(\d{1,4})(?:v\d)?(?:\s|$)",
-        r"\s-\s+(\d{1,4})\s*[+&]\s*(\d{1,4})(?:[\s\[(]|$)",
-        // "S01E01E02": two episodes in one file, no separator.
-        r"(?i)\bS\d{1,2}E(\d{1,4})E(\d{1,4})\b",
-    ]
-    .map(|p| Regex::new(p).unwrap())
-});
+static RANGES: [Pattern; 8] = [
+    // "S01E01-E12" and "S01E01-12", but not "S01E05 - 100 Years Later" (an episode title).
+    Pattern::new(r"(?i)\bS\d{1,2}E(\d{1,4})(?:\s*-\s*E|-)(\d{1,4})\b"),
+    Pattern::new(r"(?i)[\[(]\s*(?:EP?\s*)?(\d{1,4})\s*[-~]\s*(?:EP?\s*)?(\d{1,4})\s*[\])]"),
+    Pattern::new(r"\b(\d{1,4})\s*~\s*(\d{1,4})\b"),
+    Pattern::new(r"(?i)(?:^|\s)EP?(\d{1,4})-(?:EP?)?(\d{1,4})(?:\s|$)"),
+    Pattern::new(r"(?i)(?:^|\s)(\d{2,4})-(\d{2,4})(?:v\d)?(?:\s|$)"),
+    Pattern::new(r"(?i)\s-\s+(\d{1,4})-(\d{1,4})(?:v\d)?(?:\s|$)"),
+    Pattern::new(r"\s-\s+(\d{1,4})\s*[+&]\s*(\d{1,4})(?:[\s\[(]|$)"),
+    // "S01E01E02": two episodes in one file, no separator.
+    Pattern::new(r"(?i)\bS\d{1,2}E(\d{1,4})E(\d{1,4})\b"),
+];
 /// Which of `RANGES` is a range in brackets.
 const BRACKETED_RANGE: usize = 1;
 /// The " - 05-06" forms, where another number after the span means the span is part of the title
 /// ("Ranma - 1-2 - 05").
 const DASH_RANGES: [usize; 2] = [4, 5];
 
-static VERSION_TAG: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(?:E\d+|\b\d+)[ ._-]?v(\d+)\b|[\[(]v(\d+)[\])]|\b(?:ver\.?|version)\s*(\d+)\b",
-    )
-    .unwrap()
-});
-static REPACK: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(?:REPACK|PROPER)(\d*)\b").unwrap());
+static VERSION_TAG: Pattern = Pattern::new(
+    r"(?i)(?:E\d+|\b\d+)[ ._-]?v(\d+)\b|[\[(]v(\d+)[\])]|\b(?:ver\.?|version)\s*(\d+)\b",
+);
+static REPACK: Pattern = Pattern::new(r"(?i)\b(?:REPACK|PROPER)(\d*)\b");
 /// Audio layouts ("AAC2.0", "DD+ 5.1", "DTS-HD MA 5.1") codecs ("H.264") and frame rates: digits
 /// that are no episode, removed before dots turn into spaces.
-static TECH_DIGITS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?ix)\b(?:
+static TECH_DIGITS: Pattern = Pattern::new(
+    r"(?ix)\b(?:
             (?:ddp?|dd\+|eac3|ac3|aac|flac|opus|truehd|lpcm|pcm|dts(?:-hd)?(?:\s*ma)?|audio)\s*\d\.\d
           | [xh]\.?26[45]
           | \d+(?:\.\d+)?\s?fps
           | \d{1,2}\s?-?bits?
         )\b",
-    )
-    .unwrap()
-});
+);
 /// "12.5": a recap between episodes (one decimal), kept as 12 so the title is read normally and
 /// the file is marked an extra later. "2.22" (a film's numbering) has two decimals and is a title.
-static DECIMAL_RECAP: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)(\d{1,4})\.(\d)(?:v\d+)?\b").unwrap());
+static DECIMAL_RECAP: Pattern = Pattern::new(r"(?i)(\d{1,4})\.(\d)(?:v\d+)?\b");
 /// A title that opens with a decimal ("2.5 Jigen no Ririsa"), after any `[group]` tags.
-static LEADING_DECIMAL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:\s*\[[^\]]*\])*\s*\d{1,4}\.\d(?:[\s._]+[A-Za-z])").unwrap()
-});
+static LEADING_DECIMAL: Pattern = Pattern::new(
+    r"^(?:\s*\[[^\]]*\])*\s*\d{1,4}\.\d(?:[\s._]+[A-Za-z])",
+);
 /// " - 1000 Years Later": a dash segment that opens a subtitle with a number.
-static NUMBERED_SUBTITLE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\s-\s\d{1,4}(?:v\d)?\s+[a-z]").unwrap());
+static NUMBERED_SUBTITLE: Pattern = Pattern::new(r"(?i)\s-\s\d{1,4}(?:v\d)?\s+[a-z]");
 
 /// A range found in a name, and the name with the range cut down to its first number.
 fn find_range(name: &str) -> Option<((u32, u32), String)> {
-    for (index, regex) in RANGES.iter().enumerate() {
+    for (index, pattern) in RANGES.iter().enumerate() {
         // Most names have no two numbers joined, and skip all eight.
         if !may_hold_range(index, name) {
             continue;
         }
-        for caps in regex.captures_iter(name) {
+        for caps in pattern.get().captures_iter(name) {
             let (Some(a), Some(b)) = (caps.get(1), caps.get(2)) else { continue };
             let (Ok(first), Ok(last)) = (a.as_str().parse::<u32>(), b.as_str().parse::<u32>()) else {
                 continue;
@@ -344,54 +331,41 @@ fn find_version(name: &str) -> u32 {
     1
 }
 
-static BRACKETS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[[^\]]*\]|\{[^}]*\}").unwrap());
+static BRACKETS: Pattern = Pattern::new(r"\[[^\]]*\]|\{[^}]*\}");
 /// A bracket tag that is an episode number: "05", "05v2", "Ep.5", "EP 05".
-static BRACKET_EPISODE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^(?:ep?\.?\s*)?(\d{1,4})(?:v(\d))?$").unwrap());
-static PARENS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\(([^)]*)\)").unwrap());
-static SXXEYY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\bS(\d{1,2})[ ._-]?E(\d{1,4})(?:v(\d))?\b").unwrap()
-});
-static NXNN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(\d{1,2})x(\d{2,3})\b").unwrap());
-static DASH_EP: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\s-\s#?(\d{1,4})(?:v(\d))?(?:\s|$)").unwrap());
-static WORD_EP: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:episode|episodio|ep|e)\s?\.?\s?(\d{1,4})(?:v(\d))?\b").unwrap()
-});
+static BRACKET_EPISODE: Pattern = Pattern::new(r"(?i)^(?:ep?\.?\s*)?(\d{1,4})(?:v(\d))?$");
+static PARENS: Pattern = Pattern::new(r"\(([^)]*)\)");
+static SXXEYY: Pattern = Pattern::new(
+    r"(?i)\bS(\d{1,2})[ ._-]?E(\d{1,4})(?:v(\d))?\b",
+);
+static NXNN: Pattern = Pattern::new(r"(?i)\b(\d{1,2})x(\d{2,3})\b");
+static DASH_EP: Pattern = Pattern::new(r"(?i)\s-\s#?(\d{1,4})(?:v(\d))?(?:\s|$)");
+static WORD_EP: Pattern = Pattern::new(
+    r"(?i)\b(?:episode|episodio|ep|e)\s?\.?\s?(\d{1,4})(?:v(\d))?\b",
+);
 /// "01 - The Beginning", "12. The Last Day": a file named by its number and the episode's title,
 /// with no show name. The number must be followed by a dash or a dot, so "86 Eighty Six" stays a
 /// title.
-static LEADING_EP: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(\d{1,3})(?:v(\d))?(?:\s+-\s+|\.\s+)\S").unwrap());
+static LEADING_EP: Pattern = Pattern::new(r"^(\d{1,3})(?:v(\d))?(?:\s+-\s+|\.\s+)\S");
 /// "x264-GROUP", "BluRay-GROUP": the scene group that closes a dotted release name.
-static SCENE_GROUP: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b([xh]\.?26[45]|hevc|avc|av1|web[ .-]?dl|webrip|blu[ .-]?ray|bdrip|remux|aac|flac|ddp?)-[a-z0-9]+\s*$")
-        .unwrap()
-});
-static BARE_NUM: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(\d{1,4})(?:v(\d))?\b").unwrap());
-static NOISE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?ix)\b(
+static SCENE_GROUP: Pattern = Pattern::new(
+    r"(?i)\b([xh]\.?26[45]|hevc|avc|av1|web[ .-]?dl|webrip|blu[ .-]?ray|bdrip|remux|aac|flac|ddp?)-[a-z0-9]+\s*$",
+);
+static BARE_NUM: Pattern = Pattern::new(r"(?i)\b(\d{1,4})(?:v(\d))?\b");
+static NOISE: Pattern = Pattern::new(
+    r"(?ix)\b(
             \d{3,4}p | \d{3,4}x\d{3,4} | [xh]\.?26[45] | hevc | avc | av1 | 10\s?bits? | 8\s?bits? |
             web(?:[\s.-]?dl|[\s.-]?rip)? | bd(?:rip)? | blu[\s.-]?ray | dvd(?:rip)? | hdtv | remux |
             aac(?:\d\.\d)? | ddp?\s?\d\.\d | ddp | flac | opus | ac3 | eac3 | dts | dual(?:[\s.-]audio)? | multi[\s.-]?subs? | msubs |
             nf | amzn | cr | dsnp | hidive | adn | jpn | eng | uncensored | uncut | batch | complete
         )\b",
-    )
-    .unwrap()
-});
-static EXTRA: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(nc(?:op|ed)\d*|op\d*|ed\d*|creditless|pv\d*|preview|trailer|teaser|menu\d*|cm\d*|sp\d*|special|oad|recap)\b")
-        .unwrap()
-});
-static PROMO_OR_MENU: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(?:\b(?:nc(?:op|ed)\d*|pv\d*|preview\d*|trailer\d*|teaser\d*|menu\d*|cm\d*|op\d+|ed\d+|creditless)\b|(?:^|[\s._-])(?:op|ed)\b)",
-    )
-    .unwrap()
-});
+);
+static EXTRA: Pattern = Pattern::new(
+    r"(?i)\b(nc(?:op|ed)\d*|op\d*|ed\d*|creditless|pv\d*|preview|trailer|teaser|menu\d*|cm\d*|sp\d*|special|oad|recap)\b",
+);
+static PROMO_OR_MENU: Pattern = Pattern::new(
+    r"(?i)(?:\b(?:nc(?:op|ed)\d*|pv\d*|preview\d*|trailer\d*|teaser\d*|menu\d*|cm\d*|op\d+|ed\d+|creditless)\b|(?:^|[\s._-])(?:op|ed)\b)",
+);
 
 /// Whether a file name explicitly marks itself as an opening, ending, promo, trailer or menu
 /// (and therefore cannot be the main feature of a single-feature folder).
@@ -403,30 +377,25 @@ pub fn is_promo_or_menu(name: &str) -> bool {
     let stripped = BRACKETS.replace_all(stem, " ");
     PROMO_OR_MENU.is_match(&stripped)
 }
-static ORDINAL_END: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b\d{1,2}(?:st|nd|rd|th)\s*$").unwrap());
+static ORDINAL_END: Pattern = Pattern::new(r"(?i)\b\d{1,2}(?:st|nd|rd|th)\s*$");
 /// The season a show folder or file name names, on top of "S2" and "Season 2": "2nd - 3rd STAGE",
 /// "Part 2", "Cour 2", "Mushoku Tensei II".
-static SEASON_IN_TITLE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?ix)
+static SEASON_IN_TITLE: Pattern = Pattern::new(
+    r"(?ix)
         \b(?:s|season\s?|temporada\s?|staffel\s?)(\d{1,2})\b
       | \b(\d{1,2})(?:st|nd|rd|th)\s*(?:[-–&+]|and|to)\s*(\d{1,2})(?:st|nd|rd|th)\s+(?:season|stage|part|cour)s?\b
       | \b(?:part|cour|pt\.?)\s*(\d{1,2})\b
       | \b(\d{1,2})(?:st|nd|rd|th)\s+(?:season|stage|part|cour)\b
       | \b(ii|iii|iv|v|vi)[\s\-]*$",
-    )
-    .unwrap()
-});
+);
 /// A year in parentheses, which marks a film title and is kept there.
-static PAREN_YEAR: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\(\s*(?:19|20)\d{2}\s*\)").unwrap());
+static PAREN_YEAR: Pattern = Pattern::new(r"\(\s*(?:19|20)\d{2}\s*\)");
 /// A number followed by "OVA" ("Episode 24 OVA Another World", "- 03 OAD").
-static OVA_AFTER_NUMBER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^\s*(?:-\s*)?(?:episode|episodio|ep|e)?\s?\.?\s?#?\d{1,4}(?:v\d)?\s+(?:ova|oad)\d?\b").unwrap()
-});
+static OVA_AFTER_NUMBER: Pattern = Pattern::new(
+    r"(?i)^\s*(?:-\s*)?(?:episode|episodio|ep|e)?\s?\.?\s?#?\d{1,4}(?:v\d)?\s+(?:ova|oad)\d?\b",
+);
 /// "OVA", "OAD", "ONA": a kind of release, not part of the show's name.
-static OVA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:ova|oad|ona)\b").unwrap());
+static OVA: Pattern = Pattern::new(r"(?i)\b(?:ova|oad|ona)\b");
 
 fn roman_num(s: &str) -> Option<u32> {
     Some(match s.to_ascii_lowercase().as_str() {
@@ -455,7 +424,7 @@ fn cut_numbered_subtitle(name: &str) -> &str {
     if !has_dash_number(name) {
         return name;
     }
-    for m in NUMBERED_SUBTITLE.find_iter(name) {
+    for m in NUMBERED_SUBTITLE.get().find_iter(name) {
         if name[..m.start()].chars().any(|c| c.is_ascii_digit()) {
             return &name[..m.start()];
         }
@@ -486,7 +455,7 @@ fn word_episode(name: &str) -> Option<(u32, u32, usize)> {
     if !may_mark_episode(name) {
         return None;
     }
-    for caps in WORD_EP.captures_iter(name) {
+    for caps in WORD_EP.get().captures_iter(name) {
         let whole = caps.get(0).unwrap();
         if whole.as_str().trim_start().starts_with(['e', 'E']) {
             let before: Vec<char> = name[..whole.start()].chars().collect();
@@ -553,7 +522,7 @@ fn bracket_only_name(stem: &str) -> Option<String> {
     if !rest.is_empty() {
         return None;
     }
-    let tags: Vec<&str> = BRACKETS.find_iter(stem).map(|m| m.as_str().trim_matches(['[', ']', '{', '}']).trim()).collect();
+    let tags: Vec<&str> = BRACKETS.get().find_iter(stem).map(|m| m.as_str().trim_matches(['[', ']', '{', '}']).trim()).collect();
     let [_group, title, rest @ ..] = tags.as_slice() else { return None };
     let has_letters = title.chars().filter(|c| c.is_alphabetic()).count() >= 2;
     let number_tag = |tag: &str| -> Option<(u32, Option<String>)> {
@@ -678,7 +647,7 @@ fn parse_stem(stem: &str, version: u32) -> ParsedName {
         };
         let year_at = if spaced.contains('(') { PAREN_YEAR.find(spaced).map(|m| m.start()) } else { None };
         let mut best: Option<(usize, u32, u32)> = None;
-        for caps in BARE_NUM.captures_iter(&cleaned) {
+        for caps in BARE_NUM.get().captures_iter(&cleaned) {
             let m = caps.get(1).unwrap();
             let before = &cleaned[..m.start()];
             // "(2024)" and "Season 2" are not episodes.
@@ -847,7 +816,7 @@ mod tests {
     #[test]
     fn a_gate_never_hides_a_match() {
         type Gate = fn(&str) -> bool;
-        let gates: [(&Regex, Gate); 16] = [
+        let gates: [(&Pattern, Gate); 16] = [
             (&VERSION_TAG, may_have_version),
             (&REPACK, may_be_repack),
             (&TECH_DIGITS, may_have_tech_digits),
@@ -867,14 +836,14 @@ mod tests {
         ];
         let mut matched = [0; 24];
         for name in random_names() {
-            for (i, (regex, gate)) in gates.iter().enumerate() {
-                if regex.is_match(&name) {
-                    assert!(gate(&name), "{} in {name:?}", regex.as_str());
+            for (i, (pattern, gate)) in gates.iter().enumerate() {
+                if pattern.is_match(&name) {
+                    assert!(gate(&name), "{} in {name:?}", pattern.get().as_str());
                     matched[i] += 1;
                 }
             }
-            for (index, regex) in RANGES.iter().enumerate() {
-                if regex.is_match(&name) {
+            for (index, pattern) in RANGES.iter().enumerate() {
+                if pattern.is_match(&name) {
                     assert!(may_hold_range(index, &name), "range {index} in {name:?}");
                     matched[16 + index] += 1;
                 }

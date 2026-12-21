@@ -8,12 +8,10 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::LazyLock;
-
-use regex_lite::Regex;
 
 use crate::model::Media;
 use crate::parse::{self, contains_ignore_case, has_ordinal, may_have_release_tag, may_have_scene_group, may_name_season};
+use crate::pattern::Pattern;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TitleKey {
@@ -86,9 +84,8 @@ impl Grams {
     }
 }
 
-static RELEASE_NOISE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?ix)
+static RELEASE_NOISE: Pattern = Pattern::new(
+    r"(?ix)
         \b(?:ddp?|dd|eac3|ac3|aac|flac|opus|dts(?:-hd)?(?:\s*ma)?)\s*\d\.\d\b
       | \b\d{1,2}[\s.]?bits?[\s.]+ddp?\b
       | \b(?:
@@ -99,29 +96,22 @@ static RELEASE_NOISE: LazyLock<Regex> = LazyLock::new(|| {
             dual[\s.-]audio | dual | multi[\s.-]?subs? | msubs | uncensored | uncut | batch | complete |
             repack\d* | proper\d* | nf | amzn | dsnp | hidive | adn | cr | jpn
         )\b",
-    )
-    .unwrap()
-});
+);
 /// The scene group that closes a dotted release name ("x264-GROUP", "WEB-DL-GROUP").
-static SCENE_GROUP: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b([xh]\.?26[45]|hevc|avc|av1|web[ .-]?dl|webrip|blu[ .-]?ray|bdrip|remux|aac|flac|opus|ddp?)-[a-z0-9]+\s*$")
-        .unwrap()
-});
+static SCENE_GROUP: Pattern = Pattern::new(
+    r"(?i)\b([xh]\.?26[45]|hevc|avc|av1|web[ .-]?dl|webrip|blu[ .-]?ray|bdrip|remux|aac|flac|opus|ddp?)-[a-z0-9]+\s*$",
+);
 /// "(01-12)", "(S01-S03)", "(1~24)": the episodes or seasons a batch folder holds.
-static BATCH_SPAN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\(\s*(?:s|e|ep|season\s*)?\d{1,4}\s*[-~–]\s*(?:s|e|ep|season\s*)?\d{1,4}\s*\)").unwrap()
-});
-static EMPTY_PARENS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\(\s*\)").unwrap());
-static YEAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\((\d{4})\)|\b((?:19|20)\d{2})\b").unwrap());
-static PART: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)\b(?:part|cour|pt\.?)\s*(\d{1,2})\b|\b(\d{1,2})(?:st|nd|rd|th)\s+(?:part|cour)\b|\bpart\s+(i{1,3}|iv|v|vi)\b",
-    )
-    .unwrap()
-});
-static SEASON: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?ix)
+static BATCH_SPAN: Pattern = Pattern::new(
+    r"(?i)\(\s*(?:s|e|ep|season\s*)?\d{1,4}\s*[-~–]\s*(?:s|e|ep|season\s*)?\d{1,4}\s*\)",
+);
+static EMPTY_PARENS: Pattern = Pattern::new(r"\(\s*\)");
+static YEAR: Pattern = Pattern::new(r"\((\d{4})\)|\b((?:19|20)\d{2})\b");
+static PART: Pattern = Pattern::new(
+    r"(?i)\b(?:part|cour|pt\.?)\s*(\d{1,2})\b|\b(\d{1,2})(?:st|nd|rd|th)\s+(?:part|cour)\b|\bpart\s+(i{1,3}|iv|v|vi)\b",
+);
+static SEASON: Pattern = Pattern::new(
+    r"(?ix)
         \b(?:season|saison|temporada|staffel)\s*(\d{1,2})\b
       | \b(\d{1,2})(?:st|nd|rd|th)\s+(?:season|stage)\b
       | \bstage\s*(\d{1,2})\b
@@ -129,17 +119,12 @@ static SEASON: LazyLock<Regex> = LazyLock::new(|| {
       | \b(ii|iii|iv|v|vi)[\s\-]*$
       | \b(second|third|fourth|fifth)\s+season\b
       | 第\s*(\d{1,2})\s*(?:期|シーズン|季)",
-    )
-    .unwrap()
-});
+);
 
 /// "2nd - 3rd STAGE", "2nd & 3rd Stage": the seasons a title (or a folder) covers.
-static SEASON_RANGE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)\b(\d{1,2})(?:st|nd|rd|th)\s*(?:[-–&+]|and|to)\s*(\d{1,2})(?:st|nd|rd|th)\s+(?:season|stage|part|cour)s?\b",
-    )
-    .unwrap()
-});
+static SEASON_RANGE: Pattern = Pattern::new(
+    r"(?i)\b(\d{1,2})(?:st|nd|rd|th)\s*(?:[-–&+]|and|to)\s*(\d{1,2})(?:st|nd|rd|th)\s+(?:season|stage|part|cour)s?\b",
+);
 
 fn roman(s: &str) -> Option<u32> {
     Some(match s.to_ascii_lowercase().as_str() {
@@ -1068,7 +1053,7 @@ mod tests {
     #[test]
     fn a_gate_never_hides_a_title_marker() {
         type Gate = fn(&str) -> bool;
-        let gates: [(&Regex, Gate); 6] = [
+        let gates: [(&Pattern, Gate); 6] = [
             (&SCENE_GROUP, may_have_scene_group),
             (&RELEASE_NOISE, may_have_release_tag),
             (&YEAR, |s| has_digit_run(s, 4)),
@@ -1078,9 +1063,9 @@ mod tests {
         ];
         let mut matched = [0; 6];
         for name in parse::random_names() {
-            for (i, (regex, gate)) in gates.iter().enumerate() {
-                if regex.is_match(&name) {
-                    assert!(gate(&name), "{} in {name:?}", regex.as_str());
+            for (i, (pattern, gate)) in gates.iter().enumerate() {
+                if pattern.is_match(&name) {
+                    assert!(gate(&name), "{} in {name:?}", pattern.get().as_str());
                     matched[i] += 1;
                 }
             }

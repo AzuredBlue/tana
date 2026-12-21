@@ -2,10 +2,12 @@
 //!
 //! glibc keeps what a burst of work freed (a folder scan, a JSON parse, a TLS handshake) in its
 //! arenas, so resident memory stays at the peak. `malloc_trim` returns those pages. The engine
-//! calls this after every burst; it costs microseconds on a small heap. A no-op elsewhere.
+//! calls this after every burst; it costs microseconds on a small heap. Elsewhere only the compiled
+//! name patterns are freed.
 
-/// Returns freed heap pages to the OS (glibc only).
+/// Drops this thread's compiled name patterns and returns freed heap pages to the OS (glibc only).
 pub fn release_unused() {
+    crate::pattern::release();
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: `malloc_trim` takes no pointers and is safe to call from any thread.
     unsafe {

@@ -13,6 +13,7 @@ pub mod matcher;
 pub mod model;
 pub mod parse;
 pub mod palette;
+mod pattern;
 pub mod paths;
 pub mod store;
 pub mod scan;
