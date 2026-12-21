@@ -998,6 +998,7 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
                     // Code that ran once (startup, a sync) stops counting; what the next frame
                     // needs comes back as about ten minor faults.
                     release_code();
+                    crate::image::release_mapped();
                     // Both softbuffer buffers: the last one drawn and the one before it. The
                     // first frame after this faults one of them back in, 0.7 ms per 4 MB, so
                     // only up to 1080p; bigger buffers stay resident rather than add a stall.

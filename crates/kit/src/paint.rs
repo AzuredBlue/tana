@@ -554,7 +554,7 @@ impl<'a> Painter<'a> {
         let op = (opacity.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
         let plain = img.opaque && op == 255 && !grayscale;
         let iwu = iw as usize;
-        let px = &img.px;
+        let px: &[u32] = &img.px;
         let rad = radius * self.scale;
         self.rrect_rows(
             p,
@@ -722,7 +722,7 @@ fn corner_cov(u: f32, v: f32, r: f32) -> u32 {
 /// Area-average, cover-crop resize of `src` to `w` x `h` (one-off, load time).
 pub fn resize_cover(src: &Image, w: u32, h: u32) -> Image {
     let mut rgb = Vec::with_capacity(src.px.len() * 3);
-    for p in &src.px {
+    for p in src.px.iter() {
         rgb.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8]);
     }
     crate::image::resize_cover_rgb(&rgb, src.w, src.h, w, h)

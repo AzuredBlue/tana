@@ -26,7 +26,7 @@ pub use app::{App, Cursor, Cx, Event, ImeEvent, Key, KeyEvent, Mods, MouseButton
 pub use components::{Chip, ChipKind, ChipResponse, DialogResult, DialogSpec, GroupButton, GroupItem, IconButton, IconVariant, IconWidth, SheetFrame, SnackTone, Tab, TabKind};
 pub use hct::{Accents, Variant};
 pub use icons::{Icon, Mask, icon};
-pub use image::{Image, ImageCache, Source};
+pub use image::{Image, ImageCache, Pixels, Source};
 pub use m3::{FieldKind, FieldOpts, ListItem, ListResponse, Trailing};
 pub use paint::{Color, Painter, Rect, resize_cover};
 pub use text::{Text, TextStyle, Weight};

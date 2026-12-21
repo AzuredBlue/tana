@@ -14,7 +14,7 @@ use zune_jpeg::JpegDecoder;
 pub struct Image {
     pub w: u32,
     pub h: u32,
-    pub px: Vec<u32>,
+    pub px: Pixels,
     pub opaque: bool,
 }
 
@@ -22,6 +22,102 @@ impl Image {
     pub fn bytes(&self) -> usize {
         self.px.len() * 4
     }
+}
+
+/// The pixels of an [`Image`], read as a `[u32]`: owned memory, or (Linux) a read-only mapping of
+/// a thumbnail file, whose pages the kernel shares with the page cache and can drop at any time.
+pub struct Pixels(Store);
+
+enum Store {
+    Owned(Vec<u32>),
+    #[cfg(target_os = "linux")]
+    Mapped(mapped::Mapping),
+}
+
+impl std::ops::Deref for Pixels {
+    type Target = [u32];
+    fn deref(&self) -> &[u32] {
+        match &self.0 {
+            Store::Owned(v) => v,
+            #[cfg(target_os = "linux")]
+            Store::Mapped(m) => m.pixels(),
+        }
+    }
+}
+
+impl From<Vec<u32>> for Pixels {
+    fn from(v: Vec<u32>) -> Pixels {
+        Pixels(Store::Owned(v))
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod mapped {
+    use std::os::fd::AsRawFd;
+    use std::sync::Mutex;
+
+    /// Address and length of every live mapping, for [`release`].
+    static LIVE: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+    /// A read-only mapping of a whole thumbnail file: `header` bytes, then the pixels.
+    pub struct Mapping {
+        base: *const u8,
+        len: usize,
+        header: usize,
+    }
+
+    // SAFETY: the mapping is never written to and is unmapped only by `drop`.
+    unsafe impl Send for Mapping {}
+    unsafe impl Sync for Mapping {}
+
+    impl Mapping {
+        /// Maps the first `len` bytes of `file`, which must be at least that long. `header` is a
+        /// multiple of 4 no larger than `len`.
+        pub fn new(file: &std::fs::File, header: usize, len: usize) -> Option<Mapping> {
+            // SAFETY: a new private read-only mapping at an address the kernel picks.
+            let base = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_PRIVATE | libc::MAP_POPULATE, file.as_raw_fd(), 0) };
+            if base == libc::MAP_FAILED {
+                return None;
+            }
+            LIVE.lock().unwrap().push((base as usize, len));
+            Some(Mapping { base: base as *const u8, len, header })
+        }
+
+        pub fn pixels(&self) -> &[u32] {
+            // SAFETY: the range lies inside the mapping, and is aligned (the mapping starts on a
+            // page boundary and `header` is a multiple of 4). The file cannot shrink under the
+            // mapping, which would fault: thumbnails are never rewritten in place, only replaced
+            // by rename or removed by unlink, and both leave the mapped file as it was.
+            unsafe { std::slice::from_raw_parts(self.base.add(self.header).cast(), (self.len - self.header) / 4) }
+        }
+    }
+
+    impl Drop for Mapping {
+        fn drop(&mut self) {
+            let mut live = LIVE.lock().unwrap();
+            if let Some(i) = live.iter().position(|&(base, _)| base == self.base as usize) {
+                live.swap_remove(i);
+            }
+            // SAFETY: mapped by `new`, and no slice of it outlives `self`.
+            unsafe { libc::munmap(self.base as *mut libc::c_void, self.len) };
+        }
+    }
+
+    /// Drops the page-table entries of every mapping, so their pages stop counting against this
+    /// process. They come back from the page cache at the next read.
+    pub fn release() {
+        // Held during the calls, so no mapping is unmapped meanwhile.
+        for &(base, len) in LIVE.lock().unwrap().iter() {
+            // SAFETY: a live, read-only file mapping: its contents are the file's.
+            unsafe { libc::madvise(base as *mut libc::c_void, len, libc::MADV_DONTNEED) };
+        }
+    }
+}
+
+/// Takes the mapped thumbnails out of this process's resident memory (when the app goes idle).
+pub(crate) fn release_mapped() {
+    #[cfg(target_os = "linux")]
+    mapped::release();
 }
 
 /// Decodes a JPEG to RGB bytes (always 3 channels), freeing nothing else; returns (rgb, w, h).
@@ -47,8 +143,8 @@ fn pack_rgb(rgb: &[u8], w: u32, h: u32) -> Image {
     let px = rgb[..w as usize * h as usize * 3]
         .chunks_exact(3)
         .map(|c| 0xFF00_0000 | (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32)
-        .collect();
-    Image { w, h, px, opaque: true }
+        .collect::<Vec<u32>>();
+    Image { w, h, px: px.into(), opaque: true }
 }
 
 /// Decodes a JPEG and area-averages it (cover crop) straight to `w` x `h`; the full-size
@@ -90,7 +186,7 @@ pub fn resize_cover_rgb(rgb: &[u8], sw: u32, sh: u32, w: u32, h: u32) -> Image {
             px.push(0xFF00_0000 | (r / n) << 16 | (g / n) << 8 | (b / n));
         }
     }
-    Image { w: w as u32, h: h as u32, px, opaque: true }
+    Image { w: w as u32, h: h as u32, px: px.into(), opaque: true }
 }
 
 /// Where a cached image comes from.
@@ -98,23 +194,25 @@ pub enum Source {
     File(PathBuf),
     Bytes(Vec<u8>),
     /// A JPEG file whose decoded and resized pixels are kept next to it as a raw thumbnail
-    /// (`thumbs/<stem>.<w>x<h>.rgb`): the first decode writes it, later ones read it back with
-    /// no JPEG decode and no resize, and get exactly the same pixels. The file itself is never
-    /// touched, other users of it (palette, a larger view) keep reading the original.
+    /// (`thumbs/<stem>.<w>x<h>.argb`): the first decode writes it, later ones map it (Linux) or
+    /// read it back with no JPEG decode and no resize, and get exactly the same pixels. The file
+    /// itself is never touched, other users of it (palette, a larger view) keep reading the
+    /// original.
     Thumbed(PathBuf),
 }
 
-const THUMB_MAGIC: &[u8; 4] = b"TNTH";
-const THUMB_HEADER: usize = 32;
+// A thumbnail is a header and then the pixels as `Image` holds them, `0xFFRRGGBB` words in little
+// endian order (the only byte order the app targets).
+const THUMB_MAGIC: &[u8; 4] = b"TNT2";
+/// A multiple of 4, so the pixels of a mapped file are aligned.
+const THUMB_HEADER: usize = 64;
 /// Most bytes one `thumbs` folder keeps; the oldest thumbnails are dropped beyond it.
-const THUMB_DIR_BUDGET: u64 = 64 << 20;
-/// Bytes converted per read or write step of a thumbnail (a multiple of 3).
-const THUMB_CHUNK: usize = 3 * 4096;
+const THUMB_DIR_BUDGET: u64 = 86 << 20;
 
-/// `<dir>/thumbs/<stem>.<w>x<h>.rgb` for the image file `file`.
+/// `<dir>/thumbs/<stem>.<w>x<h>.argb` for the image file `file`.
 fn thumb_path(file: &Path, w: u32, h: u32) -> Option<PathBuf> {
     let stem = file.file_stem()?.to_str()?;
-    Some(file.parent()?.join("thumbs").join(format!("{stem}.{w}x{h}.rgb")))
+    Some(file.parent()?.join("thumbs").join(format!("{stem}.{w}x{h}.argb")))
 }
 
 /// Length and modification time of `file`: a thumbnail is only valid for the file it came from.
@@ -124,13 +222,13 @@ fn file_stamp(file: &Path) -> Option<(u64, u64)> {
     Some((meta.len(), ns as u64))
 }
 
-/// Reads a thumbnail back: `None` when it is missing, for another size, or for another version of
-/// the image file. Converts in small chunks, so no RGB copy of the whole picture exists.
+/// Opens a thumbnail: `None` when it is missing, damaged, for another size, or for another version
+/// of the image file.
 fn read_thumb(thumb: &Path, w: u32, h: u32, stamp: (u64, u64)) -> Option<Image> {
     use std::io::Read;
     let mut f = std::fs::File::open(thumb).ok()?;
-    let n = w as usize * h as usize * 3;
-    if f.metadata().ok()?.len() != (THUMB_HEADER + n) as u64 {
+    let n = w as usize * h as usize;
+    if f.metadata().ok()?.len() != (THUMB_HEADER + n * 4) as u64 {
         return None;
     }
     let mut head = [0u8; THUMB_HEADER];
@@ -140,16 +238,16 @@ fn read_thumb(thumb: &Path, w: u32, h: u32, stamp: (u64, u64)) -> Option<Image> 
     if &head[..4] != THUMB_MAGIC || word(4) != w || word(8) != h || quad(12) != stamp.0 || quad(20) != stamp.1 {
         return None;
     }
-    let mut px = Vec::with_capacity(w as usize * h as usize);
-    let mut buf = [0u8; THUMB_CHUNK];
-    let mut left = n;
-    while left > 0 {
-        let take = left.min(THUMB_CHUNK);
-        f.read_exact(&mut buf[..take]).ok()?;
-        px.extend(buf[..take].chunks_exact(3).map(|c| 0xFF00_0000 | (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32));
-        left -= take;
+    #[cfg(target_os = "linux")]
+    if let Some(m) = mapped::Mapping::new(&f, THUMB_HEADER, THUMB_HEADER + n * 4) {
+        return Some(Image { w, h, px: Pixels(Store::Mapped(m)), opaque: true });
     }
-    Some(Image { w, h, px, opaque: true })
+    // Read where files cannot be mapped. Windows would refuse to replace or delete a mapped one.
+    let mut px = vec![0u32; n];
+    // SAFETY: the bytes of `px`, exactly; any bytes are valid `u32`s.
+    let bytes = unsafe { std::slice::from_raw_parts_mut(px.as_mut_ptr().cast::<u8>(), n * 4) };
+    f.read_exact(bytes).ok()?;
+    Some(Image { w, h, px: px.into(), opaque: true })
 }
 
 /// Writes the thumbnail of `img` (opaque pixels) and drops the thumbnails of other sizes of the
@@ -161,7 +259,8 @@ fn write_thumb(file: &Path, thumb: &Path, img: &Image, stamp: (u64, u64)) {
     if std::fs::create_dir_all(dir).is_err() {
         return;
     }
-    let tmp = thumb.with_extension("rgb.tmp");
+    // One per process: two writing into the same file could leave it mixed.
+    let tmp = thumb.with_extension(format!("{}.tmp", std::process::id()));
     let write = || -> std::io::Result<()> {
         let mut out = std::fs::File::create(&tmp)?;
         let mut head = [0u8; THUMB_HEADER];
@@ -171,13 +270,8 @@ fn write_thumb(file: &Path, thumb: &Path, img: &Image, stamp: (u64, u64)) {
         head[12..20].copy_from_slice(&stamp.0.to_le_bytes());
         head[20..28].copy_from_slice(&stamp.1.to_le_bytes());
         out.write_all(&head)?;
-        let mut buf = [0u8; THUMB_CHUNK];
-        for chunk in img.px.chunks(THUMB_CHUNK / 3) {
-            for (c, p) in buf.chunks_exact_mut(3).zip(chunk) {
-                c.copy_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8]);
-            }
-            out.write_all(&buf[..chunk.len() * 3])?;
-        }
+        // SAFETY: the bytes of the pixels, exactly.
+        out.write_all(unsafe { std::slice::from_raw_parts(img.px.as_ptr().cast::<u8>(), img.px.len() * 4) })?;
         out.flush()
     };
     if write().and_then(|()| std::fs::rename(&tmp, thumb)).is_err() {
@@ -254,7 +348,13 @@ struct Job {
     h: u32,
 }
 
-type Done = Arc<Mutex<Vec<(u64, Option<Arc<Image>>)>>>;
+enum Outcome {
+    Decoded(Option<Arc<Image>>),
+    /// The same pixels as `old`, now backed by the thumbnail file just written.
+    Remapped { old: Arc<Image>, new: Arc<Image> },
+}
+
+type Done = Arc<Mutex<Vec<(u64, Outcome)>>>;
 
 struct Entry {
     img: Arc<Image>,
@@ -346,17 +446,26 @@ impl ImageCache {
             loop {
                 let Ok(job) = rx.lock().unwrap().recv() else { break };
                 let (img, thumb) = load(job.src, job.w, job.h);
-                // The picture goes out first; writing its thumbnail never delays it.
-                let notify = {
-                    let mut queue = done.lock().unwrap();
-                    queue.push((job.key, img.clone()));
-                    queue.len() == 1
+                let send = |outcome| {
+                    let notify = {
+                        let mut queue = done.lock().unwrap();
+                        queue.push((job.key, outcome));
+                        queue.len() == 1
+                    };
+                    if notify {
+                        wake();
+                    }
                 };
-                if notify {
-                    wake();
-                }
-                if let (Some(img), Some((file, thumb, stamp))) = (img, thumb) {
-                    write_thumb(&file, &thumb, &img, stamp);
+                // The picture goes out first; writing its thumbnail never delays it.
+                send(Outcome::Decoded(img.clone()));
+                if let (Some(old), Some((file, thumb, stamp))) = (img, thumb) {
+                    write_thumb(&file, &thumb, &old, stamp);
+                    // Swap the decoded pixels for the mapped file, as later launches have them.
+                    if cfg!(target_os = "linux")
+                        && let Some(new) = read_thumb(&thumb, job.w, job.h, stamp)
+                    {
+                        send(Outcome::Remapped { old, new: Arc::new(new) });
+                    }
                 }
             }
         });
@@ -370,7 +479,19 @@ impl ImageCache {
     pub fn poll(&mut self) -> Vec<u64> {
         let finished: Vec<_> = std::mem::take(&mut *self.done.lock().unwrap());
         let mut keys = Vec::with_capacity(finished.len());
-        for (key, img) in finished {
+        for (key, outcome) in finished {
+            let img = match outcome {
+                Outcome::Decoded(img) => img,
+                Outcome::Remapped { old, new } => {
+                    // Unless the entry was dropped or decoded again meanwhile.
+                    if let Some(e) = self.map.get_mut(&key)
+                        && Arc::ptr_eq(&e.img, &old)
+                    {
+                        e.img = new;
+                    }
+                    continue;
+                }
+            };
             self.pending.remove(&key);
             match img {
                 Some(img) => {
@@ -462,7 +583,7 @@ mod tests {
         let full = resize_cover_rgb(&rgb, 4, 2, 4, 2);
         assert_eq!(full.px[1], 0xff0a141e);
         assert_eq!(full.px[7], 0xffffffff);
-        assert_eq!(resize_cover_rgb(&rgb, 4, 2, 1, 1).px, [0xff19232d]);
+        assert_eq!(resize_cover_rgb(&rgb, 4, 2, 1, 1).px[..], [0xff19232d]);
     }
 
     #[test]
@@ -476,8 +597,8 @@ mod tests {
         // the JPEG is not needed any more for the pixels (only its stamp)
         let (again, pending) = load(Source::Thumbed(file.clone()), 60, 90);
         assert!(pending.is_none());
-        assert_eq!(first.unwrap().px, again.unwrap().px);
-        assert_eq!(std::fs::metadata(&thumb).unwrap().len(), (THUMB_HEADER + 60 * 90 * 3) as u64);
+        assert_eq!(first.unwrap().px[..], again.unwrap().px[..]);
+        assert_eq!(std::fs::metadata(&thumb).unwrap().len(), (THUMB_HEADER + 60 * 90 * 4) as u64);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -498,7 +619,35 @@ mod tests {
         std::fs::write(&file, jpeg(90, 135, 9)).unwrap();
         let (new, pending) = load(Source::Thumbed(file), 30, 45);
         assert!(pending.is_some());
-        assert_ne!(new.unwrap().px, img2.unwrap().px);
+        assert_ne!(new.unwrap().px[..], img2.unwrap().px[..]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_thumbnail_format_round_trips_and_rejects_what_does_not_match() {
+        let dir = temp("format");
+        let file = dir.join("7.jpg");
+        let thumb = thumb_path(&file, 3, 2).unwrap();
+        let px = vec![0xff000001, 0xff000002, 0xff000003, 0xff0a0b0c, 0xffffffff, 0xff102030];
+        write_thumb(&file, &thumb, &Image { w: 3, h: 2, px: px.clone().into(), opaque: true }, (10, 20));
+        let back = read_thumb(&thumb, 3, 2, (10, 20)).unwrap();
+        assert_eq!((back.w, back.h, back.opaque), (3, 2, true));
+        assert_eq!(back.px[..], px[..]);
+        // released pages come back with the same contents, also once the file is gone
+        std::fs::remove_file(&thumb).unwrap();
+        release_mapped();
+        assert_eq!(back.px[..], px[..]);
+
+        write_thumb(&file, &thumb, &back, (10, 20));
+        assert!(read_thumb(&thumb, 3, 2, (10, 21)).is_none(), "newer image file");
+        assert!(read_thumb(&thumb, 3, 2, (11, 20)).is_none(), "other image file length");
+        assert!(read_thumb(&thumb, 2, 3, (10, 20)).is_none(), "other shape");
+        assert!(read_thumb(&thumb, 3, 3, (10, 20)).is_none(), "other size");
+        let bytes = std::fs::read(&thumb).unwrap();
+        std::fs::write(dir.join("short"), &bytes[..bytes.len() - 1]).unwrap();
+        assert!(read_thumb(&dir.join("short"), 3, 2, (10, 20)).is_none(), "truncated");
+        std::fs::write(dir.join("short"), &bytes[..THUMB_HEADER / 2]).unwrap();
+        assert!(read_thumb(&dir.join("short"), 3, 2, (10, 20)).is_none(), "truncated header");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -508,14 +657,16 @@ mod tests {
         std::fs::write(dir.join("1.jpg"), jpeg(30, 45, 1)).unwrap();
         std::fs::create_dir_all(dir.join("thumbs")).unwrap();
         std::fs::write(dir.join("thumbs/2.30x45.rgb"), b"old").unwrap();
+        std::fs::write(dir.join("thumbs/1.30x45.rgb"), b"old format").unwrap();
         // a truncated thumbnail is not trusted
         let file = dir.join("1.jpg");
         let thumb = thumb_path(&file, 30, 45).unwrap();
-        std::fs::write(&thumb, b"TNTH").unwrap();
+        std::fs::write(&thumb, b"TNT2").unwrap();
         let (img, pending) = load(Source::Thumbed(file), 30, 45);
         let (f, t, s) = pending.unwrap();
         write_thumb(&f, &t, img.as_ref().unwrap(), s);
         assert!(!dir.join("thumbs/2.30x45.rgb").exists());
+        assert!(!dir.join("thumbs/1.30x45.rgb").exists());
         assert!(thumb.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
