@@ -516,6 +516,9 @@ struct State<M: Send + 'static> {
     frame_began: Instant,
     /// A redraw held back until this time by `frame_gap`.
     redraw_at: Option<Instant>,
+    /// Set while a frame is put off until queued input is delivered (see `YIELD_AFTER`): how long
+    /// the wait for its buffer took.
+    waited: Option<Duration>,
 }
 
 /// On Windows presenting never blocks, so an animation would repaint as fast as the CPU allows
@@ -542,6 +545,9 @@ fn want_frame<M: Send + 'static>(st: &mut State<M>) {
         st.redraw_at = Some(due);
     }
 }
+
+/// A wait for a free buffer longer than this may have queued input events the frame should show.
+const YIELD_AFTER: Duration = Duration::from_millis(1);
 
 /// Internal timer token (apps use small ones): drop the shm pages after this long without a frame.
 const TOK_RELEASE: u64 = u64::MAX;
@@ -800,22 +806,9 @@ impl<A: App> Runner<A> {
 
     fn redraw(&mut self) {
         let Some(st) = self.st.as_mut() else { return };
-        if !st.interacted {
-            // Startup, before the first input: the code the previous frame touched is dropped
-            // before this one (a minor fault per page, about 0.7 ms), so the launch peak holds
-            // one frame's code, not all of startup's. Never once the user is interacting.
-            release_code();
-        }
         let size = st.cx.win().inner_size();
         let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
 
-        // advance smooth scrolling (events are delivered right before the frame)
-        if let Some((sx, sy)) = st.wheel.step() {
-            self.app.event(&mut st.cx, Event::Scroll { dx: sx, dy: sy });
-        }
-
-        st.frame_began = Instant::now();
-        st.redraw_at = None;
         if st.painted != (size.width, size.height) {
             // softbuffer may map the buffers anew: the old addresses must not be advised again.
             st.prev_buf = None;
@@ -823,18 +816,43 @@ impl<A: App> Runner<A> {
         }
         st.surface.resize(w, h).ok();
         st.painted = (size.width, size.height);
-        st.cx.redraw = false;
         let first = !st.first_done;
         if first {
             trace("redraw requested");
         }
-        let timed = trace_frames();
-        let acq_start = timed.then(Instant::now);
-        let flt0 = if timed { minflt() } else { 0 };
+        let acq_start = Instant::now();
+        let flt0 = if trace_frames() { minflt() } else { 0 };
         let Ok(mut buf) = st.surface.buffer_mut() else { return };
+        let acquired = acq_start.elapsed();
         if first {
             trace("buffer mapped");
         }
+        // On Linux `buffer_mut` blocks until the compositor releases a buffer, up to a whole
+        // refresh, and input that arrives meanwhile is only queued. After such a wait this frame
+        // is not painted yet: the buffer goes back unpresented (the next call returns it at once)
+        // and the redraw is requested again, which winit delivers after the queued events.
+        if cfg!(target_os = "linux") && !first && st.waited.is_none() && acquired > YIELD_AFTER {
+            st.waited = Some(acquired);
+            st.cx.win().request_redraw();
+            return;
+        }
+        let acquired = st.waited.take().unwrap_or_default() + acquired;
+        if !st.interacted {
+            // Startup, before the first input: the code the previous frame touched is dropped
+            // before this one (a minor fault per page, about 0.7 ms), so the launch peak holds
+            // one frame's code, not all of startup's. Never once the user is interacting.
+            release_code();
+        }
+
+        // advance smooth scrolling (events are delivered right before the frame), timed after
+        // the wait so the step matches when the frame is shown
+        if let Some((sx, sy)) = st.wheel.step() {
+            self.app.event(&mut st.cx, Event::Scroll { dx: sx, dy: sy });
+        }
+        st.frame_began = Instant::now();
+        st.redraw_at = None;
+        st.cx.redraw = false;
+
         let (ptr, len) = (buf.as_ptr() as usize, buf.len() * 4);
         let huge = huge_extent(len, st.wayland);
         // What the release below works on: the frame, and the rest of its last huge page.
@@ -846,13 +864,13 @@ impl<A: App> Runner<A> {
             st.cold -= 1;
             populate_pages(&mut buf);
         }
-        let paint_start = timed.then(Instant::now);
+        let paint_start = trace_frames().then(Instant::now);
         {
             let mut p = Painter::new(&mut buf, size.width as usize, size.height as usize, st.cx.scale);
             self.app.paint(&mut st.cx, &mut p);
             st.wheel.finish_frame(&mut st.cx);
         }
-        let paint_done = timed.then(Instant::now);
+        let paint_done = paint_start.map(|_| Instant::now());
         if first {
             trace("painted");
         }
@@ -867,10 +885,10 @@ impl<A: App> Runner<A> {
                 eprintln!("tana-kit: presenting a frame failed: {e}");
             }
         }
-        if let (Some(acq), Some(start), Some(done)) = (acq_start, paint_start, paint_done) {
+        if let (Some(start), Some(done)) = (paint_start, paint_done) {
             st.frames += 1;
             let end = Instant::now();
-            trace_frame(st.frames, start - acq, done - start, end - done, minflt() - flt0, (size.width as usize, size.height as usize));
+            trace_frame(st.frames, acquired, done - start, end - done, minflt() - flt0, (size.width as usize, size.height as usize));
         }
 
         // softbuffer keeps two shm buffers and we repaint every pixel each frame, so their
@@ -1037,6 +1055,7 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
             // No frame yet: the first one is never held back.
             frame_began: Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now),
             redraw_at: None,
+            waited: None,
         });
         self.flush(el);
     }
