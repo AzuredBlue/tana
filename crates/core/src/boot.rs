@@ -106,14 +106,14 @@ mod tests {
         Show {
             key: ShowKey::Media(191788),
             title: "Aoashi Season 2".into(),
-            media: Some(Media {
+            media: Some(std::sync::Arc::new(Media {
                 id: 191788,
                 title_romaji: "Ao Ashi 2".into(),
                 description: Some("long text".repeat(100)),
                 cover_url: Some("https://s4.anilist.co/x.jpg".into()),
                 episodes: Some(24),
                 ..Default::default()
-            }),
+            })),
             folder: None,
             list_status: None,
             episodes: Vec::new(),

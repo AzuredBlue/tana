@@ -158,7 +158,7 @@ fn holds_another_part(p: &Proposal, held: &[u32], media: Option<&Media>) -> bool
 pub fn match_locally(scans: &[FolderScan], cache: &Cache, user: &mut UserData) {
     let _memo = KeyMemo::new();
     let list_media: Vec<Candidate> =
-        cache.list.iter().filter_map(|e| cache.media.get(&e.media_id)).map(Candidate::new).collect();
+        cache.list.iter().filter_map(|e| cache.media.get(&e.media_id)).map(|m| Candidate::new(m)).collect();
 
     // With a username and a complete list for it, the list decides every non-manual link.
     let from_list_only = list_is_complete(cache, user);
@@ -238,7 +238,7 @@ pub fn match_locally(scans: &[FolderScan], cache: &Cache, user: &mut UserData) {
             }
             winners.insert(p.key, (p.media_id, p.also));
         } else if let Some(numbers) = held.get(&p.media_id)
-            && holds_another_part(&p, numbers, cache.media.get(&p.media_id))
+            && holds_another_part(&p, numbers, cache.media.get(&p.media_id).map(Arc::as_ref))
         {
             held.entry(p.media_id).or_default().extend(&p.numbers);
             winners.insert(p.key, (p.media_id, Vec::new()));
@@ -334,7 +334,7 @@ fn search_found<'a>(scan: &FolderScan, cache: &'a Cache, exclude: &HashSet<i32>)
     let numbers = episode_numbers(scan);
     let found = ids
         .iter()
-        .filter_map(|id| cache.media.get(id))
+        .filter_map(|id| cache.media.get(id).map(Arc::as_ref))
         .filter(|m| m.format.as_deref() != Some("MUSIC"))
         .filter(|m| m.episodes.is_none_or(|total| numbers.len() as u32 <= total + 2));
     let seasoned = names.iter().any(|k| k.season.is_some_and(|s| s >= 2) || k.part.is_some());
@@ -637,7 +637,7 @@ pub fn missing_watching_media<'a>(
         .list
         .iter()
         .filter(|e| e.status.is_watching() && !claimed.contains(&e.media_id))
-        .filter_map(|e| cache.media.get(&e.media_id))
+        .filter_map(|e| cache.media.get(&e.media_id).map(Arc::as_ref))
         .filter(|m| seen.insert(m.id))
         .collect()
 }
@@ -829,7 +829,7 @@ pub struct Episode {
 pub struct Show {
     pub key: ShowKey,
     pub title: String,
-    pub media: Option<Media>,
+    pub media: Option<Arc<Media>>,
     /// The folder holding the show's files, or the first of them.
     pub folder: Option<FolderScan>,
     /// The other folders linked to the same entry (one arc of a series per folder).
@@ -887,7 +887,7 @@ impl Show {
         Show {
             key: self.key.clone(),
             title: self.title.clone(),
-            media: self.media.as_ref().map(|m| Media {
+            media: self.media.as_ref().map(|m| Arc::new(Media {
                 id: m.id,
                 title_romaji: m.title_romaji.clone(),
                 title_english: m.title_english.clone(),
@@ -905,7 +905,7 @@ impl Show {
                 fetched_at: m.fetched_at,
                 palette: m.palette,
                 ..Default::default()
-            }),
+            })),
             folder: self.folder.as_ref().map(folder),
             more_folders: self.more_folders.iter().map(folder).collect(),
             shares_folder: self.shares_folder,
@@ -935,7 +935,7 @@ impl Show {
     /// Something is left to watch, like goanime's `!CaughtUp()`: an aired episode past the
     /// progress (whether downloaded or not), or a downloaded one when AniList's count is unknown.
     pub fn is_behind(&self) -> bool {
-        let aired = self.media.as_ref().and_then(Media::aired_episodes);
+        let aired = self.media.as_deref().and_then(Media::aired_episodes);
         aired.is_some_and(|aired| self.progress < aired) || self.next_episode.is_some()
     }
 
@@ -1272,8 +1272,8 @@ fn preceding_offset(scan: &FolderScan, link: &FolderLink, media: &Media, cache: 
 
 /// The entries a folder holds and the files of each: one for a plain folder, several when the link
 /// says the numbers run on across entries (`FolderLink::also`).
-fn parts_of<'a>(scan: &'a FolderScan, link: Option<&'a FolderLink>, cache: &'a Cache) -> Vec<(&'a Media, Source<'a>)> {
-    let plain = |media: &'a Media| {
+fn parts_of<'a>(scan: &'a FolderScan, link: Option<&'a FolderLink>, cache: &'a Cache) -> Vec<(&'a Arc<Media>, Source<'a>)> {
+    let plain = |media: &'a Arc<Media>| {
         let offset = link.and_then(|l| preceding_offset(scan, l, media, cache));
         vec![(media, Source { scan, link, range: None, offset, first_part: true })]
     };
@@ -1281,7 +1281,7 @@ fn parts_of<'a>(scan: &'a FolderScan, link: Option<&'a FolderLink>, cache: &'a C
     let Some(link) = link.filter(|l| !l.manual && l.offset.is_none() && !l.also.is_empty()) else {
         return plain(first);
     };
-    let entries: Vec<&Media> = link.media_ids().map_while(|id| cache.media.get(&id)).collect();
+    let entries: Vec<&Arc<Media>> = link.media_ids().map_while(|id| cache.media.get(&id)).collect();
     let mut out = Vec::new();
     let mut before = 0u32;
     for (i, media) in entries.iter().enumerate() {
@@ -1312,7 +1312,7 @@ pub fn build_shelf(scans: &[FolderScan], cache: &Cache, user: &UserData, now: i6
     /// A show in the order its first folder comes: ready, or a group of folders still filling.
     enum Slot<'a> {
         Ready(Box<Show>),
-        Group(&'a Media, Vec<Source<'a>>),
+        Group(&'a Arc<Media>, Vec<Source<'a>>),
     }
     let mut slots: Vec<Slot> = Vec::new();
     let mut place: HashMap<i32, usize> = HashMap::new();
@@ -1361,12 +1361,14 @@ pub fn build_shelf(scans: &[FolderScan], cache: &Cache, user: &UserData, now: i6
 
 fn make_show(
     key: ShowKey,
-    media: Option<&Media>,
+    media: Option<&Arc<Media>>,
     sources: &[Source],
     entry: Option<&ListEntry>,
     user: &UserData,
     lang: crate::model::TitleLanguage,
 ) -> Show {
+    let shared = media;
+    let media = media.map(Arc::as_ref);
     let (progress, progress_source) = merge_progress(&key, entry, user);
     // Each folder has its own offset: arcs of one series may count on from each other or restart.
     let offsets: Vec<i32> = sources
@@ -1464,7 +1466,7 @@ fn make_show(
     Show {
         key,
         title,
-        media: media.cloned(),
+        media: shared.cloned(),
         last_file_at: folder.iter().chain(&more_folders).map(|f| f.modified).max().unwrap_or(0),
         category: folder.as_ref().map(|f| f.category.clone()).unwrap_or_default(),
         folder,
@@ -1543,7 +1545,7 @@ mod tests {
     fn cache_with(media: Vec<Media>, list: Vec<ListEntry>) -> Cache {
         let mut cache = Cache::default();
         for m in media {
-            cache.media.insert(m.id, m);
+            cache.media.insert(m.id, m.into());
         }
         cache.list = list;
         cache
@@ -1567,7 +1569,7 @@ mod tests {
         for (query, found) in answers {
             cache.searches.insert((*query).into(), found.iter().map(|m| m.id).collect());
             for m in found {
-                cache.media.insert(m.id, m.clone());
+                cache.media.insert(m.id, m.clone().into());
             }
         }
         let mut user = UserData::default();
@@ -1718,7 +1720,7 @@ mod tests {
         let (mut cache, mut user) = searched(vec![media(1, "Jigokuraku", None)], &[("jigokuraku hells paradise", vec![])]);
         assert_eq!(searches_wanted(&[f.clone()], &cache, &user), ["jigokuraku"]);
         cache.searches.insert("jigokuraku".into(), vec![1, 30]);
-        cache.media.insert(30, season_two);
+        cache.media.insert(30, season_two.into());
         assert!(searches_wanted(&[f.clone()], &cache, &user).is_empty(), "settled: no third query");
         match_locally(&[f.clone()], &cache, &mut user);
         match_by_search(&[f.clone()], &cache, &mut user);
@@ -2085,7 +2087,7 @@ mod tests {
     #[test]
     fn an_unnumbered_file_of_a_series_stays_an_extra() {
         let (f, mut cache, user) = heron_setup("TV");
-        cache.media.get_mut(&9).unwrap().episodes = Some(12);
+        Arc::make_mut(cache.media.get_mut(&9).unwrap()).episodes = Some(12);
         let show = &build_shelf(&[f], &cache, &user, 1).shows[0];
         assert!(show.episodes.iter().all(|e| e.files.is_empty()));
         assert_eq!(show.extras.len(), 1);
@@ -2259,9 +2261,9 @@ mod tests {
         let (f, cache, user) = simple_show_setup();
         let stray = folder("Mystery", &[("Mystery - 01.mkv", 5)]);
         let mut cache = cache;
-        cache.media.insert(9, media(9, "Waiting Show", None));
+        cache.media.insert(9, media(9, "Waiting Show", None).into());
         cache.list.push(entry(9, ListStatus::Current, 4, 10));
-        cache.media.insert(8, media(8, "Planned Show", None));
+        cache.media.insert(8, media(8, "Planned Show", None).into());
         cache.list.push(entry(8, ListStatus::Planning, 0, 10));
 
         let shelf = build_shelf(&[f, stray.clone()], &cache, &user, 0);
@@ -2716,7 +2718,7 @@ mod tests {
                 entry(5, ListStatus::Completed, 12, 1),
             ],
         );
-        cache.media.get_mut(&5).unwrap().episodes = Some(12);
+        Arc::make_mut(cache.media.get_mut(&5).unwrap()).episodes = Some(12);
         let f5 = mk("Echo done", vec![ep(1, 10)]);
         let mut user = UserData::default();
         for (f, id) in [(&f1, 1), (&f2, 2), (&f3, 3), (&f5, 5)] {
@@ -2777,11 +2779,11 @@ mod tests {
             user.links.insert(link_key(&f.path), FolderLink { media_id: Some(m.id), ..Default::default() });
             scans.push(f);
             cache.list.push(e);
-            cache.media.insert(m.id, m);
+            cache.media.insert(m.id, m.into());
         }
         for (m, e) in listed_only {
             cache.list.push(e);
-            cache.media.insert(m.id, m);
+            cache.media.insert(m.id, m.into());
         }
         build_shelf(&scans, &cache, &user, 0)
     }
@@ -2963,7 +2965,7 @@ mod tests {
                     .list
                     .iter()
                     .filter_map(|e| cache.media.get(&e.media_id))
-                    .map(|m| (score_media(&names, m), m))
+                    .map(|m| (score_media(&names, m), &**m))
                     .collect();
                 near.sort_by(|a, b| b.0.total_cmp(&a.0));
                 for (score, m) in near.iter().take(3) {
@@ -3007,7 +3009,7 @@ mod tests {
             m.episodes = Some(num("episodes") as u32).filter(|n| *n > 0);
             // goanime keeps the next episode and its air time; a finished show has neither.
             m.next_airing = (next > 0 && at > 0).then_some((next, at));
-            cache.media.insert(id, m);
+            cache.media.insert(id, m.into());
             cache.list.push(ListEntry {
                 media_id: id,
                 // goanime says WATCHING where AniList says CURRENT.

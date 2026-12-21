@@ -53,7 +53,7 @@ fn folder(name: &str, files: &[&str]) -> FolderScan {
 fn cache_of(list: &[Media]) -> Cache {
     let mut cache = Cache::default();
     for m in list {
-        cache.media.insert(m.id, m.clone());
+        cache.media.insert(m.id, m.clone().into());
         cache.list.push(ListEntry { media_id: m.id, status: ListStatus::Current, progress: 0, updated_at: 0 });
     }
     cache

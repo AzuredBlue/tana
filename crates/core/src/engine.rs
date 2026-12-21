@@ -697,7 +697,7 @@ impl Engine {
                 if let Some(hues) = read
                     && let Some(media) = self.cache.media.get_mut(&media_id)
                 {
-                    let palette = &mut media.palette;
+                    let palette = &mut Arc::make_mut(media).palette;
                     match kind {
                         ImageKind::Poster => (palette.poster, palette.poster_read) = (hues, true),
                         ImageKind::Banner => (palette.banner, palette.banner_read) = (hues, true),
@@ -1287,7 +1287,7 @@ impl Engine {
             if let Some(old) = self.cache.media.get(&m.id) {
                 m.palette = old.palette;
             }
-            self.cache.media.insert(m.id, m);
+            self.cache.media.insert(m.id, Arc::new(m));
         }
         self.mark_cache();
         self.shelf_dirty = true;
@@ -1297,7 +1297,7 @@ impl Engine {
 
     fn cached_search(&self, key: &str) -> Option<Vec<Media>> {
         let ids = self.cache.searches.get(key)?;
-        ids.iter().map(|id| self.cache.media.get(id).cloned()).collect()
+        ids.iter().map(|id| self.cache.media.get(id).map(|m| Media::clone(m))).collect()
     }
 
     fn store_search(&mut self, key: String, found: &[Media]) {
@@ -1377,14 +1377,19 @@ impl Engine {
     /// How the cached poster file compares with the wanted width; `None` when there is no file.
     fn poster_fit(&mut self, id: i32) -> Option<images::PosterFit> {
         let path = self.image_path(id, ImageKind::Poster)?;
+        Some(self.fit_of(id, &path))
+    }
+
+    /// [`Self::poster_fit`] of a poster file known to exist.
+    fn fit_of(&mut self, id: i32, path: &Path) -> images::PosterFit {
         if self.poster_ok.contains(&id) {
-            return Some(images::PosterFit::Fine);
+            return images::PosterFit::Fine;
         }
-        let fit = images::poster_fit(&path, self.poster_width);
+        let fit = images::poster_fit(path, self.poster_width);
         if fit == images::PosterFit::Fine {
             self.poster_ok.insert(id);
         }
-        Some(fit)
+        fit
     }
 
     fn want_banner(&mut self, media_id: i32) {
@@ -1410,10 +1415,9 @@ impl Engine {
         for show in &mut shelf.shows {
             if let Some(media) = &show.media {
                 // A poster wider than wanted stays hidden until it is shrunk (never decoded big).
-                show.poster = match self.poster_fit(media.id) {
-                    Some(images::PosterFit::TooBig | images::PosterFit::Reshape) | None => None,
-                    Some(_) => self.image_path(media.id, ImageKind::Poster),
-                };
+                show.poster = self.image_path(media.id, ImageKind::Poster).filter(|path| {
+                    !matches!(self.fit_of(media.id, path), images::PosterFit::TooBig | images::PosterFit::Reshape)
+                });
                 show.banner = self.image_path(media.id, ImageKind::Banner);
             }
         }
@@ -1425,8 +1429,14 @@ impl Engine {
         self.emit(Event::Shelf(Arc::clone(&self.shelf)));
         // Only the id and URLs are needed, and the shelf is shared: no copy of the media.
         let shelf = Arc::clone(&self.shelf);
-        for media in shelf.shows.iter().filter_map(|s| s.media.as_ref()) {
-            self.queue_image(media, ImageKind::Poster);
+        for show in &shelf.shows {
+            let Some(media) = &show.media else { continue };
+            // A poster just seen in place, at the right size and with its colours read needs no
+            // job: skip looking for the file again.
+            let done = show.poster.is_some() && self.poster_ok.contains(&media.id) && media.palette.poster_read;
+            if !done {
+                self.queue_image(media, ImageKind::Poster);
+            }
         }
     }
 
@@ -1811,7 +1821,7 @@ mod tests {
         let mut aired = media(10, "Frieren");
         aired.next_airing = Some((2, now() - 10));
         let mut cache = Cache::default();
-        cache.media.insert(10, aired);
+        cache.media.insert(10, aired.into());
         store::save_cache_to(&dirs.cache_file, &cache).unwrap();
 
         let fake = frieren_fake();

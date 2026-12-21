@@ -386,7 +386,7 @@ mod media_tests {
         assert_eq!(cache.media[&7].accent_seed(), Some([0x11, 0x22, 0x33]));
 
         let mut cache = cache;
-        cache.media.get_mut(&7).unwrap().palette =
+        std::sync::Arc::make_mut(cache.media.get_mut(&7).unwrap()).palette =
             Palette { poster: Some(hues(200)), banner: None, poster_read: true, banner_read: true };
         let back: Cache = serde_json::from_str(&serde_json::to_string(&cache).unwrap()).unwrap();
         assert_eq!(back.media[&7].palette, cache.media[&7].palette);

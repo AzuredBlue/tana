@@ -61,7 +61,7 @@ fn corpus() -> Vec<Media> {
 fn cache_of(list: &[Media]) -> Cache {
     let mut cache = Cache::default();
     for m in list {
-        cache.media.insert(m.id, m.clone());
+        cache.media.insert(m.id, m.clone().into());
         cache.list.push(ListEntry { media_id: m.id, status: ListStatus::Planning, progress: 0, updated_at: 0 });
     }
     cache

@@ -332,7 +332,7 @@ mod tests {
         Show {
             key: ShowKey::Folder(path.into()),
             title: title.into(),
-            media: matched.then(|| Media { id: 1, ..Default::default() }),
+            media: matched.then(|| Media { id: 1, ..Default::default() }.into()),
             folder: Some(FolderScan { path: path.into(), name: title.into(), files: Vec::new(), modified: 0, category: category.into() }),
             list_status: None,
             episodes: Vec::new(),

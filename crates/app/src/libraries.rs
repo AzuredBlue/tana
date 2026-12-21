@@ -209,7 +209,7 @@ mod tests {
         Show {
             key: ShowKey::Folder(format!("{root}/{category}/{name}").into()),
             title: name.into(),
-            media: movie.then(|| Media { format: Some("MOVIE".into()), ..Default::default() }),
+            media: movie.then(|| Media { format: Some("MOVIE".into()), ..Default::default() }.into()),
             folder: Some(FolderScan {
                 path: format!("{root}/{category}/{name}").into(),
                 name: name.into(),
@@ -266,7 +266,7 @@ mod tests {
     fn a_caught_up_show_never_takes_the_continue_slot() {
         let settings = Settings { library_dirs: vec!["/a/Anime".into()], ..Default::default() };
         let mut caught_up = show("/a/Anime", "", "Caught up", false);
-        caught_up.media = Some(Media { next_airing: Some((4, 9_999)), ..Default::default() });
+        caught_up.media = Some(Media { next_airing: Some((4, 9_999)), ..Default::default() }.into());
         (caught_up.progress, caught_up.next_episode, caught_up.unwatched_downloaded, caught_up.last_watched_at) = (3, None, 0, 300);
         let mut older = show("/a/Anime", "", "Older", false);
         (older.progress, older.next_episode, older.last_watched_at) = (1, Some(2), 200);
@@ -291,7 +291,7 @@ mod tests {
         let mut dropped = show("/a/Anime", "", "Dropped", false);
         (dropped.progress, dropped.next_episode, dropped.last_watched_at, dropped.list_status) = (1, Some(2), 500, Some(ListStatus::Dropped));
         let mut waiting_paused = show("/a/Anime", "", "Waiting paused", false);
-        waiting_paused.media = Some(Media { next_airing: Some((4, 9_999)), ..Default::default() });
+        waiting_paused.media = Some(Media { next_airing: Some((4, 9_999)), ..Default::default() }.into());
         (waiting_paused.progress, waiting_paused.next_episode, waiting_paused.last_watched_at, waiting_paused.list_status) =
             (3, None, 100, Some(ListStatus::Paused));
         let mut unstarted = show("/a/Anime", "", "Unstarted", false);
@@ -339,7 +339,7 @@ mod tests {
         };
         let off = |name: &str, at: i64| {
             let mut s = show("/a/Anime", "", name, false);
-            s.media = Some(Media::default());
+            s.media = Some(Default::default());
             s.last_file_at = at;
             s
         };

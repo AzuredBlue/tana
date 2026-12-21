@@ -699,8 +699,8 @@ pub fn media_titles(media: &Media) -> Vec<&str> {
 pub struct TitleKeys {
     pub key: TitleKey,
     /// "Konosuba 3": the sequel number may be the season a folder names.
-    pub numbered: Option<TitleKey>,
-    pub bracketed: Option<TitleKey>,
+    pub numbered: Option<Box<TitleKey>>,
+    pub bracketed: Option<Box<TitleKey>>,
 }
 
 /// A fast non-cryptographic hasher (the rustc "Fx" mix) for the memo: a pass looks titles up
@@ -762,7 +762,9 @@ impl Drop for KeyMemo {
             let mut m = m.borrow_mut();
             m.0 -= 1;
             if m.0 == 0 {
-                m.1 = Memo::default();
+                let mut entries: Vec<(String, Rc<TitleKeys>)> = std::mem::take(&mut m.1).into_iter().collect();
+                entries.sort_by_key(|(_, keys)| Rc::as_ptr(keys));
+                drop(entries);
             }
         });
     }
@@ -772,8 +774,8 @@ impl Drop for KeyMemo {
 pub fn title_keys(title: &str) -> Rc<TitleKeys> {
     let compute = || {
         let key = title_key(title);
-        let numbered = key.trailing_number_as_season();
-        Rc::new(TitleKeys { key, numbered, bracketed: bracketed_title_key(title) })
+        let numbered = key.trailing_number_as_season().map(Box::new);
+        Rc::new(TitleKeys { key, numbered, bracketed: bracketed_title_key(title).map(Box::new) })
     };
     KEY_MEMO.with(|m| {
         if m.borrow().0 == 0 {

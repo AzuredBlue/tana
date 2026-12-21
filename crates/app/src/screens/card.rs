@@ -524,7 +524,7 @@ mod tests {
         Show {
             key: ShowKey::Media(1),
             title: "T".into(),
-            media: Some(Media { id: 1, cover_color: cover.map(String::from), episodes: Some(12), ..Default::default() }),
+            media: Some(Media { id: 1, cover_color: cover.map(String::from), episodes: Some(12), ..Default::default() }.into()),
             folder: None,
             list_status: None,
             episodes: Vec::new(),

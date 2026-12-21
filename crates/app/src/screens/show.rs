@@ -880,7 +880,7 @@ pub fn demo_shelf(base: &Shelf) -> Shelf {
     show.title = "Blue Box Season 2".into();
     show.list_status = Some(tana_core::model::ListStatus::Current);
     {
-        let m = show.media.get_or_insert_with(Default::default);
+        let m = std::sync::Arc::make_mut(show.media.get_or_insert_with(Default::default));
         m.id = 178_680;
         m.title_romaji = "Ao no Hako 2nd Season".into();
         m.format = Some("TV".into());
@@ -921,7 +921,7 @@ mod tests {
         Show {
             key: ShowKey::Media(1),
             title: "Blue Box".into(),
-            media: Some(Media {
+            media: Some(std::sync::Arc::new(Media {
                 id: 1,
                 title_romaji: "Ao no Hako".into(),
                 format: Some("TV".into()),
@@ -930,7 +930,7 @@ mod tests {
                 episodes: Some(12),
                 average_score: Some(82),
                 ..Default::default()
-            }),
+            })),
             folder: Some(FolderScan { path: "/x".into(), name: "x".into(), files: vec![], modified: 0, category: String::new() }),
             list_status: Some(ListStatus::Current),
             episodes: vec![ep(4, 1), ep(5, 1), ep(6, 2), ep(7, 1), ep(8, 0)],
@@ -965,13 +965,13 @@ mod tests {
         let mut s = show();
         let now = 1_000_000_000;
         let day = 86_400;
-        s.media.as_mut().unwrap().next_airing = Some((9, now + 2 * day));
+        std::sync::Arc::make_mut(s.media.as_mut().unwrap()).next_airing = Some((9, now + 2 * day));
         assert_eq!(aired_label(&s, 8, now).as_deref(), Some("Aired 5 days ago"));
         assert_eq!(aired_label(&s, 7, now).as_deref(), Some("Aired 12 days ago"));
         assert_eq!(aired_label(&s, 9, now), None, "the next one has not aired");
-        s.media.as_mut().unwrap().next_airing = Some((9, now + 6 * day));
+        std::sync::Arc::make_mut(s.media.as_mut().unwrap()).next_airing = Some((9, now + 6 * day));
         assert_eq!(aired_label(&s, 8, now).as_deref(), Some("Aired yesterday"));
-        s.media.as_mut().unwrap().next_airing = None;
+        std::sync::Arc::make_mut(s.media.as_mut().unwrap()).next_airing = None;
         assert_eq!(aired_label(&s, 8, now), None);
     }
 

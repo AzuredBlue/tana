@@ -57,7 +57,7 @@ fn folder(name: &str, files: &[&str]) -> FolderScan {
 fn cache(list: &[Media]) -> Cache {
     let mut cache = Cache::default();
     for m in list {
-        cache.media.insert(m.id, m.clone());
+        cache.media.insert(m.id, m.clone().into());
         cache.list.push(ListEntry { media_id: m.id, status: ListStatus::Planning, progress: 0, updated_at: 0 });
     }
     cache
@@ -497,6 +497,6 @@ fn uneven_seasons_use_the_complete_list_before_guessing_a_multiple() {
     user.links.get_mut(&key).unwrap().offset = Some(-38);
     assert_eq!(resolve(&tail, &list, &user), (-38, Some(7)));
     user.links.get_mut(&key).unwrap().offset = None;
-    list.media.get_mut(&902).unwrap().episodes = None;
+    std::sync::Arc::make_mut(list.media.get_mut(&902).unwrap()).episodes = None;
     assert_eq!(resolve(&tail, &list, &user), (-36, Some(9)));
 }

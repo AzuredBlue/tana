@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -266,7 +267,8 @@ pub struct UserData {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Cache {
-    pub media: HashMap<i32, Media>,
+    /// Shared with the shelves that show them; change one through `Arc::make_mut`.
+    pub media: HashMap<i32, Arc<Media>>,
     pub list: Vec<ListEntry>,
     /// Whose list `list` is.
     pub list_user: String,
