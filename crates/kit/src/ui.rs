@@ -1473,6 +1473,7 @@ impl Ui<'_, '_> {
         }
         if out == MenuResult::Open && (scrim.clicked || self.key(Key::Escape, false, false)) {
             out = MenuResult::Dismissed;
+            self.request_redraw();
         }
         out
     }
