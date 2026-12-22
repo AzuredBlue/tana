@@ -608,11 +608,10 @@ impl<'a> Chip<'a> {
             ui.set_cursor(Cursor::Pointer);
         }
         let selected = self.selected && matches!(self.kind, ChipKind::Filter | ChipKind::Input);
-        // filter chips are M3 Expressive toggle shapes: round at rest, a square 12 px when
-        // checked, on `surface-container` or `primary-container`
+        // filter chips sit on `surface-container`, `secondary-container` when checked
         let filter = self.kind == ChipKind::Filter;
         let (bg, outline) = if filter {
-            (if selected { pal.primary_container } else { pal.surface_container }, None)
+            (if selected { pal.secondary_container } else { pal.surface_container }, None)
         } else if selected {
             (pal.secondary_container, None)
         } else if self.elevated {
@@ -620,7 +619,7 @@ impl<'a> Chip<'a> {
         } else {
             (Color::TRANSPARENT, Some(pal.outline_variant))
         };
-        let on_sel = if filter { pal.on_primary_container } else { pal.on_secondary_container };
+        let on_sel = pal.on_secondary_container;
         let label_c = match (self.kind, selected) {
             (_, true) => on_sel,
             (ChipKind::Assist, _) => pal.on_surface,
@@ -628,12 +627,7 @@ impl<'a> Chip<'a> {
         };
         let icon_c = if selected { on_sel } else if self.kind == ChipKind::Input { pal.on_surface_variant } else { pal.primary };
         let off = |c: Color| if self.enabled { c } else { pal.on_surface.fade(state::DISABLED_CONTENT) };
-        let rad = if filter {
-            let want = if resp.held && self.enabled { shape::SMALL } else if selected { shape::MEDIUM } else { r.h / 2.0 };
-            ui.animate(self.id ^ 0x4348_5250, want, Motion::SPATIAL_FAST).max(0.0)
-        } else {
-            shape::SMALL
-        };
+        let rad = shape::SMALL;
         if bg.alpha() > 0 {
             ui.p.fill_rounded_rect(r, rad, if self.enabled { bg } else { pal.on_surface.fade(0.12) });
         }

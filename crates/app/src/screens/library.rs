@@ -6,8 +6,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use tana_core::library::{Shelf, Show};
+use tana_core::parse::parse_file_name;
 use tana_kit::ui::id;
-use tana_kit::{Align, Button, ButtonSize, ButtonVariant, Icon, MenuItem, MenuResult, Rect, Scroll, Ui};
+use tana_kit::{Align, Button, ButtonSize, ButtonVariant, HScroll, Icon, MenuItem, MenuResult, Rect, Scroll, Ui};
 
 use super::card;
 use crate::action::Action;
@@ -57,6 +58,8 @@ impl Sort {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Section {
     pub name: String,
+    /// What the chips and headings call it: `name` without the release noise.
+    pub label: String,
     pub shows: Vec<usize>,
 }
 
@@ -76,6 +79,8 @@ pub struct State {
     menu: bool,
     /// The section a library is narrowed to by its filter chips (absent: "All").
     chip: HashMap<String, String>,
+    /// How far each library's line of chips is scrolled.
+    chip_scroll: HashMap<String, HScroll>,
     cache: Option<Cached>,
     last_filter: String,
 }
@@ -159,14 +164,49 @@ pub fn build_sections(shelf: &Shelf, members: &[usize], roots: &[PathBuf], sort:
     }
     let mut names: Vec<String> = by_name.keys().cloned().collect();
     order_sections(&mut names);
+    let labels = section_labels(&names);
     names
         .into_iter()
-        .map(|name| {
+        .zip(labels)
+        .map(|(name, label)| {
             let mut shows = by_name.remove(&name).unwrap_or_default();
             sort_shows(shelf, &mut shows, sort);
-            Section { name, shows }
+            Section { name, label, shows }
         })
         .collect()
+}
+
+/// The title in the name of the last folder of a section, and its season. The name as it is when
+/// the title is nothing, or all that was left out of it is a number ("Quiet Orbit 100").
+fn readable(name: &str) -> (String, Option<u32>) {
+    let folder = name.rsplit('/').next().unwrap_or(name);
+    let parsed = parse_file_name(folder);
+    let title = parsed.title.trim();
+    let number_only = folder.strip_prefix(title).is_some_and(|rest| rest.trim().chars().all(|c| c.is_ascii_digit()));
+    let title = if title.is_empty() || number_only { folder } else { title };
+    (title.to_string(), parsed.season)
+}
+
+/// A readable label for each section name. Sections that would read the same are told apart by
+/// their season, else keep their full names.
+fn section_labels(names: &[String]) -> Vec<String> {
+    let read: Vec<(String, Option<u32>)> =
+        names.iter().map(|n| if n.is_empty() || n == NOT_MATCHED { (n.clone(), None) } else { readable(n) }).collect();
+    let mut labels: Vec<String> = read.iter().map(|(t, _)| t.clone()).collect();
+    let twice = |labels: &[String], i: usize| labels.iter().filter(|l| l.to_lowercase() == labels[i].to_lowercase()).count() > 1;
+    let shared: Vec<bool> = (0..labels.len()).map(|i| twice(&labels, i)).collect();
+    for (i, (title, season)) in read.iter().enumerate() {
+        if let (true, Some(n)) = (shared[i], season) {
+            labels[i] = format!("{title}, season {n}");
+        }
+    }
+    let shared: Vec<bool> = (0..labels.len()).map(|i| twice(&labels, i)).collect();
+    for (i, name) in names.iter().enumerate() {
+        if shared[i] {
+            labels[i] = name.clone();
+        }
+    }
+    labels
 }
 
 /// Headings are drawn when the library has more than one section, or its one section is named.
@@ -226,32 +266,55 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             st.library.menu = !st.library.menu;
         }
         sort_anchor = Some(sort_r);
-        let right = sort_r.x - 16.0;
 
-        // All and one chip per named section (only when there are several to choose from)
+        // All and one chip per named section (only when there are several to choose from), on
+        // one line that scrolls sideways
         let named: Vec<&Section> = cache.sections.iter().filter(|s| !s.name.is_empty()).collect();
         if named.len() > 1 || (named.len() == 1 && cache.sections.len() > 1) {
             let active = chip.as_deref().filter(|c| named.iter().any(|s| s.name == *c));
-            let mut x = GUTTER;
-            let all = tana_kit::Chip::new(id("chip-all", 0), "All", tana_kit::ChipKind::Filter).selected(active.is_none());
-            let cw = all.width(ui);
-            if all.show(ui, Rect::new(x, y + 4.0, cw, 32.0)).chip.clicked {
-                st.library.chip.remove(&name);
+            let chips: Vec<_> = std::iter::once((id("chip-all", 0), "All", None))
+                .chain(named.iter().enumerate().map(|(i, s)| (id("chip", i as u32), s.label.as_str(), Some(*s))))
+                .map(|(key, label, sec)| {
+                    let selected = active == sec.map(|s| s.name.as_str());
+                    let c = tana_kit::Chip::new(key, label, tana_kit::ChipKind::Filter).selected(selected);
+                    let w = c.width(ui);
+                    (c, w, sec)
+                })
+                .collect();
+            // the view has room around the chips for their focus rings
+            const AIR: f32 = 6.0;
+            let view = Rect::new(GUTTER - AIR, y - 2.0, sort_r.x - 8.0 - (GUTTER - AIR), 44.0);
+            let content = chips.iter().map(|c| c.1 + 8.0).sum::<f32>() - 8.0 + 2.0 * AIR;
+            let strip = st.library.chip_scroll.entry(name.clone()).or_default();
+            let mut picked = None;
+            ui.hscroll(id("chips", 0), view, strip, content, |ui, r| {
+                let mut x = r.x + AIR;
+                for (c, cw, sec) in chips {
+                    let resp = c.show(ui, Rect::new(x, y + 4.0, cw, 32.0)).chip;
+                    if let Some(s) = sec.filter(|s| s.name != s.label) {
+                        ui.tooltip(&resp, &s.name);
+                    }
+                    if resp.clicked {
+                        picked = Some(sec.map(|s| s.name.clone()));
+                    }
+                    x += cw + 8.0;
+                }
+            });
+            // the grid below was still to be drawn from the choice before
+            if picked.is_some() {
+                ui.request_redraw();
             }
-            x += cw + 8.0;
-            for (i, s) in named.iter().enumerate() {
-                let c = tana_kit::Chip::new(id("chip", i as u32), &s.name, tana_kit::ChipKind::Filter).selected(active == Some(s.name.as_str()));
-                let cw = c.width(ui);
-                if x + cw > right && x > GUTTER {
-                    x = GUTTER;
-                    y += 40.0;
+            match picked {
+                Some(Some(section)) => {
+                    st.library.chip.insert(name.clone(), section);
                 }
-                if c.show(ui, Rect::new(x, y + 4.0, cw, 32.0)).chip.clicked {
-                    st.library.chip.insert(name.clone(), s.name.clone());
+                Some(None) => {
+                    st.library.chip.remove(&name);
                 }
-                x += cw + 8.0;
+                None => {}
             }
         } else {
+            let right = sort_r.x - 16.0;
             let b = ui.tx.baseline_in(y, 40.0, &ROW_HEADING.s);
             let tw = ui.tx.draw_ellipsis(ui.p, &name, GUTTER, b, right - GUTTER - 80.0, &ROW_HEADING.s, primary());
             let count = if cache.shown == cache.total { cache.total.to_string() } else { format!("{} of {}", cache.shown, cache.total) };
@@ -286,7 +349,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             }
             if headings && !sec.name.is_empty() {
                 let b = ui.tx.baseline_in(y, ROW_HEADING.lh, &ROW_HEADING.s);
-                let tw = ui.tx.draw_ellipsis(ui.p, &sec.name, GUTTER, b, w - 2.0 * GUTTER - 80.0, &ROW_HEADING.s, primary());
+                let tw = ui.tx.draw_ellipsis(ui.p, &sec.label, GUTTER, b, w - 2.0 * GUTTER - 80.0, &ROW_HEADING.s, primary());
                 ui.tx.draw(ui.p, &sec.shows.len().to_string(), GUTTER + tw + 10.0, b, &ROW_COUNT.s, on_surface_variant());
                 y += ROW_HEADING.lh + 12.0;
             }
@@ -391,6 +454,33 @@ mod tests {
         assert_eq!(s[2].shows, [5, 0], "sorted by title inside a section");
         assert!(show_headings(&s));
         assert!(!show_headings(&s[..1]));
+    }
+
+    #[test]
+    fn section_labels_drop_the_release_noise() {
+        let label = |names: &[&str]| section_labels(&names.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+        let got = label(&[
+            "[Grp] Lantern Series (BD 1080p)",
+            "Paper Moon S01-S02 1080p Dual Audio BDRip 10 bits DD x265-GRP",
+            "Packs/[Grp] Glass Harbor [1080p]",
+            "Fall 2025",
+            "Quiet Orbit 100",
+            "Season 2",
+            "(BD 1080p)",
+            "",
+            NOT_MATCHED,
+        ]);
+        assert_eq!(got, ["Lantern Series", "Paper Moon S01-S02", "Glass Harbor", "Fall 2025", "Quiet Orbit 100", "Season 2", "(BD 1080p)", "", NOT_MATCHED]);
+    }
+
+    #[test]
+    fn sections_that_would_read_the_same_are_told_apart() {
+        let names: Vec<String> = ["[A] Lantern [1080p]", "[B] Lantern [720p]", "One/Extras", "Two/Extras"].map(String::from).into();
+        assert_eq!(section_labels(&names), names);
+        let names: Vec<String> = ["Lantern (Season 2) [1080p]", "Lantern (Season 3) [1080p]"].map(String::from).into();
+        let got = section_labels(&names);
+        assert_ne!(got[0], got[1]);
+        assert!(got.iter().all(|l| l.starts_with("Lantern") && !l.contains('[')), "{got:?}");
     }
 
     #[test]
