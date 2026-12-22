@@ -178,6 +178,7 @@ fn parse_key(name: &str, shift: bool) -> Option<(Key, Option<String>)> {
         "end" => Some(Key::End),
         "pageup" => Some(Key::PageUp),
         "pagedown" => Some(Key::PageDown),
+        "menu" => Some(Key::Menu),
         "space" => return Some((Key::Char(' '), Some(" ".into()))),
         n if n.len() >= 2 && n.starts_with('f') && n[1..].parse::<u8>().is_ok_and(|v| (1..=12).contains(&v)) => {
             Some(Key::F(n[1..].parse().unwrap()))

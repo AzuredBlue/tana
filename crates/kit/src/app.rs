@@ -144,6 +144,8 @@ pub enum Key {
     End,
     PageUp,
     PageDown,
+    /// The context menu key.
+    Menu,
     F(u8),
     Other,
 }
@@ -804,6 +806,7 @@ fn map_key(k: &WKey) -> Key {
             NamedKey::PageUp => Key::PageUp,
             NamedKey::PageDown => Key::PageDown,
             NamedKey::Space => Key::Char(' '),
+            NamedKey::ContextMenu => Key::Menu,
             NamedKey::F1 => Key::F(1),
             NamedKey::F2 => Key::F(2),
             NamedKey::F3 => Key::F(3),

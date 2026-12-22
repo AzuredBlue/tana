@@ -193,6 +193,8 @@ struct Input {
     released: bool,
     press_count: u32,
     click: Option<u32>,
+    /// Where the right button was released this frame.
+    context: Option<Id>,
     wheel: (f32, f32),
     shift: bool,
     keys: Vec<KeyEvent>,
@@ -344,6 +346,11 @@ impl UiState {
                 self.input.click = Some(*count);
                 self.click_id = self.at((*x, *y));
             }
+            Event::MouseUp { button: MouseButton::Right, x, y } => {
+                self.input.mouse = (*x, *y);
+                self.input.context = self.at((*x, *y));
+                self.tip_shown = None;
+            }
             Event::Scroll { dx, dy } => {
                 if self.input.shift {
                     self.input.wheel.0 += dx + dy;
@@ -450,7 +457,7 @@ impl UiState {
         self.reveal = None;
         self.tab_focus();
         let inp = &mut self.input;
-        (inp.pressed, inp.released, inp.click, inp.wheel) = (false, false, None, (0.0, 0.0));
+        (inp.pressed, inp.released, inp.click, inp.context, inp.wheel) = (false, false, None, None, (0.0, 0.0));
         inp.keys.clear();
         inp.ime.clear();
         let mut fx = Effects { cursor: std::mem::replace(&mut self.cursor, Cursor::Default), ..Default::default() };
@@ -500,6 +507,8 @@ pub struct Response {
     pub held: bool,
     pub clicked: bool,
     pub double_clicked: bool,
+    /// The right button was released over the widget.
+    pub context_clicked: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1034,6 +1043,7 @@ impl Ui<'_, '_> {
         resp.hovered = s.hovered == Some(id);
         resp.pressed = s.input.pressed && s.press_id == Some(id);
         resp.held = s.input.down && s.press_id == Some(id);
+        resp.context_clicked = s.input.context == Some(id);
         if let Some(count) = s.input.click {
             resp.clicked = s.press_id == Some(id) && s.click_id == Some(id);
             resp.double_clicked = resp.clicked && count >= 2;
@@ -1256,6 +1266,12 @@ impl Ui<'_, '_> {
     /// Vertical scroll area: wheel, thumb drag, clip and scrollbar. `f(ui, origin_y)` draws the
     /// content from `origin_y` and returns its height.
     pub fn vscroll(&mut self, key: Id, view: Rect, s: &mut Scroll, f: impl FnOnce(&mut Ui, f32) -> f32) {
+        self.vscroll_inset(key, view, 0.0, s, f);
+    }
+
+    /// `vscroll` whose scrollbar starts `top` px below the top of the view (under a rounded
+    /// corner).
+    pub fn vscroll_inset(&mut self, key: Id, view: Rect, top: f32, s: &mut Scroll, f: impl FnOnce(&mut Ui, f32) -> f32) {
         let (mx, my) = self.st.input.mouse;
         if !self.st.wheel_blocked && view.contains(mx, my) {
             let dy = std::mem::take(&mut self.st.input.wheel.1);
@@ -1279,7 +1295,7 @@ impl Ui<'_, '_> {
             self.st.again = true;
         }
         if s.max() > 0.0 {
-            let track = Scroll::track(view);
+            let track = Scroll::track(view.split_top(top).1);
             let resp = self.interact(key, track);
             if resp.pressed {
                 s.mouse_down(mx, my, track);
