@@ -1,6 +1,6 @@
-//! Pieces shared by the sheets and onboarding: section headings, M3 text
-//! fields, selectable list rows, folder rows, the AniList status line, and the app-state glue the
-//! pickers and the settings need.
+//! Pieces shared by the settings page, the sheet and onboarding: section headings, connected
+//! rows, folder rows, the AniList status line, and the app-state glue the pickers and the
+//! settings need.
 
 use std::path::{Path, PathBuf};
 
@@ -9,7 +9,7 @@ use tana_core::model::{PlayerChoice, Settings};
 use crate::clock::now;
 use tana_kit::ui::id;
 use tana_kit::widgets::Id;
-use tana_kit::{Align, Button, ButtonSize, ButtonVariant, Color, FieldAction, FieldOpts, Icon, ListItem, Rect, Response, Trailing, Ui, shape, ty};
+use tana_kit::{Align, Button, ButtonSize, ButtonVariant, Color, FieldAction, FieldOpts, Icon, ListItem, Rect, Response, Ui, shape};
 
 use super::{settings_app, settings_show};
 use crate::action::Action;
@@ -17,11 +17,11 @@ use crate::picker::Target;
 use crate::state::{AppState, Sheet, ToastKind};
 use crate::theme::*;
 
-/// Group heading in a sheet or onboarding: M3 title-small, drawn in `primary`.
-pub const SECTION: Ty = ty::TITLE_SMALL;
 pub const FIELD_H: f32 = 56.0;
-/// One-line connected list row.
-pub const ROW_H: f32 = 64.0;
+/// The least height of a row.
+pub const ROW_H: f32 = 72.0;
+/// Between a row's edge and what is in it.
+pub const PAD: f32 = 16.0;
 /// Between the rows of a connected group.
 pub const ROW_GAP: f32 = shape::CONNECTED_GAP;
 
@@ -185,8 +185,9 @@ pub fn anilist_line(status: &SyncStatus, user_set: bool, listed: usize, now: i64
     if let Some(e) = &status.error {
         return (e.clone(), Tone::Error);
     }
-    if status.last_synced.is_some() {
-        return (format!("Found {listed} {}", if listed == 1 { "show" } else { "shows" }), Tone::Normal);
+    if let Some(at) = status.last_synced {
+        let shows = if listed == 1 { "show" } else { "shows" };
+        return (format!("Found {listed} {shows}, updated {}", ago(at, now)), Tone::Normal);
     }
     ("Checking your list\u{2026}".into(), Tone::Normal)
 }
@@ -199,29 +200,35 @@ pub fn status_line(st: &AppState) -> (String, Tone) {
 
 // ---- layout pieces -------------------------------------------------------------------------
 
-/// A section heading with an optional hint under it; returns the y below both.
-pub fn section(ui: &mut Ui, x: f32, y: f32, w: f32, title: &str, hint: Option<&str>) -> f32 {
-    ui.text(Rect::new(x + 4.0, y, w, SECTION.lh), title, &SECTION.s, primary(), Align::Left);
-    let mut y = y + SECTION.lh;
-    if let Some(h) = hint {
-        let lines = ui.tx.wrap(h, w - 4.0, 3, &HINT.s).len().max(1);
-        ui.text_wrapped(Rect::new(x + 4.0, y + 2.0, w - 4.0, 0.0), 3, HINT.lh, h, &HINT.s, on_surface_variant());
-        y += 2.0 + lines as f32 * HINT.lh;
-    }
-    y + 12.0
+/// A section heading; returns the y of its rows.
+pub fn section(ui: &mut Ui, x: f32, y: f32, w: f32, title: &str) -> f32 {
+    ui.text(Rect::new(x, y, w, ROW_HEADING.lh), title, &ROW_HEADING.s, primary(), Align::Left);
+    y + ROW_HEADING.lh + 12.0
 }
 
-/// One line of quiet text; returns the y below.
-pub fn note(ui: &mut Ui, x: f32, y: f32, w: f32, s: &str, c: Color) -> f32 {
+/// The surface of row `i` of `n` of a connected group.
+pub fn surface_row(ui: &mut Ui, r: Rect, (i, n): (usize, usize), ground: Color) {
+    ui.p.fill_rounded_rect4(r, shape::connected(i, n, shape::LARGE, shape::EXTRA_SMALL), ground);
+}
+
+/// Wrapped body-small text centred on `mid`, at most three lines.
+pub fn hint(ui: &mut Ui, x: f32, mid: f32, w: f32, s: &str, c: Color) {
     let lines = ui.tx.wrap(s, w, 3, &HINT.s).len().max(1);
-    ui.text_wrapped(Rect::new(x, y, w, 0.0), 3, HINT.lh, s, &HINT.s, c);
-    y + lines as f32 * HINT.lh + 8.0
+    ui.text_wrapped(Rect::new(x, mid - lines as f32 * HINT.lh / 2.0, w, 0.0), 3, HINT.lh, s, &HINT.s, c);
 }
 
-/// An exclusive choice: row `i` of `n` in a connected group, checked and tonal when selected.
-/// Returns the click.
-pub fn choice(ui: &mut Ui, key: Id, r: Rect, label: &str, selected: bool, (i, n): (usize, usize)) -> bool {
-    ui.list_item(r, ListItem::new(key, label).selected(selected).trailing(Trailing::Check).connected(i, n)).row.clicked
+/// How high a row holding `s` as its only text is, with `end` px of its width taken by controls.
+pub fn hint_row_h(ui: &mut Ui, w: f32, end: f32, s: &str) -> f32 {
+    let lines = ui.tx.wrap(s, w - 2.0 * PAD - end, 3, &HINT.s).len().max(1);
+    (lines as f32 * HINT.lh + 2.0 * PAD).max(ROW_H)
+}
+
+/// A row that only says something; returns the y below it and its gap.
+pub fn hint_row(ui: &mut Ui, x: f32, y: f32, w: f32, at: (usize, usize), ground: Color, s: &str) -> f32 {
+    let h = hint_row_h(ui, w, 0.0, s);
+    surface_row(ui, Rect::new(x, y, w, h), at, ground);
+    hint(ui, x + PAD, y + h / 2.0, w - 2.0 * PAD, s, on_surface_variant());
+    y + h + ROW_GAP
 }
 
 /// A folder in a connected list (leading folder icon, path, trailing remove button). A missing
@@ -236,64 +243,107 @@ pub fn folder_row(ui: &mut Ui, n: u32, count: usize, r: Rect, path: &Path, missi
     ui.list_item(r, it).action.clicked
 }
 
-pub fn folder_row_h(missing: bool) -> f32 {
-    if missing { 72.0 } else { ROW_H }
+/// The library folders as rows, then a row that says what they are and adds another. Returns
+/// the y below.
+#[allow(clippy::too_many_arguments)]
+pub fn folder_rows(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, x: f32, mut y: f32, w: f32, add: Id, escape: Option<Action>) -> f32 {
+    let dirs = &st.settings.library_dirs;
+    let manual = st.picker.manual == Some(Target::Library);
+    let count = dirs.len() + 1 + usize::from(manual);
+    let mut remove = None;
+    for (i, dir) in dirs.iter().enumerate() {
+        let missing = st.shelf.missing_dirs.contains(dir);
+        if folder_row(ui, i as u32, count, Rect::new(x, y, w, ROW_H), dir, missing) {
+            remove = Some(i);
+        }
+        y += ROW_H + ROW_GAP;
+    }
+    if let Some(i) = remove {
+        let mut s = st.settings.clone();
+        s.library_dirs.remove(i);
+        out.push(Action::SetSettings(Box::new(s)));
+    }
+    let (label, enabled) = pick_label(st, &Target::Library, "Add folder");
+    let bw = button_width(ui, label, Some(Icon::Plus));
+    let text = "Subfolders such as Seasonal or Movies become libraries.";
+    let h = hint_row_h(ui, w, bw + PAD, text);
+    let at = st.settings.library_dirs.len();
+    surface_row(ui, Rect::new(x, y, w, h), (at, count), surface_container());
+    hint(ui, x + PAD, y + h / 2.0, w - 3.0 * PAD - bw, text, on_surface_variant());
+    if button_right(ui, add, label, Some(Icon::Plus), ButtonVariant::Tonal, enabled, x + w - PAD, y + (h - 40.0) / 2.0).clicked {
+        out.push(Action::Pick(Target::Library));
+    }
+    y += h + ROW_GAP;
+    if manual {
+        y = manual_row(ui, st, out, &Target::Library, x, y, w, (at + 1, count), surface_container(), escape);
+    }
+    y
+}
+
+fn button_of(key: Id, label: &str, icon: Option<Icon>, variant: ButtonVariant) -> Button<'_> {
+    let b = Button::new(key, label).variant(variant).size(ButtonSize::S);
+    match icon {
+        Some(i) => b.icon(i),
+        None => b,
+    }
+}
+
+pub fn button_width(ui: &mut Ui, label: &str, icon: Option<Icon>) -> f32 {
+    button_of(id("measure", 0), label, icon, ButtonVariant::Filled).width(ui)
 }
 
 /// A button of the given M3 variant at `(x, y)`, size S; returns the response and the x after it.
 #[allow(clippy::too_many_arguments)]
 pub fn button(ui: &mut Ui, key: Id, label: &str, icon: Option<Icon>, variant: ButtonVariant, enabled: bool, x: f32, y: f32) -> (Response, f32) {
-    let mut b = Button::new(key, label).variant(variant).size(ButtonSize::S).enabled(enabled);
-    if let Some(i) = icon {
-        b = b.icon(i);
-    }
-    let w = b.width(ui);
-    (b.show(ui, Rect::new(x, y, w, 40.0)), x + w + 8.0)
+    let w = button_width(ui, label, icon);
+    (button_of(key, label, icon, variant).enabled(enabled).show(ui, Rect::new(x, y, w, 40.0)), x + w + 8.0)
 }
 
-/// The x at which a filled button labelled `label` ends at `right`.
-pub fn right_aligned(ui: &mut Ui, label: &str, right: f32) -> f32 {
-    right - Button::new(id("measure", 0), label).variant(ButtonVariant::Filled).size(ButtonSize::S).width(ui)
-}
-
-/// The "Add folder…" style button for a picker target; waits while its dialog is open.
+/// `button` ending at `right`.
 #[allow(clippy::too_many_arguments)]
-pub fn pick_button(ui: &mut Ui, st: &AppState, out: &mut Vec<Action>, key: Id, label: &str, icon: Icon, target: Target, variant: ButtonVariant, x: f32, y: f32) -> f32 {
-    let busy = st.picker.busy.is_some();
-    let shown = if st.picker.busy.as_ref() == Some(&target) { "Waiting for the dialog\u{2026}" } else { label };
-    let (r, nx) = button(ui, key, shown, Some(icon), variant, !busy, x, y);
-    if r.clicked {
-        out.push(Action::Pick(target));
-    }
-    nx
+pub fn button_right(ui: &mut Ui, key: Id, label: &str, icon: Option<Icon>, variant: ButtonVariant, enabled: bool, right: f32, y: f32) -> Response {
+    let w = button_width(ui, label, icon);
+    button(ui, key, label, icon, variant, enabled, right - w, y).0
 }
 
-/// With no dialog tool on the system: a field to type the path into. Draws nothing otherwise;
-/// returns the y below it. `escape` is what Escape in the field asks for.
+/// What the button that opens the dialog for `target` says, and whether it can be pressed: it
+/// waits while a dialog is open.
+pub fn pick_label<'a>(st: &AppState, target: &Target, label: &'a str) -> (&'a str, bool) {
+    let label = if st.picker.busy.as_ref() == Some(target) { "Waiting for the dialog\u{2026}" } else { label };
+    (label, st.picker.busy.is_none())
+}
+
+/// With no dialog tool on the system: a row with a field to type the path into. Draws nothing
+/// otherwise; returns the y below it. `escape` is what Escape in the field asks for.
 #[allow(clippy::too_many_arguments)]
-pub fn manual_path(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, target: &Target, x: f32, y: f32, w: f32, mut escape: Option<Action>) -> f32 {
+pub fn manual_row(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, target: &Target, x: f32, y: f32, w: f32, at: (usize, usize), ground: Color, mut escape: Option<Action>) -> f32 {
     if st.picker.manual.as_ref() != Some(target) {
         return y;
     }
-    let y = note(ui, x, y, w, "No file dialog found on this system. Type the path instead.", on_surface_variant()) + 16.0;
-    let fid = id("manual-path", 0);
-    let add = Button::new(id("manual-add", 0), "Add").variant(ButtonVariant::Filled).size(ButtonSize::M);
-    let aw = add.width(ui);
-    let fr = Rect::new(x, y, w - aw - 8.0, FIELD_H);
+    let note = "No file dialog found on this system. Type the path instead.";
+    let (ix, iw) = (x + PAD, w - 2.0 * PAD);
+    let lines = ui.tx.wrap(note, iw, 3, &HINT.s).len().max(1);
+    let nh = lines as f32 * HINT.lh;
+    let h = PAD + nh + 8.0 + FIELD_H + PAD;
+    surface_row(ui, Rect::new(x, y, w, h), at, ground);
+    ui.text_wrapped(Rect::new(ix, y + PAD, iw, 0.0), 3, HINT.lh, note, &HINT.s, on_surface_variant());
+    let fy = y + PAD + nh + 8.0;
+    let aw = button_width(ui, "Add", None);
+    let fr = Rect::new(ix, fy, iw - aw - 8.0, FIELD_H);
     let mut submit = false;
     let opts = FieldOpts::new(if target.is_folder() { "Folder path" } else { "Program path" });
-    match ui.text_field_m3(fid, fr, st.picker.manual_field(), &opts) {
+    match ui.text_field_m3(id("manual-path", 0), fr, st.picker.manual_field(), &opts) {
         FieldAction::Submit => submit = true,
         FieldAction::Escape => out.extend(escape.take()),
         _ => {}
     }
-    if add.show(ui, Rect::new(fr.right() + 8.0, y, aw, FIELD_H)).clicked {
+    if button(ui, id("manual-add", 0), "Add", None, ButtonVariant::Filled, true, fr.right() + 8.0, fy + 8.0).0.clicked {
         submit = true;
     }
     if submit && let Some(p) = crate::picker::clean_typed(st.picker.manual_field().text()) {
         out.push(Action::Chosen(target.clone(), p));
     }
-    y + FIELD_H + 12.0
+    y + h + ROW_GAP
 }
 
 #[cfg(test)]
@@ -339,7 +389,7 @@ mod tests {
         s.retry_at = None;
         assert_eq!(anilist_line(&s, true, 0, 1000), ("boom".to_string(), Tone::Error));
         s = SyncStatus { last_synced: Some(5), ..Default::default() };
-        assert_eq!(anilist_line(&s, true, 142, 1000).0, "Found 142 shows");
-        assert_eq!(anilist_line(&s, true, 1, 1000).0, "Found 1 show");
+        assert_eq!(anilist_line(&s, true, 142, 1000).0, "Found 142 shows, updated 16 min ago");
+        assert_eq!(anilist_line(&s, true, 1, 30).0, "Found 1 show, updated just now");
     }
 }

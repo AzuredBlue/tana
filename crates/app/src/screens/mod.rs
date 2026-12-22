@@ -183,12 +183,12 @@ fn toasts(ui: &mut Ui, st: &AppState) {
     }
 }
 
-/// A modal side sheet over the content area (400 wide, M3 side sheet), with its title and close
+/// A modal side sheet over the content area (420 wide, M3 side sheet), with its title and close
 /// button. Returns the body rectangle under the header. Clicking the scrim or the close button
 /// closes it.
 pub fn sheet_frame(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, title: &str) -> Rect {
     let open = st.sheet.is_some();
-    let f = ui.side_sheet_state(0, st.content, 400.0, title, open);
+    let f = ui.side_sheet_state(0, st.content, 420.0, title, open);
     if f.close {
         out.push(Action::CloseSheet);
     }

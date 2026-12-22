@@ -4,11 +4,10 @@
 use tana_core::engine::{Command, SyncStatus};
 use tana_core::model::Settings;
 use tana_kit::ui::id;
-use tana_kit::{Align, ButtonVariant, FieldAction, FieldOpts, Icon, Rect, TextField, Ui};
+use tana_kit::{Align, ButtonVariant, FieldAction, FieldOpts, Rect, TextField, Ui, ty};
 
 use super::forms::{self, FIELD_H};
 use crate::action::Action;
-use crate::picker::Target;
 use crate::state::{AppState, Route};
 use crate::theme::*;
 
@@ -74,10 +73,11 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     }
     y += 26.0;
     let title = if step == 0 { "Where is your anime?" } else { "Your AniList username" };
-    ui.text(Rect::new(x, y, w, PAGE_TITLE.lh), title, &PAGE_TITLE.s, on_surface(), Align::Left);
-    y += PAGE_TITLE.lh + 12.0;
+    let heading = ty::HEADLINE_MEDIUM;
+    ui.text(Rect::new(x, y, w, heading.lh), title, &heading.s, on_surface(), Align::Left);
+    y += heading.lh + 12.0;
     let copy = if step == 0 {
-        "Add every folder that holds shows. Subfolders such as Seasonal or Movies become libraries by themselves."
+        "Add every folder that holds shows."
     } else {
         "tana matches your downloads with your AniList list, so it needs very few AniList requests. There is no login, and nothing is written to your account."
     };
@@ -85,83 +85,55 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     y += lines as f32 * BODY.lh + 24.0;
 
     if step == 0 {
-        let dirs = st.settings.library_dirs.clone();
-        if dirs.is_empty() {
-            let r = Rect::new(x, y, w, 96.0);
-            ui.p.fill_rounded_rect(r, 20.0, surface_container());
-            ui.text(r, "No folders yet", &BODY.s, on_surface_variant(), Align::Center);
-            y += 96.0 + 16.0;
-        }
-        let mut remove = None;
-        for (i, d) in dirs.iter().enumerate() {
-            let missing = st.shelf.missing_dirs.contains(d);
-            let h = forms::folder_row_h(missing);
-            if forms::folder_row(ui, i as u32, dirs.len(), Rect::new(x, y, w, h), d, missing) {
-                remove = Some(i);
-            }
-            y += h + forms::ROW_GAP;
-        }
-        if let Some(i) = remove {
-            let mut s = st.settings.clone();
-            s.library_dirs.remove(i);
-            out.push(Action::SetSettings(Box::new(s)));
-        }
-        if !dirs.is_empty() {
-            y += 12.0;
-        }
-        let nx = forms::pick_button(ui, st, out, id("ob-add", 0), "Add folder\u{2026}", Icon::Plus, Target::Library, ButtonVariant::Tonal, x, y);
-        let _ = nx;
-        let cx = forms::right_aligned(ui, "Continue", x + w);
-        let (cont, _) = forms::button(ui, id("ob-continue", 0), "Continue", None, ButtonVariant::Filled, !dirs.is_empty(), cx, y);
-        if cont.clicked {
+        y = forms::folder_rows(ui, st, out, x, y, w, id("ob-add", 0), None) + 22.0;
+        let can = !st.settings.library_dirs.is_empty();
+        if forms::button_right(ui, id("ob-continue", 0), "Continue", None, ButtonVariant::Filled, can, x + w, y).clicked {
             st.onboarding.step = 1;
         }
-        y += 40.0 + 16.0;
-        forms::manual_path(ui, st, out, &Target::Library, x, y, w, None);
     } else {
-        y += 12.0;
         let saved = st.settings.anilist_user.clone();
         let typed = field.text().trim().to_string();
         let checking = st.onboarding.waiting.is_some();
         let (status, tone) = forms::status_line(st);
         let shown_for_this_name = !saved.is_empty() && saved == typed;
-        let error = (shown_for_this_name && tone == forms::Tone::Error).then_some(status.as_str());
+        let failed = shown_for_this_name && tone == forms::Tone::Error;
         let mut finish = false;
         // arriving at this step puts the caret in the field
         if !st.onboarding.user_focused {
             st.onboarding.user_focused = true;
             ui.set_focus(Some(id("ob-user", 0)));
         }
-        let opts = FieldOpts::new("AniList username").error(error);
-        if ui.text_field_m3(id("ob-user", 0), Rect::new(x, y, w, FIELD_H), &mut field, &opts) == FieldAction::Submit {
+        let line = if checking && !failed {
+            "Checking your list\u{2026}"
+        } else if shown_for_this_name {
+            status.as_str()
+        } else {
+            "Checked when you press Enter or Finish."
+        };
+        let (ix, iw) = (x + forms::PAD, w - 2.0 * forms::PAD);
+        let lines = ui.tx.wrap(line, iw - 16.0, 3, &HINT.s).len().max(1);
+        let bar = if checking { 12.0 } else { 0.0 };
+        let h = forms::PAD + FIELD_H + bar + 4.0 + lines as f32 * HINT.lh + forms::PAD;
+        forms::surface_row(ui, Rect::new(x, y, w, h), (0, 1), surface_container());
+        let fr = Rect::new(ix, y + forms::PAD, iw, FIELD_H);
+        let opts = FieldOpts::new("AniList username").error(failed.then_some(""));
+        if ui.text_field_m3(id("ob-user", 0), fr, &mut field, &opts) == FieldAction::Submit {
             finish = true;
         }
-        y += FIELD_H + if error.is_some() { 26.0 } else { 8.0 };
         if checking {
             // the check is under way: an indeterminate bar under the field
-            ui.linear_progress(x, y - 4.0, w, None, false);
-            y += 8.0;
+            ui.linear_progress(ix, fr.bottom() + 4.0, iw, None, false);
         }
-        if error.is_none() {
-            let line = if checking {
-                "Checking your list\u{2026}".to_string()
-            } else if shown_for_this_name {
-                status
-            } else {
-                "Checked when you press Enter or Finish.".to_string()
-            };
-            let col = if shown_for_this_name && !checking { tone.color() } else { on_surface_variant() };
-            y = forms::note(ui, x + 16.0, y, w - 16.0, &line, col);
-        }
-        y += 16.0;
+        let col = if shown_for_this_name && !checking { tone.color() } else { on_surface_variant() };
+        ui.text_wrapped(Rect::new(ix + 16.0, fr.bottom() + 4.0 + bar, iw - 16.0, 0.0), 3, HINT.lh, line, &HINT.s, col);
+        y += h + 24.0;
         let (back, _) = forms::button(ui, id("ob-back", 0), "Back", None, ButtonVariant::Text, !checking, x, y);
         if back.clicked {
             st.onboarding.step = 0;
             st.onboarding.user_focused = false;
         }
         let can = !typed.is_empty() && !checking;
-        let fx = forms::right_aligned(ui, "Finish", x + w);
-        let (fin, _) = forms::button(ui, id("ob-finish", 0), "Finish", None, ButtonVariant::Filled, can, fx, y);
+        let fin = forms::button_right(ui, id("ob-finish", 0), "Finish", None, ButtonVariant::Filled, can, x + w, y);
         if (fin.clicked || finish) && can {
             if name_checked(&saved, &typed, &st.status) {
                 out.push(Action::Nav(Route::Home));

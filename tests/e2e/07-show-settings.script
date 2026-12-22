@@ -12,10 +12,13 @@ expect sheet show-settings:Dandadan
 expect show Dandadan
 wait 1500
 shot $SHOTS/show-settings.png
-# progress +1 (the stepper in the Progress section)
-click 1008 676
+# progress +1 (the stepper in the Progress section, at the bottom of the sheet)
+move 1000 500
+wheelpx 3000
+wait 500
+tap ss-progress 2
 wait_for progress:Dandadan 1
-click 1008 676
+tap ss-progress 2
 wait_for progress:Dandadan 2
 # Mark all watched, then Reset progress
 tap ss-all

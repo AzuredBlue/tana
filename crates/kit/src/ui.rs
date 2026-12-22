@@ -1122,14 +1122,14 @@ impl Ui<'_, '_> {
     }
 
     /// `[-] value [+]` at `(x, y)`; returns true when `value` changed.
-    pub fn stepper(&mut self, id: Id, x: f32, y: f32, value: &mut i32, min: i32, max: i32) -> bool {
+    pub fn stepper(&mut self, (minus, plus): (Id, Id), x: f32, y: f32, value: &mut i32, min: i32, max: i32) -> bool {
         let st = ty::LABEL_LARGE.s;
         let (m, v, pl) = (Rect::new(x, y, 32.0, 32.0), Rect::new(x + 32.0, y, 56.0, 32.0), Rect::new(x + 88.0, y, 32.0, 32.0));
         let before = *value;
-        if self.icon_button(id, m, Icon::Minus, false, *value > min).clicked {
+        if self.icon_button(minus, m, Icon::Minus, false, *value > min).clicked {
             *value -= 1;
         }
-        if self.icon_button(id.wrapping_add(1), pl, Icon::Plus, false, *value < max).clicked {
+        if self.icon_button(plus, pl, Icon::Plus, false, *value < max).clicked {
             *value += 1;
         }
         let c = self.pal.on_surface;

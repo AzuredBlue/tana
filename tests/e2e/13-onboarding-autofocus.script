@@ -2,9 +2,9 @@
 # fresh
 engine on
 wait_for route onboarding:0
-click 468 514
+tap ob-add
 wait_for settings Anime
-click 833 466
+tap ob-continue
 wait_for route onboarding:1
 wait 800
 expect focus:ob-user true

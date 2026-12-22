@@ -4,21 +4,21 @@
 engine on
 wait_for route onboarding:0
 shot $SHOTS/onboarding-1.png
-# "Continue" does nothing without a folder
-click 833 514
+# "Continue" does nothing without a folder (disabled, so it has no widget to tap)
+click 833 476
 wait 300
 expect route onboarding:0
 # Add folder: the canned dialog answer is the fixture library
-click 468 514
+tap ob-add
 wait_for settings Anime
 wait 500
 shot $SHOTS/onboarding-folder.png
-click 833 466
+tap ob-continue
 wait_for route onboarding:1
 wait 800
 shot $SHOTS/onboarding-2.png
 # The username field is not focused by itself (a gap: see 13-onboarding-autofocus), click it.
-click 640 456
+tap ob-user
 expect focus:ob-user true
 type some-user
 shot $SHOTS/onboarding-typed.png

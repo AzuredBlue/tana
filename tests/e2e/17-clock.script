@@ -1,4 +1,4 @@
-# "Last synced just now" on the settings page turns into "1 min ago" without any input: one
+# "updated just now" under the username on the settings page turns into "1 min ago" without any input: one
 # coarse clock tick repaints when the text changes, and nothing paints in between.
 engine on
 wait_for provisional false
@@ -13,5 +13,5 @@ wait 30000
 expect_frames 0
 wait 40000
 expect_frames 2
-expect_diff before 360 400 560 400
+expect_diff before 660 180 340 30
 expect_idle

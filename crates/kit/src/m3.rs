@@ -35,13 +35,17 @@ pub struct ListItem<'a> {
     pub action: Option<Icon>,
     pub action_tip: Option<&'a str>,
     pub selected: bool,
-    /// A path: the ellipsis goes in the middle.
+    /// Paths: the ellipsis goes in the middle.
     pub middle_ellipsis: bool,
     /// Position `(i, n)` in a connected group: the item is a `surface-container` row with 16 px
     /// outer and 4 px inner corners (the caller leaves `shape::CONNECTED_GAP` between rows).
     pub connected: Option<(usize, usize)>,
     /// The row itself does nothing when clicked (only its action or the controls on it).
     pub passive: bool,
+    /// The container of a connected row; `surface-container` when `None`.
+    pub ground: Option<Color>,
+    /// Width kept free left of the trailing control, for controls the caller draws there.
+    pub reserve: f32,
 }
 
 impl<'a> ListItem<'a> {
@@ -60,7 +64,17 @@ impl<'a> ListItem<'a> {
             middle_ellipsis: false,
             connected: None,
             passive: false,
+            ground: None,
+            reserve: 0.0,
         }
+    }
+    pub fn ground(mut self, c: Color) -> Self {
+        self.ground = Some(c);
+        self
+    }
+    pub fn reserve(mut self, w: f32) -> Self {
+        self.reserve = w;
+        self
     }
     pub fn passive(mut self) -> Self {
         self.passive = true;
@@ -269,7 +283,7 @@ impl Ui<'_, '_> {
             None => [if it.selected { shape::LARGE } else { shape::MEDIUM }; 4],
         };
         if it.selected || it.connected.is_some() {
-            self.p.fill_rounded_rect4(r, radii, if it.selected { pal.secondary_container } else { pal.surface_container });
+            self.p.fill_rounded_rect4(r, radii, if it.selected { pal.secondary_container } else { it.ground.unwrap_or(pal.surface_container) });
         }
         let ink = if it.selected { pal.on_secondary_container } else { pal.on_surface };
         let ink2 = if it.selected { pal.on_secondary_container } else { pal.on_surface_variant };
@@ -321,13 +335,13 @@ impl Ui<'_, '_> {
                 right -= 68.0;
             }
         }
-        let w = (right - left).max(0.0);
-        let (hs, ss) = (ty::BODY_LARGE.s, ty::BODY_MEDIUM.s);
+        let w = (right - left - it.reserve).max(0.0);
+        let (hs, ss) = (ty::BODY_LARGE.s, ty::BODY_SMALL.s);
         if let Some(sup) = it.supporting {
-            let (hy, sy) = (r.y + (r.h - 44.0) / 2.0, r.y + (r.h - 44.0) / 2.0 + 24.0);
+            let (hy, sy) = (r.y + (r.h - 42.0) / 2.0, r.y + (r.h - 42.0) / 2.0 + 24.0);
             self.list_text(it.headline, left, hy, w, 24.0, &hs, ink, it.middle_ellipsis);
             let sc = it.supporting_color.unwrap_or(ink2);
-            self.text(Rect::new(left, sy, w, 20.0), sup, &ss, sc, Align::Left);
+            self.list_text(sup, left, sy, w, 18.0, &ss, sc, it.middle_ellipsis);
         } else {
             self.list_text(it.headline, left, r.y + (r.h - 24.0) / 2.0, w, 24.0, &hs, ink, it.middle_ellipsis);
         }
