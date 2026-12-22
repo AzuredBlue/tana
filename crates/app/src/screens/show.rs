@@ -126,15 +126,6 @@ fn title_case(s: &str) -> String {
     chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
 
-fn format_label(format: &str) -> String {
-    match format {
-        "TV" | "OVA" | "ONA" => format.into(),
-        "TV_SHORT" => "TV short".into(),
-        "MOVIE" => "Movie".into(),
-        other => title_case(other),
-    }
-}
-
 /// The facts under the titles as `(strong, rest)` pairs; missing ones are left out.
 pub fn facts(show: &Show, now: i64) -> Vec<(String, String)> {
     let mut f = Vec::new();
@@ -147,7 +138,7 @@ pub fn facts(show: &Show, now: i64) -> Vec<(String, String)> {
     }
     if let Some(m) = &show.media {
         if let Some(format) = &m.format {
-            push("", &format_label(format));
+            push("", super::settings_show::format_name(format));
         }
         if let Some(s) = m.average_score {
             push(&format!("{s}%"), " score");

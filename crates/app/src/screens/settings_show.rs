@@ -65,7 +65,8 @@ fn first_raw_number(show: &Show) -> Option<u32> {
     show.episodes.iter().find_map(|e| e.files.first()).and_then(|f| f.parsed.episode)
 }
 
-fn format_name(format: &str) -> &str {
+/// AniList's format in words ("TV", "Movie").
+pub fn format_name(format: &str) -> &str {
     match format {
         "TV_SHORT" => "TV short",
         "MOVIE" => "Movie",

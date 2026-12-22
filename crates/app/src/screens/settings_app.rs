@@ -152,7 +152,7 @@ fn playback_section(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, setti
     y + ROW_H + ROW_GAP
 }
 
-/// The username with what became of it, and what tana reads. Returns the y below.
+/// The username with what became of it. Returns the y below.
 #[allow(clippy::too_many_arguments)]
 fn anilist_section(ui: &mut Ui, st: &AppState, out: &mut Vec<Action>, settings: &Settings, field: &mut TextField, x: f32, y: f32, w: f32) -> f32 {
     let (status, tone) = forms::status_line(st);
@@ -160,7 +160,7 @@ fn anilist_section(ui: &mut Ui, st: &AppState, out: &mut Vec<Action>, settings: 
     let (ix, iw) = (x + forms::PAD, w - 2.0 * forms::PAD);
     let lines = ui.tx.wrap(&status, iw - 16.0, 3, &HINT.s).len().max(1);
     let h = forms::PAD + FIELD_H + 4.0 + lines as f32 * HINT.lh + forms::PAD;
-    forms::surface_row(ui, Rect::new(x, y, w, h), (0, 2), surface_container());
+    forms::surface_row(ui, Rect::new(x, y, w, h), (0, 1), surface_container());
 
     let pending = pending_user_from(field, settings);
     let bw = forms::button_width(ui, "Save", None);
@@ -180,7 +180,7 @@ fn anilist_section(ui: &mut Ui, st: &AppState, out: &mut Vec<Action>, settings: 
         save(out, settings, |s| s.anilist_user = name);
     }
     ui.text_wrapped(Rect::new(ix + 16.0, fr.bottom() + 4.0, iw - 16.0, 0.0), 3, HINT.lh, &status, &HINT.s, tone.color());
-    forms::hint_row(ui, x, y + h + ROW_GAP, w, (1, 2), surface_container(), "tana only reads your public list.")
+    y + h + ROW_GAP
 }
 
 /// Colour, anime names and motion. Returns the y below.

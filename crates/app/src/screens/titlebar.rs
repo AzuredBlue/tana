@@ -45,6 +45,9 @@ fn window_controls(ui: &mut Ui, st: &AppState, out: &mut Vec<Action>, x0: f32) {
     }
 }
 
+/// The wordmark, one tab and the "More" tab stay clear of the trouble text.
+const TROUBLE_MIN_X: f32 = 280.0;
+
 /// Syncing needs no one, so the bar says nothing about it until it fails. Draws the trouble so
 /// that it ends at `right` and returns where it starts.
 fn trouble(ui: &mut Ui, st: &AppState, out: &mut Vec<Action>, right: f32) -> Option<f32> {
@@ -54,6 +57,10 @@ fn trouble(ui: &mut Ui, st: &AppState, out: &mut Vec<Action>, right: f32) -> Opt
     }
     let text = if unknown { "AniList user not found" } else { "Can't reach AniList" };
     let w = ui.measure(text, &HINT.s);
+    // no room beside the tabs: the settings page says it
+    if right - w < TROUBLE_MIN_X {
+        return None;
+    }
     let r = Rect::new(right - w, (BAR_H - 32.0) / 2.0, w, 32.0);
     let resp = if unknown { ui.control(id("sync-trouble", 0), r) } else { ui.interact(id("sync-trouble", 0), r) };
     ui.text(r, text, &HINT.s, error(), Align::Left);
