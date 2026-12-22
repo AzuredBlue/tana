@@ -1,29 +1,47 @@
-# App settings sheet: open from the gear, scroll it, toggle a switch, close it three ways.
+# The settings page: the gear opens and closes it, it scrolls, Escape and Backspace go back to
+# the page it was opened from, a tab leaves it, and a typed username is saved on the way out.
 engine on
 wait_for provisional false
-click 1118 24
-expect sheet settings
-wait 1500
+tap tab 2
+expect_route library:Seasonal
+tap gear
+expect_route settings
+wait 800
 shot $SHOTS/settings-top.png
 expect user fixture-user
-# the sheet scrolls
+move 640 400
 wheelpx 400
 wait 300
 shot $SHOTS/settings-scrolled.png
-# the close button (top right of the sheet) closes it
-click 1248 80
-wait 800
-expect sheet none
-# the scrim closes it
-click 1118 24
-wait 1500
-expect sheet settings
-click 200 400
-wait 800
-expect sheet none
-# Escape closes it
-click 1118 24
-wait 1500
+# the gear again
+tap gear
+wait 300
+expect_route library:Seasonal
+# Escape
+tap gear
+wait 300
 key Escape
-wait 800
-expect sheet none
+wait 300
+expect_route library:Seasonal
+# Backspace
+tap gear
+wait 300
+key Backspace
+wait 300
+expect_route library:Seasonal
+# a name typed and not saved is saved when a tab leaves the page
+tap gear
+wait 300
+move 640 400
+wheelpx -3000
+wait 500
+tap sa-user
+key End
+type -2
+expect user fixture-user
+tap tab 0
+expect_route home
+wait 300
+expect user fixture-user-2
+wait_real 1500
+expect_file $TANA_ROOT/config/user.json fixture-user-2

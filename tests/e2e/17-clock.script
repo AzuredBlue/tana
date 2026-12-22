@@ -1,7 +1,9 @@
-# "Synced just now" turns into "Synced 1 min ago" without any input: one coarse clock tick
-# repaints the bar when the text changes, and nothing paints in between.
+# "Last synced just now" on the settings page turns into "1 min ago" without any input: one
+# coarse clock tick repaints when the text changes, and nothing paints in between.
 engine on
 wait_for provisional false
+tap gear
+move 1270 790
 wait_idle
 wait 10000
 expect_idle
@@ -11,5 +13,5 @@ wait 30000
 expect_frames 0
 wait 40000
 expect_frames 2
-expect_diff before 900 0 200 48
+expect_diff before 360 400 560 400
 expect_idle

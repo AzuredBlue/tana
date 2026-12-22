@@ -29,8 +29,8 @@ wait_idle
 expect_idle
 # a short window makes the show page scroll too
 size 1280x360
-click 307 24
-click 122 262
+tap tab 2
+click 60 170
 wait 800
 move 640 250
 snap showtop

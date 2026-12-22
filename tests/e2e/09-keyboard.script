@@ -1,5 +1,5 @@
 # Keyboard: "/" focuses the filter, typing filters, Escape clears, Backspace goes back
-# only outside fields, Ctrl+, opens the settings, Escape closes them, Alt+Left goes back.
+# only outside fields, Ctrl+, opens the settings, Escape leaves them, Alt+Left goes back.
 engine on
 wait_for provisional false
 key /
@@ -11,7 +11,7 @@ shot $SHOTS/filtered.png
 key Escape
 expect_eq filter
 # Backspace in the filter edits the text, it does not navigate
-click 307 24
+tap tab 2
 expect_route library:Seasonal
 key /
 type ab
@@ -24,24 +24,24 @@ expect_eq filter
 key f ctrl
 expect focus:filter true
 key Escape
-# Ctrl+, opens the settings, Escape closes them
+# Ctrl+, opens the settings page, Escape goes back
 key , ctrl
-expect sheet settings
-wait 1000
+expect_route settings
+wait 300
 key Escape
-wait 800
-expect sheet none
+wait 300
+expect_route library:Seasonal
 # Backspace and Alt+Left leave a show, Escape too
-click 122 262
+click 60 170
 expect_route show:Dandadan
 wait 500
 key Backspace
 expect_route library:Seasonal
-click 122 262
+click 60 170
 wait 500
 key Left alt
 expect_route library:Seasonal
-click 122 262
+click 60 170
 wait 500
 key Escape
 expect_route library:Seasonal

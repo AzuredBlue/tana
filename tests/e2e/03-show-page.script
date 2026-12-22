@@ -1,8 +1,8 @@
 # Open a show from a library card, look at its episodes, and go back.
 engine on
 wait_for provisional false
-click 307 24
-click 122 262
+tap tab 2
+click 60 170
 expect_route show:Dandadan
 expect show Dandadan
 expect_eq progress:Dandadan 0
@@ -10,17 +10,17 @@ expect_eq next:Dandadan 1
 wait 800
 shot $SHOTS/show.png
 # the back button (top left) returns to the library with its tab still selected
-click 52 84
+tap show-back
 expect_route library:Seasonal
 # open it again, leave with the keyboard
-click 122 262
+click 60 170
 expect_route show:Dandadan
 wait 500
 key Escape
 expect_route library:Seasonal
 # a card of the home page opens the same page (the first card is a film: films are playable)
-click 110 24
-click 122 170
+tap tab 0
+click 60 160
 expect show Kimi no Na wa
-click 52 84
+tap show-back
 expect_route home

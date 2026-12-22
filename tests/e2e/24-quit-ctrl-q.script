@@ -1,5 +1,5 @@
-# Ctrl+Q quits, even with a sheet open.
+# Ctrl+Q quits, also from the settings page.
 key , ctrl
-expect sheet settings
+expect_route settings
 key q ctrl
 expect_exit

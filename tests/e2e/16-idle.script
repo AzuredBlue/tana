@@ -1,13 +1,13 @@
 # Idle means idle: after every situation below, ten seconds of virtual time pass with no redraw,
 # wheel step or timer pending, and wait_idle fails when something keeps asking for frames.
-# Offline, so the sync ends in an error ("Sync failed" in the bar).
+# Offline.
 engine on
 wait_for provisional false
 wait_idle
 wait 10000
 expect_idle
 # a card is hovered, then the pointer leaves the card and the window
-move 122 170
+move 114 250
 wait 400
 move 640 60
 wait_idle
@@ -16,46 +16,46 @@ wait_idle
 wait 10000
 expect_idle
 # a library page, a show page
-click 307 24
+tap tab 2
 wait_idle
-move 122 262
+move 114 260
 wait_idle
 wait 10000
 expect_idle
-click 122 262
+click 60 170
 expect_route show:Dandadan
 wait_idle
 wait 10000
 expect_idle
 # show settings sheet open
-click 1173 84
+tap show-settings
 expect sheet show-settings:Dandadan
 wait_idle
 wait 10000
 expect_idle
 key Escape
 wait_idle
-click 52 84
+tap show-back
 wait_idle
-# app settings sheet open, scrolled to the colour swatches, a new seed picked
-click 1118 24
-expect sheet settings
-wait_idle
-wait 10000
-expect_idle
-move 1080 500
-wheelpx 1100
-wait_idle
-click 1032 568
+# the settings page, scrolled to the colour swatches, a new seed picked
+tap gear
+expect_route settings
 wait_idle
 wait 10000
 expect_idle
-click 1128 612
+move 640 400
+wheelpx 3000
+wait_idle
+tap sa-seed 3
 wait_idle
 wait 10000
 expect_idle
-# closed again
-click 1248 80
+tap sa-seed 5
+wait_idle
+wait 10000
+expect_idle
+# left again
+tap gear
 wait_idle
 move 1270 790
 wait_idle

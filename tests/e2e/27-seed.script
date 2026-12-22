@@ -2,25 +2,25 @@
 engine on
 wait_for provisional false
 wait 800
-click 1118 24
+tap gear
 wait 800
-move 1080 400
+move 640 400
 wheelpx 3000
 wait 800
 snap original
-click 1128 568
+tap sa-seed 2
 wait 80
 expect_diff original 0 480 24 48
-click 1224 612
+tap sa-seed 4
 wait 32
-click 1128 568
+tap sa-seed 2
 wait 800
 size 1440x900
 scale 1.5
 wait 500
 key Escape
 wait 800
-expect sheet none
+expect_route home
 expect_pixel 10 500 0C1608
 scale 1
 size 1280x800
@@ -28,11 +28,11 @@ wait_idle
 expect_pixel 10 500 0C1608
 wait_real 1200
 expect_file $TANA_ROOT/config/user.json "theme_seed": 6266442
-click 307 24
+tap tab 2
 wait_idle
 expect_route library:Seasonal
 expect_pixel 10 500 0C1608
-click 122 262
+click 60 170
 wait_idle
 expect_route show:Dandadan
 expect_pixel 10 500 0C1608
