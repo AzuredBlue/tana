@@ -8,11 +8,24 @@
 /// Drops this thread's compiled name patterns and returns freed heap pages to the OS (glibc only).
 pub fn release_unused() {
     crate::pattern::release();
+    nafuda::release_memory();
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: `malloc_trim` takes no pointers and is safe to call from any thread.
     unsafe {
         libc::malloc_trim(0);
     }
+}
+
+/// Runs a burst that reads many names on a thread of its own, and drops the name patterns after it.
+/// glibc keeps small freed blocks for the thread that freed them, which `malloc_trim` leaves alone:
+/// about 0.9 MB after a scan. They go back when the thread ends.
+pub fn in_burst<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    let burst = || {
+        let out = work();
+        nafuda::release_memory();
+        out
+    };
+    std::thread::scope(|s| s.spawn(burst).join()).unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 /// Drops the page-table entries of the executable code (read-only, executable, file-backed

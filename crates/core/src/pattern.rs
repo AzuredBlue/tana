@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use regex_lite::{Captures, Match, Regex, Replacer};
+use regex_lite::{Captures, Regex, Replacer};
 
 /// A pattern to keep in a `static`.
 pub(crate) struct Pattern(&'static str);
@@ -39,10 +39,6 @@ impl Pattern {
         self.get().is_match(s)
     }
 
-    pub fn find<'h>(&self, s: &'h str) -> Option<Match<'h>> {
-        self.get().find(s)
-    }
-
     pub fn captures<'h>(&self, s: &'h str) -> Option<Captures<'h>> {
         self.get().captures(s)
     }
@@ -65,7 +61,7 @@ mod tests {
 
     #[test]
     fn a_released_pattern_works_again() {
-        assert_eq!(WORD.find("12 ab").unwrap().as_str(), "ab");
+        assert_eq!(&WORD.captures("12 ab").unwrap()[0], "ab");
         release();
         COMPILED.with(|c| assert!(c.borrow().is_empty()));
         // A replacement may use another pattern, or even release them all.
