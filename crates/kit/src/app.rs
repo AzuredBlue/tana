@@ -513,10 +513,6 @@ struct State<M: Send + 'static> {
     released: bool,
     /// Frames still to paint into a buffer whose pages were released (see `populate_pages`).
     cold: u8,
-    /// Free the hidden buffer's memory when idle (see `PUNCH_REFILL_MAX`).
-    punch: bool,
-    /// Address of the buffer whose memory was freed and not yet filled again, or 0.
-    punched: usize,
     /// Shortest time between the starts of two frames. See `frame_gap`.
     frame_gap: Duration,
     /// The monitor `frame_gap` was read from, `None` until the window system has said which one
@@ -569,11 +565,6 @@ fn want_frame<M: Send + 'static>(st: &mut State<M>) {
     }
 }
 
-/// Filling a freed buffer again delays the first frame after idle. It takes about 0.1 ms with
-/// huge pages and 1 ms without at 1080p on a fast machine, but several on a slow one: after one
-/// refill longer than this, the run only drops the buffer's page-table entries instead.
-const PUNCH_REFILL_MAX: Duration = Duration::from_micros(1500);
-
 /// A wait for a free buffer longer than this may have queued input events the frame should show.
 const YIELD_AFTER: Duration = Duration::from_millis(1);
 
@@ -583,6 +574,10 @@ const RELEASE_AFTER: Duration = Duration::from_millis(1500);
 /// Largest buffer (bytes) whose pages are released when idle: 1920x1080 is 8.3 MB.
 const RELEASE_MAX_BUF: usize = 9 << 20;
 
+/// Drops this process's view of a frame buffer (its page-table entries), not the shared memory
+/// behind it. That memory must stay: a compositor may import the buffer once and pin its pages
+/// (KWin does, through udmabuf), and after `MADV_REMOVE` it would show the old pages for good
+/// while new frames went to fresh ones.
 #[cfg(target_os = "linux")]
 fn release_pages((ptr, len): (usize, usize)) {
     const PAGE: usize = 4096;
@@ -620,27 +615,8 @@ fn release_pages((ptr, len): (usize, usize)) {
 #[cfg(not(any(target_os = "linux", windows)))]
 fn release_pages(_: (usize, usize)) {}
 
-/// Frees the memory behind a shared buffer whose contents are dead, not only our view of it
-/// (`MADV_REMOVE` punches a hole in the file it maps), so it stops counting against the system.
-/// Where the buffer is not shared memory the call fails and `release_pages` does what it can.
-#[cfg(target_os = "linux")]
-fn free_pages(buf: (usize, usize)) {
-    const PAGE: usize = 4096;
-    let start = (buf.0 + PAGE - 1) & !(PAGE - 1);
-    let end = (buf.0 + buf.1) & !(PAGE - 1);
-    // SAFETY: the range lies inside a frame buffer that is mapped, and whose contents are never
-    // read again before the next frame into it repaints every pixel.
-    if end > start && unsafe { libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_REMOVE) } != 0 {
-        release_pages(buf);
-    }
-}
-#[cfg(not(target_os = "linux"))]
-fn free_pages(buf: (usize, usize)) {
-    release_pages(buf);
-}
-
-/// Asks for huge pages behind `len` bytes at the start of a frame buffer: refilling a freed
-/// 1080p buffer then takes 0.14 ms instead of 0.94 ms. It works for shared memory where
+/// Asks for huge pages behind `len` bytes at the start of a frame buffer: mapping one in
+/// then takes a few faults instead of one per 4 KB. It works for shared memory where
 /// `/sys/kernel/mm/transparent_hugepage/shmem_enabled` allows it, and does nothing elsewhere.
 #[cfg(target_os = "linux")]
 fn advise_huge(ptr: usize, len: usize) {
@@ -670,21 +646,21 @@ fn huge_extent(_: usize, _: bool) -> usize {
 /// Maps back the pages `release_pages` dropped, in one call: `MADV_POPULATE_WRITE` (Linux 5.14)
 /// skips the trap of every first-touch fault, which made the first frame after a release 13 to
 /// 15 ms at 1080p and 1440p. Where the kernel lacks it the call fails and the faults happen as
-/// before. Returns whether the pages are in.
+/// before.
 #[cfg(target_os = "linux")]
-fn populate_pages(buf: &mut [u32]) -> bool {
+fn populate_pages(buf: &mut [u32]) {
     const PAGE: usize = 4096;
     const MADV_POPULATE_WRITE: libc::c_int = 23;
     let (ptr, len) = (buf.as_mut_ptr() as usize, buf.len() * 4);
     let start = (ptr + PAGE - 1) & !(PAGE - 1);
     let end = (ptr + len) & !(PAGE - 1);
-    // SAFETY: the range lies inside `buf`, which is mapped and writable.
-    end <= start || unsafe { libc::madvise(start as *mut libc::c_void, end - start, MADV_POPULATE_WRITE) } == 0
+    if end > start {
+        // SAFETY: the range lies inside `buf`, which is mapped and writable.
+        unsafe { libc::madvise(start as *mut libc::c_void, end - start, MADV_POPULATE_WRITE) };
+    }
 }
 #[cfg(not(target_os = "linux"))]
-fn populate_pages(_: &mut [u32]) -> bool {
-    false
-}
+fn populate_pages(_: &mut [u32]) {}
 
 /// Drops the mapped pages of the executable and its libraries: the code, and the read-only data in
 /// front of it (ELF headers and constants). Neither is ever written, so both come back from the
@@ -908,13 +884,7 @@ impl<A: App> Runner<A> {
         }
         if st.cold > 0 {
             st.cold -= 1;
-            let start = Instant::now();
-            let filled = populate_pages(&mut buf);
-            // Without the call the refill happens unseen, during the paint.
-            let slow = std::mem::take(&mut st.punched) == ptr && start.elapsed() > PUNCH_REFILL_MAX;
-            if slow || !filled {
-                st.punch = false;
-            }
+            populate_pages(&mut buf);
         }
         let paint_start = trace_frames().then(Instant::now);
         {
@@ -1105,9 +1075,6 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
             release_pending: false,
             released: false,
             cold: 0,
-            // Only Wayland has two shared buffers of which one is known to be free.
-            punch: wayland,
-            punched: 0,
             frame_gap: frame_gap(None, wayland),
             monitor: None,
             // No frame yet: the first one is never held back.
@@ -1146,25 +1113,14 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
                     release_code();
                     // Wayland sends nothing when the window moves to a monitor of the same scale.
                     follow_monitor(st);
-                    // Both softbuffer buffers. The first frame after this fills one of them
-                    // again, 0.7 to 1 ms per 8 MB, so only up to 1080p; bigger buffers stay
-                    // resident rather than add a stall.
-                    //
-                    // The one drawn last may still be read by the compositor, so only our view
-                    // of it is dropped. The older one was handed back when that frame replaced
-                    // it, and every frame repaints every pixel: its memory can be freed.
-                    if let Some(shown) = st.prev_buf.filter(|b| b.1 <= RELEASE_MAX_BUF) {
-                        release_pages(shown);
-                        st.cold = 2;
-                    }
-                    if let Some(hidden) = st.other_buf.filter(|b| b.1 <= RELEASE_MAX_BUF) {
-                        if st.punch {
-                            free_pages(hidden);
-                            st.punched = hidden.0;
-                        } else {
-                            release_pages(hidden);
+                    // Both softbuffer buffers: the last one drawn and the one before it. The
+                    // first frame after this maps one of them back in, so only up to 1080p;
+                    // bigger buffers stay resident rather than add a stall.
+                    for b in [st.prev_buf, st.other_buf].into_iter().flatten() {
+                        if b.1 <= RELEASE_MAX_BUF {
+                            release_pages(b);
+                            st.cold = 2;
                         }
-                        st.cold = 2;
                     }
                 }
             }
