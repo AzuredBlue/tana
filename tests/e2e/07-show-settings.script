@@ -5,7 +5,9 @@ tap tab 2
 click 60 170
 expect_route show:Dandadan
 wait 800
-tap show-settings
+# "Show settings" in the "more" menu
+tap cgroup 1397245266
+tap show-menu 3
 expect sheet show-settings:Dandadan
 expect show Dandadan
 wait 1500

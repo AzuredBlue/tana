@@ -9,11 +9,14 @@ expect_eq opened
 # the link button sits right after the title
 tap show-anilist
 expect_eq opened https://anilist.co/anime/178680
-# Tab walks the title bar and the page controls in paint order: the link is the 7th stop
+# Tab walks the title bar, Back, then the page: Play first, the rest of the action group, the link
 key Tab
 key Tab
 key Tab
 key Tab
+key Tab
+key Tab
+expect focus:cgroup:1397245778 true
 key Tab
 key Tab
 key Tab

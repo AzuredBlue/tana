@@ -9,6 +9,17 @@ expect_eq progress:Dandadan 0
 expect_eq next:Dandadan 1
 wait 800
 shot $SHOTS/show.png
+# the folder and the show's settings are in the "more" menu of the action group
+tap cgroup 1397245266
+tap show-menu 2
+expect opened Dandadan
+tap cgroup 1397245266
+tap show-menu 3
+expect sheet show-settings:Dandadan
+key Escape
+wait 800
+expect sheet none
+expect_route show:Dandadan
 # the back button (top left) returns to the library with its tab still selected
 tap show-back
 expect_route library:Seasonal

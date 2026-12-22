@@ -27,8 +27,12 @@ expect_route show:Dandadan
 wait_idle
 wait 10000
 expect_idle
-# show settings sheet open
-tap show-settings
+# the "more" menu open, then the show settings sheet from it
+tap cgroup 1397245266
+wait_idle
+wait 10000
+expect_idle
+tap show-menu 3
 expect sheet show-settings:Dandadan
 wait_idle
 wait 10000
