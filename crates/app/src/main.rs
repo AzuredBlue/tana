@@ -185,6 +185,10 @@ impl App for Tana {
     fn script_query(&mut self, key: &str) -> Option<String> {
         self.query(key)
     }
+
+    fn script_hit(&mut self, id: u32) -> Option<tana_kit::Rect> {
+        self.ui.hit_rect(id)
+    }
 }
 
 impl Tana {

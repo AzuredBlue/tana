@@ -27,7 +27,7 @@ pub use components::{Chip, ChipKind, ChipResponse, DialogResult, DialogSpec, Gro
 pub use hct::{Accents, Variant};
 pub use icons::{Icon, Mask, icon};
 pub use image::{Image, ImageCache, Pixels, Source};
-pub use m3::{FieldKind, FieldOpts, ListItem, ListResponse, Trailing};
+pub use m3::{FieldOpts, ListItem, ListResponse, Trailing};
 pub use paint::{Color, Painter, Rect, resize_cover};
 pub use text::{Text, TextStyle, Weight};
 pub use tokens::{Palette, Ty, shape, state, ty};

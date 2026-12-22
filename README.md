@@ -57,4 +57,5 @@ You can delete the cache folder at any time; tana downloads what it needs again 
 
 ## License
 
-MIT. The bundled Inter fonts are under the SIL Open Font License (`crates/kit/assets/fonts/OFL.txt`).
+MIT. The bundled Google Sans Flex fonts are under the SIL Open Font License (`crates/kit/assets/fonts/OFL.txt`). The icons are
+Material Symbols, under the Apache License 2.0 (`crates/kit/assets/icons/LICENSE.txt`).

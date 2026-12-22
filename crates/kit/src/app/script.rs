@@ -12,6 +12,8 @@
 //! size 1280x800            window size (logical)          scale 1.5       display scale
 //! engine on|off            allow the app to start its engine thread (real scan/link/progress)
 //! move X Y                 click X Y [left|right|back]    dclick X Y
+//! tap NAME [N]             click the middle of the widget `id(NAME, N)` (N defaults to 0)
+//! rtap NAME [N]            the same with the right button
 //! down X Y                press the left button      up X Y      release it (a click if it hardly moved)
 //!                          `move` while pressed drags
 //! wheel LINES              smooth wheel, + scrolls down   wheelpx DY      raw pixel scroll
@@ -513,6 +515,24 @@ impl<A: App> Script<A> {
                 }
                 _ => self.fail(cmd, "usage: click X Y [left|right|back]".into()),
             },
+            "tap" | "rtap" => {
+                let n = match args.get(1) {
+                    Some(a) => a.parse::<u32>().ok(),
+                    None => Some(0),
+                };
+                let (Some(name), Some(n)) = (args.first(), n) else {
+                    self.fail(cmd, "usage: tap NAME [N]".into());
+                    return;
+                };
+                self.settle(3);
+                match self.app.script_hit(crate::ui::id(name, n)) {
+                    Some(r) => {
+                        let button = if cmd == "tap" { MouseButton::Left } else { MouseButton::Right };
+                        self.click(r.x + r.w / 2.0, r.y + r.h / 2.0, button);
+                    }
+                    None => self.fail(cmd, format!("no widget {name} {n} in the frame")),
+                }
+            }
             "down" => match (num(0), num(1)) {
                 (Some(x), Some(y)) => {
                     self.mouse_move(x, y);
@@ -721,7 +741,10 @@ impl<A: App> Script<A> {
                         let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
                         // SAFETY: ts is writable. Count all app threads, excluding sleeps.
                         if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) } == 0 {
-                            eprintln!("[cpu_ns] {}", ts.tv_sec as i64 * 1_000_000_000 + ts.tv_nsec as i64);
+                            // the casts widen on targets with a 32-bit time_t
+                            #[allow(clippy::unnecessary_cast)]
+                            let ns = ts.tv_sec as i64 * 1_000_000_000 + ts.tv_nsec as i64;
+                            eprintln!("[cpu_ns] {ns}");
                         }
                     }
                     eprintln!("[mark] {}", self.frames);

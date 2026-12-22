@@ -231,7 +231,7 @@ fn libraries_section(ui: &mut Ui, st: &AppState, out: &mut Vec<Action>, settings
         let r = Rect::new(x, y, w, LIB_ROW_H);
         let n = lib.count;
         let support = format!("{n} {}{}", if n == 1 { "show" } else { "shows" }, if lib.hidden { ", hidden" } else { "" });
-        ui.list_item(r, ListItem::new(id("sa-lib", i as u32), &lib.name).supporting(&support).connected(i, names.len()));
+        ui.list_item(r, ListItem::new(id("sa-lib", i as u32), &lib.name).supporting(&support).connected(i, names.len()).passive());
         // controls at the right, over the row
         let label = if lib.hidden { "Show" } else { "Hide" };
         let b = Button::new(id("sa-lib-hide", i as u32), label).variant(ButtonVariant::Text).size(ButtonSize::XS);

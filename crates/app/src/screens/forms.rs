@@ -1,4 +1,4 @@
-//! Pieces shared by the sheets and onboarding: section headings, M3 outlined
+//! Pieces shared by the sheets and onboarding: section headings, M3 text
 //! fields, selectable list rows, folder rows, the AniList status line, and the app-state glue the
 //! pickers and the settings need.
 
@@ -9,7 +9,7 @@ use tana_core::model::{PlayerChoice, Settings};
 use crate::clock::now;
 use tana_kit::ui::id;
 use tana_kit::widgets::Id;
-use tana_kit::{Align, Button, ButtonSize, ButtonVariant, Color, FieldAction, FieldKind, FieldOpts, Icon, ListItem, Rect, Response, Trailing, Ui, ty};
+use tana_kit::{Align, Button, ButtonSize, ButtonVariant, Color, FieldAction, FieldOpts, Icon, ListItem, Rect, Response, Trailing, Ui, shape, ty};
 
 use super::{settings_app, settings_show};
 use crate::action::Action;
@@ -23,7 +23,7 @@ pub const FIELD_H: f32 = 56.0;
 /// One-line connected list row.
 pub const ROW_H: f32 = 64.0;
 /// Between the rows of a connected group.
-pub const ROW_GAP: f32 = 4.0;
+pub const ROW_GAP: f32 = shape::CONNECTED_GAP;
 
 // ---- app state glue ------------------------------------------------------------------------
 
@@ -221,7 +221,7 @@ pub fn choice(ui: &mut Ui, key: Id, r: Rect, label: &str, selected: bool, (i, n)
 pub fn folder_row(ui: &mut Ui, n: u32, count: usize, r: Rect, path: &Path, missing: bool) -> bool {
     // `~` for the home folder leaves room for the part that tells folders apart
     let text = super::show::tidy_path(path);
-    let mut it = ListItem::new(id("folder-row", n), &text).leading(Icon::Folder).middle_ellipsis().action(Icon::Close, "Remove folder").connected(n as usize, count);
+    let mut it = ListItem::new(id("folder-row", n), &text).leading(Icon::Folder).middle_ellipsis().action(Icon::Close, "Remove folder").connected(n as usize, count).passive();
     if missing {
         it = it.supporting("Folder not found").supporting_color(tertiary()).leading_color(tertiary());
     }
@@ -273,8 +273,7 @@ pub fn manual_path(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, target
     let aw = add.width(ui);
     let fr = Rect::new(x, y, w - aw - 8.0, FIELD_H);
     let mut submit = false;
-    let ground = if in_sheet { surface_container_low() } else { surface() };
-    let opts = FieldOpts::new(FieldKind::Outlined, if target.is_folder() { "Folder path" } else { "Program path" }).ground(ground);
+    let opts = FieldOpts::new(if target.is_folder() { "Folder path" } else { "Program path" });
     match ui.text_field_m3(fid, fr, st.picker.manual_field(), &opts) {
         FieldAction::Submit => submit = true,
         FieldAction::Escape if in_sheet => out.push(Action::CloseSheet),

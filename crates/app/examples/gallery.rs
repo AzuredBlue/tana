@@ -143,12 +143,12 @@ fn draw(ui: &mut Ui, f: &mut TextField, f2: &mut TextField, f3: &mut TextField, 
     ui.loading_indicator(cx + 230.0, cy + 28.0, true);
     cy += 72.0;
 
-    label(ui, cx, cy, "Text fields: filled, outlined (empty, filled, error)");
+    label(ui, cx, cy, "Text fields (filled, empty, error)");
     cy += 20.0;
-    ui.text_field_m3(id("g-tf", 0), Rect::new(cx, cy, 280.0, 56.0), f, &FieldOpts::new(FieldKind::Filled, "Filled").ground(pal.surface));
-    ui.text_field_m3(id("g-tf", 1), Rect::new(cx + 300.0, cy, 280.0, 56.0), f2, &FieldOpts::new(FieldKind::Outlined, "Outlined").ground(pal.surface));
+    ui.text_field_m3(id("g-tf", 0), Rect::new(cx, cy, 280.0, 56.0), f, &FieldOpts::new("Filled"));
+    ui.text_field_m3(id("g-tf", 1), Rect::new(cx + 300.0, cy, 280.0, 56.0), f2, &FieldOpts::new("Empty"));
     cy += 80.0;
-    ui.text_field_m3(id("g-tf", 2), Rect::new(cx, cy, 280.0, 56.0), f3, &FieldOpts::new(FieldKind::Outlined, "Username").error(Some("No AniList user with that name")).ground(pal.surface).leading(Icon::Search));
+    ui.text_field_m3(id("g-tf", 2), Rect::new(cx, cy, 280.0, 56.0), f3, &FieldOpts::new("Username").error(Some("No AniList user with that name")).leading(Icon::Search));
     cy += 84.0;
 
     label(ui, cx, cy, "List items, menu");

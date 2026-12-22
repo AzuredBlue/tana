@@ -1,5 +1,5 @@
 //! More Material 3 components on top of `Ui`: switch, radio, lists with leading icons and
-//! supporting text, and the filled and outlined text fields with a floating label. Colours come
+//! supporting text, and the filled text field with a floating label. Colours come
 //! from the palette roles. Shapes stay in the square Expressive family: switch tracks and
 //! handles are rounded squares, not pills.
 
@@ -37,9 +37,11 @@ pub struct ListItem<'a> {
     pub selected: bool,
     /// A path: the ellipsis goes in the middle.
     pub middle_ellipsis: bool,
-    /// Position `(i, n)` in a connected group: the item is a `surface-container` row with 20 px
-    /// outer and 5 px inner corners (the caller leaves 4 px between rows).
+    /// Position `(i, n)` in a connected group: the item is a `surface-container` row with 16 px
+    /// outer and 4 px inner corners (the caller leaves `shape::CONNECTED_GAP` between rows).
     pub connected: Option<(usize, usize)>,
+    /// The row itself does nothing when clicked (only its action or the controls on it).
+    pub passive: bool,
 }
 
 impl<'a> ListItem<'a> {
@@ -57,7 +59,12 @@ impl<'a> ListItem<'a> {
             selected: false,
             middle_ellipsis: false,
             connected: None,
+            passive: false,
         }
+    }
+    pub fn passive(mut self) -> Self {
+        self.passive = true;
+        self
     }
     pub fn connected(mut self, i: usize, n: usize) -> Self {
         self.connected = Some((i, n));
@@ -113,29 +120,19 @@ pub struct ListResponse {
     pub action: Response,
 }
 
-/// The two M3 text field containers.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum FieldKind {
-    Filled,
-    Outlined,
-}
-
 /// What a text field shows around its input.
 pub struct FieldOpts<'a> {
-    pub kind: FieldKind,
     /// The floating label (empty: none; the field's placeholder shows instead).
     pub label: &'a str,
     pub error: Option<&'a str>,
     pub supporting: Option<&'a str>,
     pub leading: Option<Icon>,
     pub trailing: Option<Icon>,
-    /// What the field sits on: the outlined field's label notch is painted in it.
-    pub ground: Option<Color>,
 }
 
 impl<'a> FieldOpts<'a> {
-    pub fn new(kind: FieldKind, label: &'a str) -> FieldOpts<'a> {
-        FieldOpts { kind, label, error: None, supporting: None, leading: None, trailing: None, ground: None }
+    pub fn new(label: &'a str) -> FieldOpts<'a> {
+        FieldOpts { label, error: None, supporting: None, leading: None, trailing: None }
     }
     pub fn error(mut self, e: Option<&'a str>) -> Self {
         self.error = e;
@@ -151,10 +148,6 @@ impl<'a> FieldOpts<'a> {
     }
     pub fn trailing(mut self, i: Icon) -> Self {
         self.trailing = Some(i);
-        self
-    }
-    pub fn ground(mut self, c: Color) -> Self {
-        self.ground = Some(c);
         self
     }
 }
@@ -267,13 +260,12 @@ impl Ui<'_, '_> {
     /// One M3 list item filling `r`.
     pub fn list_item(&mut self, r: Rect, it: ListItem) -> ListResponse {
         let pal = self.pal;
-        let row = self.control(it.id, r);
-        let clickable = it.trailing != Trailing::None || !it.selected || it.action.is_none();
-        if row.hovered && clickable {
+        let row = if it.passive { self.interact(it.id, r) } else { self.control(it.id, r) };
+        if row.hovered && !it.passive {
             self.set_cursor(Cursor::Pointer);
         }
         let radii = match it.connected {
-            Some((i, n)) => shape::connected(i, n, shape::LARGE_INCREASED, 5.0),
+            Some((i, n)) => self.connected_radii(it.id, i, n, row.hovered && !it.passive),
             None => [if it.selected { shape::LARGE } else { shape::MEDIUM }; 4],
         };
         if it.selected || it.connected.is_some() {
@@ -281,7 +273,9 @@ impl Ui<'_, '_> {
         }
         let ink = if it.selected { pal.on_secondary_container } else { pal.on_surface };
         let ink2 = if it.selected { pal.on_secondary_container } else { pal.on_surface_variant };
-        self.state_layer4(&row, r, radii, ink);
+        if !it.passive {
+            self.state_layer4(&row, r, radii, ink);
+        }
         self.focus_ring_inset(it.id, r, radii[0]);
 
         let mut left = r.x + 16.0;
@@ -350,13 +344,13 @@ impl Ui<'_, '_> {
         }
     }
 
-    /// An outlined M3 text field 56 px high in `r` with a floating label and error text below
+    /// A filled M3 text field 56 px high in `r` with a floating label and error text below
     /// (the common case of `text_field_m3`).
     pub fn labeled_field(&mut self, id: Id, r: Rect, label: &str, f: &mut TextField, error: Option<&str>) -> FieldAction {
-        self.text_field_m3(id, r, f, &FieldOpts::new(FieldKind::Outlined, label).error(error))
+        self.text_field_m3(id, r, f, &FieldOpts::new(label).error(error))
     }
 
-    /// An M3 text field (filled or outlined) in `r`: the label rests in the field and floats
+    /// An M3 filled text field in `r`: the label rests in the field and floats
     /// up when focused or filled; supporting or error text goes below; icons at 24.
     pub fn text_field_m3(&mut self, id: Id, r: Rect, f: &mut TextField, o: &FieldOpts) -> FieldAction {
         let pal = self.pal;
@@ -367,41 +361,27 @@ impl Ui<'_, '_> {
         let ft = self.animate(id ^ 0x464C_4F54, if floated { 1.0 } else { 0.0 }, Motion::EFFECTS_FAST).clamp(0.0, 1.0);
         let bw = self.animate(id ^ 0x4642_5744, if focused { 2.0 } else { 1.0 }, Motion::EFFECTS_FAST);
         let err = o.error.is_some();
-        let outlined = o.kind == FieldKind::Outlined;
         let rad = shape::EXTRA_SMALL;
         let lead_pad: f32 = if o.leading.is_some() { 48.0 } else { 16.0 };
         let trail_pad: f32 = if o.trailing.is_some() { 48.0 } else { 16.0 };
 
-        // container and outline
-        if outlined {
-            let col = if err {
-                pal.error
-            } else if focused {
-                pal.primary
-            } else if hov {
-                pal.on_surface
-            } else {
-                pal.outline
-            };
-            self.p.stroke_rounded_rect_w(r, rad, bw, col);
-        } else {
-            self.p.fill_rounded_rect4(r, [rad, rad, 0.0, 0.0], pal.surface_container_highest);
-            if hov && !focused {
-                self.p.fill_rounded_rect4(r, [rad, rad, 0.0, 0.0], pal.on_surface.fade(state::HOVER));
-            }
-            let (lc, lw) = if err {
-                (pal.error, bw)
-            } else if focused {
-                (pal.primary, bw)
-            } else {
-                (if hov { pal.on_surface } else { pal.on_surface_variant }, 1.0)
-            };
-            self.p.fill_rect(Rect::new(r.x, r.bottom() - lw, r.w, lw), lc);
+        // container and indicator line
+        self.p.fill_rounded_rect4(r, [rad, rad, 0.0, 0.0], pal.surface_container_highest);
+        if hov && !focused {
+            self.p.fill_rounded_rect4(r, [rad, rad, 0.0, 0.0], pal.on_surface.fade(state::HOVER));
         }
+        let (lc, lw) = if err {
+            (pal.error, bw)
+        } else if focused {
+            (pal.primary, bw)
+        } else {
+            (if hov { pal.on_surface } else { pal.on_surface_variant }, 1.0)
+        };
+        self.p.fill_rect(Rect::new(r.x, r.bottom() - lw, r.w, lw), lc);
 
-        // input: for a filled field with a label the text sits in the lower half
+        // input: with a label the text sits in the lower half
         let labeled = !o.label.is_empty();
-        let ir = if !outlined && labeled { Rect::new(r.x, r.y + 24.0, r.w, 24.0) } else { r };
+        let ir = if labeled { Rect::new(r.x, r.y + 24.0, r.w, 24.0) } else { r };
         let style = FieldStyle {
             text: ty::BODY_LARGE.s,
             color: pal.on_surface,
@@ -415,25 +395,17 @@ impl Ui<'_, '_> {
             pad: lead_pad.max(trail_pad),
         };
         // the whole container is the hit area
-        if !outlined && labeled {
+        if labeled {
             self.interact(id, r);
         }
         let act = self.text_field(id, ir, f, &style);
 
-        // label: BodyLarge resting in the field, BodySmall floated (switched at the halfway point)
+        // label: body-large resting in the field, body-small floated (switched at the halfway point)
         if labeled {
-            let (small, big) = (ty::BODY_SMALL.s, ty::BODY_LARGE.s);
-            let rest_y = r.y + r.h / 2.0;
-            let up_y = if outlined { r.y } else { r.y + 16.0 };
+            let (rest_y, up_y) = (r.y + r.h / 2.0, r.y + 16.0);
             let cy = rest_y + (up_y - rest_y) * ft;
-            let st = if ft > 0.5 { small } else { big };
-            let lh = 20.0;
+            let (st, lh) = if ft > 0.5 { (ty::BODY_SMALL.s, 16.0) } else { (ty::BODY_LARGE.s, 24.0) };
             let lx = r.x + 16.0 + if o.leading.is_some() && ft < 0.5 { 32.0 } else { 0.0 };
-            let lw = self.tx.measure(o.label, &st);
-            if outlined && ft > 0.0 {
-                let g = o.ground.unwrap_or(pal.surface_container_low);
-                self.p.fill_rect(Rect::new(lx - 4.0, r.y - 2.0, (lw + 8.0).min(r.w - 24.0), 4.0 + 2.0 * bw), g.fade(ft.min(1.0)));
-            }
             self.text(Rect::new(lx, cy - lh / 2.0, (r.w - 32.0).max(0.0), lh), o.label, &st, if err { pal.error } else if focused { pal.primary } else { pal.on_surface_variant }, Align::Left);
         }
         if let Some(i) = o.leading {

@@ -11,9 +11,9 @@ pub struct Mask {
     pub data: &'static [u8],
 }
 
-const SIZES: [u32; 5] = [16, 20, 24, 32, 40];
+const SIZES: [u32; 3] = [16, 20, 24];
 
-/// The icon at the nearest of 16, 20, 24, 32, 40 logical px, for scale 1 (below 1.5) or 2.
+/// The icon at the nearest of 16, 20, 24 logical px, for scale 1 (below 1.5) or 2.
 pub fn icon(icon: Icon, size: u32, scale: f32) -> Mask {
     let si = SIZES.iter().enumerate().min_by_key(|(_, s)| s.abs_diff(size)).map(|(i, _)| i).unwrap_or(1);
     let sc = if scale < 1.5 { 0 } else { 1 };

@@ -213,6 +213,10 @@ pub trait App: 'static {
     fn script_query(&mut self, _key: &str) -> Option<String> {
         None
     }
+    /// Script `tap`: the visible box of the widget `id` in the last frame.
+    fn script_hit(&mut self, _id: u32) -> Option<crate::paint::Rect> {
+        None
+    }
 }
 
 // ---- proxy and timers ----------------------------------------------------------------------

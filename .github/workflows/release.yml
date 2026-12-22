@@ -35,7 +35,8 @@ jobs:
         run: |
           mkdir "$DIR" dist
           cp README.md LICENSE "$DIR"
-          cp crates/kit/assets/fonts/OFL.txt "$DIR/Inter-OFL.txt"
+          cp crates/kit/assets/fonts/OFL.txt "$DIR/GoogleSansFlex-OFL.txt"
+          cp crates/kit/assets/icons/LICENSE.txt "$DIR/MaterialSymbols-LICENSE.txt"
           if [[ $RUNNER_OS == Windows ]]; then
             cp target/release/tana.exe "$DIR"
             7z a "dist/$DIR.zip" "$DIR"

@@ -1,7 +1,7 @@
 //! Material 3 Expressive components built on `Ui`: icon buttons, button groups, tabs, search
 //! bar, chips, progress and loading indicators, snackbar, side sheet and dialog. Values come
 //! from the M3 Expressive tokens; colours are palette roles. Controls are round (the Expressive default)
-//! and morph to a square shape when pressed or checked; connected groups and lists use 20 px or
+//! and morph to a square shape when pressed or checked; connected groups and lists use 16 px or
 //! round outer corners and small inner ones.
 
 use crate::app::{Cursor, Key};
@@ -178,7 +178,7 @@ impl Ui<'_, '_> {
         let pal = self.pal;
         let sp = size.spec();
         let ts = sp.label.s;
-        let gap = if connected { 2.0 } else { 12.0 };
+        let gap = if connected { shape::CONNECTED_GAP } else { 12.0 };
         let base: Vec<f32> = items
             .iter()
             .map(|it| {
@@ -239,8 +239,7 @@ impl Ui<'_, '_> {
             }
             if tw > 0.0 {
                 let b = self.tx.baseline_in(r.y, r.h, &ts);
-                let st = if sel { sp.label.emphasized().s } else { ts };
-                self.tx.draw(self.p, it.label, x0, b, &st, ink);
+                self.tx.draw(self.p, it.label, x0, b, &ts, ink);
             }
             if resp.clicked {
                 clicked = Some(i);
@@ -271,11 +270,10 @@ impl<'a> GroupButton<'a> {
 
 impl Ui<'_, '_> {
     /// An M3 Expressive connected button group (medium, 48 high, 2 px apart) at `(x, y)`: the
-    /// outer corners are round, the inner ones 6 px, and a pressed button morphs to 12 px. The
-    /// first button carries a 24 px icon, the others 20; an icon-only button is 48 wide. Labels
-    /// are bold. Returns the clicked index and the group's rectangle.
+    /// outer corners are round, the inner ones 8 px, and a pressed button morphs to 8 px. The
+    /// first button carries a 24 px icon, the others 20; an icon-only button is 48 wide. Returns the clicked index and the group's rectangle.
     pub fn connected_group(&mut self, key: u32, x: f32, y: f32, items: &[GroupButton]) -> (Option<usize>, Rect) {
-        let ts = ty::LABEL_LARGE.s.weighted(crate::text::Weight::Bold);
+        let ts = ty::LABEL_LARGE.s;
         let n = items.len();
         let (h, mut cx, mut clicked) = (48.0, x, None);
         for (i, it) in items.iter().enumerate() {
@@ -284,15 +282,15 @@ impl Ui<'_, '_> {
             let icon_w = if it.icon.is_some() { isz + if tw > 0.0 { 8.0 } else { 0.0 } } else { 0.0 };
             let w = if tw == 0.0 { 48.0 } else { 20.0 + icon_w + tw + if i == 0 { 24.0 } else { 20.0 } };
             let r = Rect::new(cx, y, w, h);
-            cx += w + 2.0;
+            cx += w + shape::CONNECTED_GAP;
             let rid = crate::ui::id("cgroup", key ^ (i as u32) << 8);
             let resp = self.control(rid, r);
             if resp.hovered {
                 self.set_cursor(Cursor::Pointer);
             }
             let (bg, ink, _) = variant_colors(it.variant, None, &self.pal);
-            let (outer, inner) = (h / 2.0, 6.0);
-            let want = |round: bool| if resp.held { 12.0 } else if round { outer } else { inner };
+            let (outer, inner) = (h / 2.0, shape::SMALL);
+            let want = |round: bool| if resp.held || !round { inner } else { outer };
             let (l, rr) = (want(i == 0), want(i + 1 == n));
             let radii = [
                 self.animate(rid ^ 0x4C54, l, Motion::SPATIAL_FAST).max(0.0),
@@ -315,7 +313,7 @@ impl Ui<'_, '_> {
                 clicked = Some(i);
             }
         }
-        (clicked, Rect::new(x, y, cx - 2.0 - x, h))
+        (clicked, Rect::new(x, y, cx - shape::CONNECTED_GAP - x, h))
     }
 }
 
@@ -425,7 +423,7 @@ impl Ui<'_, '_> {
     /// Width of a navigation item: label (measured in the selected weight, so the row does not
     /// shift when the selection moves) and 16 px padding each side.
     pub fn nav_item_width(&mut self, label: &str) -> f32 {
-        self.tx.measure(label, &ty::TITLE_SMALL.semibold().s) + 32.0
+        self.tx.measure(label, &ty::LABEL_LARGE.s) + 32.0
     }
 
     /// The M3 navigation-item active indicator: a `secondary-container` round shape that glides
@@ -437,8 +435,8 @@ impl Ui<'_, '_> {
         self.p.fill_rounded_rect(Rect::new(x, cell.y, w, cell.h), cell.h / 2.0, pal.secondary_container);
     }
 
-    /// One navigation item filling `r` (32 high): a round state layer and a title-small label,
-    /// `on-secondary-container` and weight 600 when selected (over the indicator).
+    /// One navigation item filling `r` (32 high): a round state layer and a label-large label,
+    /// `on-secondary-container` and weight 600 when selected (over the indicator), else 500.
     pub fn nav_item(&mut self, id: Id, r: Rect, label: &str, selected: bool) -> Response {
         let pal = self.pal;
         let resp = self.control(id, r);
@@ -449,7 +447,7 @@ impl Ui<'_, '_> {
         let ink = if selected { pal.on_secondary_container } else { pal.on_surface_variant };
         self.state_layer(&resp, r, rad, if selected { pal.on_secondary_container } else { pal.on_surface });
         self.focus_ring(id, r, rad);
-        let st = if selected { ty::TITLE_SMALL.semibold().s } else { ty::TITLE_SMALL.s };
+        let st = if selected { ty::LABEL_LARGE.s } else { ty::LABEL_LARGE.s.weighted(crate::text::Weight::Medium) };
         self.text(r, label, &st, ink, Align::Center);
         resp
     }
@@ -495,19 +493,15 @@ impl Ui<'_, '_> {
 // ---- search bar ----------------------------------------------------------------------------
 
 impl Ui<'_, '_> {
-    /// An M3 search bar filling `r` (56 high by the spec; 40 fits a top bar): container
-    /// `surface-container-high`, leading search icon, `f.placeholder` as the hint, a clear button
+    /// An M3 search bar filling `r` (56 high by the spec; 32 or 40 fit a top bar): container
+    /// `surface-container-high` (`surface-container-highest` in a bar), leading search icon, `f.placeholder` as the hint, a clear button
     /// once there is text. The shape is the large square (the spec's full shape is a pill).
     pub fn search_bar(&mut self, id: Id, r: Rect, f: &mut TextField) -> FieldAction {
         let pal = self.pal;
         let big = r.h >= 56.0;
         let rad = r.h / 2.0;
         let (lead, glyph) = if big { (16.0, 24.0) } else { (12.0, 20.0) };
-        // a bar in a top app bar (under 56 high) is a quiet pill: translucent container, hairline
-        self.p.fill_rounded_rect(r, rad, if big { pal.surface_container_high } else { pal.surface_container_high.fade(0.65) });
-        if !big {
-            self.p.stroke_rounded_rect(r, rad, pal.outline_variant.fade(0.25));
-        }
+        self.p.fill_rounded_rect(r, rad, if big { pal.surface_container_high } else { pal.surface_container_highest });
         let hov = self.hovered(id);
         if hov && !self.is_focused(id) {
             self.p.fill_rounded_rect(r, rad, pal.on_surface.fade(state::HOVER));
@@ -531,7 +525,8 @@ impl Ui<'_, '_> {
         }
         self.icon_sized(Rect::new(r.x + lead, r.y, glyph, r.h), Icon::Search, glyph, pal.on_surface, false);
         if !f.text().is_empty() {
-            let b = Rect::new(r.right() - 4.0 - 32.0, r.y + (r.h - 32.0) / 2.0, 32.0, 32.0);
+            let d = (r.h - 4.0).min(32.0);
+            let b = Rect::new(r.right() - 4.0 - d, r.y + (r.h - d) / 2.0, d, d);
             if IconButton::new(crate::ui::id("sb-clear", id), Icon::Close).size(ButtonSize::XS).show(self, b).clicked {
                 f.clear();
                 self.set_focus(Some(id));
@@ -597,8 +592,7 @@ impl<'a> Chip<'a> {
     }
     /// Width: 8 or 16 leading, 16 icon + 8 gap, label, trailing 16 or (with icon) 8.
     pub fn width(&self, ui: &mut Ui) -> f32 {
-        let ls = if self.kind == ChipKind::Filter { ty::LABEL_LARGE.s.weighted(crate::text::Weight::SemiBold) } else { ty::LABEL_LARGE.s };
-        let tw = ui.tx.measure(self.label, &ls);
+        let tw = ui.tx.measure(self.label, &ty::LABEL_LARGE.s);
         let lead = if self.leading().is_some() { 8.0 + 16.0 + 8.0 } else { 16.0 };
         let trail = if self.trailing_icon() { 8.0 + 16.0 + 8.0 } else { 16.0 };
         lead + tw + trail
@@ -656,7 +650,6 @@ impl<'a> Chip<'a> {
             ui.icon_sized(Rect::new(x, r.y, 16.0, r.h), ic, 16.0, off(icon_c), false);
             x += 24.0;
         }
-        let ts = if selected && filter { ts.weighted(crate::text::Weight::SemiBold) } else { ts };
         let tw = ui.tx.measure(self.label, &ts);
         let b = ui.tx.baseline_in(r.y, r.h, &ts);
         ui.tx.draw(ui.p, self.label, x, b, &ts, off(label_c));
@@ -817,7 +810,7 @@ impl Ui<'_, '_> {
             }
             self.state_layer(&resp, ar, 16.0, act_c);
             self.focus_ring(resp.id, ar, 16.0);
-            self.text(ar, label, &ty::LABEL_LARGE.semibold().s, act_c.fade(a), Align::Center);
+            self.text(ar, label, &ty::LABEL_LARGE.s, act_c.fade(a), Align::Center);
             clicked = resp.clicked;
         }
         (r.y, clicked)
@@ -869,7 +862,7 @@ impl Ui<'_, '_> {
             self.interact(crate::ui::id("sheet-panel", key), panel);
         }
         self.p.fill_rounded_rect4(panel, [shape::EXTRA_LARGE, 0.0, 0.0, shape::EXTRA_LARGE], pal.surface_container_low);
-        self.text(Rect::new(panel.x + 24.0, panel.y, panel.w - 24.0 - 64.0, 64.0), title, &ty::HEADLINE_SMALL.semibold().s, pal.on_surface, Align::Left);
+        self.text(Rect::new(panel.x + 24.0, panel.y, panel.w - 24.0 - 64.0, 64.0), title, &ty::HEADLINE_SMALL.s, pal.on_surface, Align::Left);
         let close = self.icon_button(crate::ui::id("sheet-close", key), Rect::new(panel.right() - 12.0 - 40.0, panel.y + 12.0, 40.0, 40.0), Icon::Close, false, open);
         SheetFrame { body: Rect::new(panel.x, panel.y + 64.0, panel.w, (panel.h - 64.0).max(0.0)), close: backdrop.clicked || close.clicked, panel, closed }
     }

@@ -294,6 +294,11 @@ impl UiState {
         self.drag.is_some_and(|d| d.3)
     }
 
+    /// Where the widget `id` was hit-tested in the last frame (its visible part).
+    pub fn hit_rect(&self, id: Id) -> Option<Rect> {
+        self.hits.iter().rev().find(|(_, i)| *i == id).map(|(r, _)| *r)
+    }
+
     fn at(&self, p: (f32, f32)) -> Option<Id> {
         self.hits.iter().rev().find(|(r, _)| r.contains(p.0, p.1)).map(|(_, i)| *i)
     }
@@ -552,9 +557,9 @@ impl ButtonSize {
         match self {
             ButtonSize::XS => SizeSpec { height: 32.0, pad: 12.0, icon: 20.0, gap: 4.0, label: ty::LABEL_LARGE, square: MEDIUM, pressed: SMALL, outline: 1.0 },
             ButtonSize::S => SizeSpec { height: 40.0, pad: 16.0, icon: 20.0, gap: 8.0, label: ty::LABEL_LARGE, square: MEDIUM, pressed: SMALL, outline: 1.0 },
-            ButtonSize::M => SizeSpec { height: 56.0, pad: 24.0, icon: 24.0, gap: 8.0, label: ty::TITLE_MEDIUM, square: LARGE, pressed: MEDIUM, outline: 1.0 },
-            ButtonSize::L => SizeSpec { height: 96.0, pad: 48.0, icon: 32.0, gap: 12.0, label: ty::HEADLINE_SMALL, square: EXTRA_LARGE, pressed: LARGE, outline: 2.0 },
-            ButtonSize::XL => SizeSpec { height: 136.0, pad: 64.0, icon: 40.0, gap: 16.0, label: ty::HEADLINE_LARGE, square: EXTRA_LARGE, pressed: LARGE, outline: 3.0 },
+            ButtonSize::M => SizeSpec { height: 56.0, pad: 24.0, icon: 24.0, gap: 8.0, label: ty::TITLE_MEDIUM, square: LARGE, pressed: SMALL, outline: 1.0 },
+            ButtonSize::L => SizeSpec { height: 96.0, pad: 48.0, icon: 32.0, gap: 12.0, label: ty::HEADLINE_SMALL, square: EXTRA_LARGE, pressed: SMALL, outline: 2.0 },
+            ButtonSize::XL => SizeSpec { height: 136.0, pad: 64.0, icon: 40.0, gap: 16.0, label: ty::HEADLINE_LARGE, square: EXTRA_LARGE, pressed: SMALL, outline: 3.0 },
         }
     }
 }
@@ -698,10 +703,8 @@ impl<'a> Button<'a> {
         self.pad = p;
         self
     }
-    /// The label style; a selected toggle uses the emphasized (heavier) weight.
     fn tstyle(&self) -> TextStyle {
-        let t = self.size.spec().label;
-        if self.toggle == Some(true) { t.emphasized().s } else { t.s }
+        self.size.spec().label.s
     }
     /// Width the button wants (label, icons and padding).
     pub fn width(&self, ui: &mut Ui) -> f32 {
@@ -910,6 +913,14 @@ impl Ui<'_, '_> {
         }
     }
 
+    /// Corner radii of row `i` of `n` in a connected list: 16 outer, 4 inner. A `raised`
+    /// (hovered, clickable) row springs its inner corners to 12.
+    pub fn connected_radii(&mut self, id: Id, i: usize, n: usize, raised: bool) -> [f32; 4] {
+        let want = if raised { shape::MEDIUM } else { shape::EXTRA_SMALL };
+        let inner = self.animate(id ^ 0x434F_524E, want, Motion::SPATIAL_FAST).max(0.0);
+        shape::connected(i, n, shape::LARGE, inner)
+    }
+
     /// Seconds on the looping clock (advances while a widget calls `keep_animating`).
     pub fn clock(&self) -> f32 {
         self.st.clock
@@ -1058,7 +1069,7 @@ impl Ui<'_, '_> {
     pub fn icon(&mut self, r: Rect, i: Icon, c: Color, mirror: bool) {
         self.icon_sized(r, i, 16.0, c, mirror);
     }
-    /// An icon centred in `r` at the nearest built size (16, 20, 24, 32 or 40 logical px).
+    /// An icon centred in `r` at the nearest built size (16, 20 or 24 logical px).
     pub fn icon_sized(&mut self, r: Rect, i: Icon, size: f32, c: Color, mirror: bool) {
         let m = icon(i, size as u32, self.scale);
         if mirror {
@@ -1512,6 +1523,27 @@ mod tests {
         ev(Event::MouseUp { button: MouseButton::Left, x: 150.0, y: 80.0 }, &mut ui);
         let (r, _) = frame(&mut ui, &mut tx, &mut buf, |_| {});
         assert!(!r.clicked && !r.hovered);
+    }
+
+    #[test]
+    fn hit_rect_is_the_visible_box_of_the_last_frame() {
+        let (mut ui, mut tx, mut buf) = (UiState::new(pal()), Text::new(1.0), vec![0u32; 200 * 100]);
+        frame(&mut ui, &mut tx, &mut buf, |ui| {
+            ui.p.push_clip(Rect::new(0.0, 0.0, 200.0, 70.0));
+            ui.interact(id("low", 1), Rect::new(20.0, 60.0, 40.0, 40.0));
+            ui.p.pop_clip();
+        });
+        assert_eq!(ui.hit_rect(id("low", 1)), Some(Rect::new(20.0, 60.0, 40.0, 10.0)));
+        assert_eq!(ui.hit_rect(id("low", 2)), None);
+    }
+
+    #[test]
+    fn a_hovered_connected_row_raises_only_its_inner_corners() {
+        let (mut ui, mut tx, mut buf) = (UiState::new(pal()), Text::new(1.0), vec![0u32; 200 * 100]);
+        ui.reduce_motion = true;
+        let mut got = [[0.0; 4]; 2];
+        frame(&mut ui, &mut tx, &mut buf, |ui| got = [ui.connected_radii(1, 0, 3, false), ui.connected_radii(2, 1, 3, true)]);
+        assert_eq!(got, [[16.0, 16.0, 4.0, 4.0], [12.0; 4]]);
     }
 
     #[test]

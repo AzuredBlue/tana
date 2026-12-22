@@ -297,6 +297,43 @@ impl<'a> Painter<'a> {
         );
     }
 
+    /// Paints everything of `outer` that lies outside the rounded rect `inner`: the strips around
+    /// it and the inverse corners, whose anti-aliasing is the exact complement of
+    /// `fill_rounded_rect4` with the same rect and radii (top-left, top-right, bottom-right,
+    /// bottom-left; 0 leaves a corner square). Nothing inside `inner` is touched.
+    pub fn fill_outside_rounded(&mut self, outer: Rect, inner: Rect, radii: [f32; 4], c: Color) {
+        if c.alpha() == 0 {
+            return;
+        }
+        let (o, i) = (self.phys(outer), self.phys(inner));
+        let saved = self.clip;
+        self.clip = self.clip.intersect(o);
+        if i.x1 <= i.x0 || i.y1 <= i.y0 {
+            self.fill_rect_i(o, c);
+        } else {
+            self.fill_rect_i(IRect { y1: i.y0, ..o }, c);
+            self.fill_rect_i(IRect { y0: i.y1, ..o }, c);
+            self.fill_rect_i(IRect { x0: o.x0, x1: i.x0, ..i }, c);
+            self.fill_rect_i(IRect { x0: i.x1, x1: o.x1, ..i }, c);
+            let cap = ((i.x1 - i.x0).min(i.y1 - i.y0) as f32 / 2.0).min(MAX_CORNER as f32);
+            // each corner's outermost pixel and the direction inwards from it
+            let corners = [(i.x0, i.y0, 1, 1), (i.x1 - 1, i.y0, -1, 1), (i.x1 - 1, i.y1 - 1, -1, -1), (i.x0, i.y1 - 1, 1, -1)];
+            for ((x, y, dx, dy), radius) in corners.into_iter().zip(radii) {
+                let rad = (radius * self.scale).clamp(0.0, cap);
+                let n = rad.ceil() as i32;
+                for j in 0..n {
+                    for k in 0..n {
+                        let cov = (255 - corner_cov(k as f32 + 0.5, j as f32 + 0.5, rad)) as f32 / 255.0;
+                        if cov > 0.0 {
+                            self.blend(x + dx * k, y + dy * j, c, cov);
+                        }
+                    }
+                }
+            }
+        }
+        self.clip = saved;
+    }
+
     /// Vertical linear gradient from `top` to `bottom`.
     pub fn fill_gradient_v(&mut self, r: Rect, top: Color, bottom: Color) {
         let p = self.phys(r);
@@ -540,6 +577,30 @@ impl<'a> Painter<'a> {
 
     /// `draw_image` with the colour taken out by `grey` (0 = as is, 1 = fully grayscale).
     pub fn draw_image_toned(&mut self, img: &Image, dst: Rect, radius: f32, opacity: f32, grey: f32) {
+        let d = self.phys(dst);
+        let p = IRect { x0: d.x0, y0: d.y0, x1: d.x0 + img.w as i32, y1: d.y0 + img.h as i32 };
+        self.push_clip_i(d);
+        self.image_rows(img, p, (p.x0, p.y0), [radius; 4], opacity, grey);
+        self.pop_clip();
+    }
+
+    /// Fills the rounded rect `dst` with `img` cropped to it: centred, at its native size, so
+    /// decode the image to cover `dst` (`decode_jpeg_cover`). Radii are top-left, top-right,
+    /// bottom-right, bottom-left (logical px). Where the image is smaller than `dst` nothing is
+    /// drawn.
+    pub fn draw_image_cropped(&mut self, img: &Image, dst: Rect, radii: [f32; 4], opacity: f32) {
+        let d = self.phys(dst);
+        let (iw, ih) = (img.w as i32, img.h as i32);
+        let x = d.x0 + (d.x1 - d.x0 - iw).div_euclid(2);
+        let y = d.y0 + (d.y1 - d.y0 - ih).div_euclid(2);
+        self.push_clip_i(IRect { x0: x, y0: y, x1: x + iw, y1: y + ih });
+        self.image_rows(img, d, (x, y), radii, opacity, 0.0);
+        self.pop_clip();
+    }
+
+    /// Paints the pixels of `img`, placed with its top-left at `origin`, inside the rounded
+    /// `shape`. The clip must lie within the image.
+    fn image_rows(&mut self, img: &Image, shape: IRect, origin: (i32, i32), radii: [f32; 4], opacity: f32, grey: f32) {
         let gt = (grey.clamp(0.0, 1.0) * 256.0 + 0.5) as u32;
         let tone = |v: u32| match gt {
             0 => v,
@@ -547,20 +608,19 @@ impl<'a> Painter<'a> {
             t => mix(v, gray(v), t),
         };
         let grayscale = gt > 0;
-        let d = self.phys(dst);
-        let (iw, ih) = (img.w as i32, img.h as i32);
-        let p = IRect { x0: d.x0, y0: d.y0, x1: d.x0 + iw, y1: d.y0 + ih };
-        self.push_clip_i(d);
         let op = (opacity.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
         let plain = img.opaque && op == 255 && !grayscale;
-        let iwu = iw as usize;
+        let iwu = img.w as isize;
         let px: &[u32] = &img.px;
-        let rad = radius * self.scale;
+        // the image pixel under row `ly`, column `lx` of the shape
+        let base = (shape.y0 - origin.1) as isize * iwu + (shape.x0 - origin.0) as isize;
+        let at = move |ly: usize, lx: usize| (base + ly as isize * iwu + lx as isize) as usize;
+        let s = self.scale;
         self.rrect_rows(
-            p,
-            [rad; 4],
+            shape,
+            radii.map(|v| v * s),
             |s, ly, lx0| {
-                let o = ly * iwu + lx0;
+                let o = at(ly, lx0);
                 if plain {
                     s.copy_from_slice(&px[o..o + s.len()]);
                 } else if img.opaque {
@@ -583,14 +643,13 @@ impl<'a> Painter<'a> {
                 }
             },
             |d, ly, lx, cov| {
-                let mut v = px[ly * iwu + lx];
+                let mut v = px[at(ly, lx)];
                 if grayscale {
                     v = tone(v);
                 }
                 *d = over(*d, mul255(v, cov * op / 255));
             },
         );
-        self.pop_clip();
     }
 
     /// Draws an A8 mask (icon) centred in `dst`, tinted with `c`.
@@ -726,4 +785,60 @@ pub fn resize_cover(src: &Image, w: u32, h: u32) -> Image {
         rgb.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8]);
     }
     crate::image::resize_cover_rgb(&rgb, src.w, src.h, w, h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const W: usize = 80;
+
+    fn paint(scale: f32, f: impl FnOnce(&mut Painter)) -> Vec<u32> {
+        let mut buf = vec![0u32; W * W];
+        f(&mut Painter::new(&mut buf, W, W, scale));
+        buf
+    }
+
+    #[test]
+    fn filling_outside_a_rounded_rect_is_the_complement_of_filling_it() {
+        let white = Color::rgb(0xFFFFFF);
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let (outer, inner) = (Rect::new(2.0, 3.0, 36.0, 34.0), Rect::new(6.0, 8.0, 27.0, 25.0));
+            let radii = [9.0, 12.0, 0.0, 4.0];
+            let out = paint(scale, |p| p.fill_outside_rounded(outer, inner, radii, white));
+            let ins = paint(scale, |p| p.fill_rounded_rect4(inner, radii, white));
+            let whole = paint(scale, |p| p.fill_rect(outer, white));
+            for (i, ((o, n), w)) in out.iter().zip(&ins).zip(&whole).enumerate() {
+                assert_eq!((o >> 24) + (n >> 24), w >> 24, "scale {scale}, pixel {},{}", i % W, i / W);
+            }
+        }
+    }
+
+    #[test]
+    fn filling_outside_keeps_to_the_clip() {
+        let buf = paint(1.0, |p| {
+            p.push_clip(Rect::new(0.0, 0.0, 20.0, 80.0));
+            p.fill_outside_rounded(Rect::new(0.0, 0.0, 80.0, 80.0), Rect::new(10.0, 10.0, 60.0, 60.0), [12.0; 4], Color::rgb(0xFF0000));
+        });
+        assert!(buf.iter().enumerate().all(|(i, &v)| i % W < 20 || v == 0));
+        assert_ne!(buf[10 * W + 10], 0, "the inverse corner");
+        assert_eq!(buf[40 * W + 15], 0, "inside");
+    }
+
+    #[test]
+    fn a_cropped_image_is_centred_and_rounded_per_corner() {
+        // 40 x 20 pixels, each holding its own position
+        let px: Vec<u32> = (0..800).map(|i| 0xFF00_0000 | (i / 40) << 8 | (i % 40)).collect();
+        let img = Image { w: 40, h: 20, px: px.into(), opaque: true };
+        let buf = paint(1.0, |p| p.draw_image_cropped(&img, Rect::new(10.0, 10.0, 30.0, 16.0), [0.0, 0.0, 8.0, 8.0], 1.0));
+        let at = |x: usize, y: usize| buf[y * W + x];
+        // 5 columns and 2 rows are cropped off each side
+        assert_eq!(at(10, 10), 0xFF00_0000 | 2 << 8 | 5);
+        assert_eq!(at(39, 10), 0xFF00_0000 | 2 << 8 | 34);
+        assert_eq!((at(10, 25), at(39, 25)), (0, 0), "bottom corners are round");
+        assert_eq!((at(9, 15), at(40, 15), at(20, 9), at(20, 26)), (0, 0, 0, 0));
+        // smaller than the slot: centred, the rest untouched
+        let buf = paint(1.0, |p| p.draw_image_cropped(&img, Rect::new(0.0, 0.0, 60.0, 30.0), [4.0; 4], 1.0));
+        assert_eq!((buf[5 * W + 9], buf[5 * W + 10]), (0, 0xFF00_0000));
+    }
 }

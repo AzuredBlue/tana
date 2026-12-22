@@ -116,7 +116,8 @@ impl Palette {
 }
 
 /// The M3 shape scale (corner radii in dp). "Full" is `height / 2`, computed where it is used.
-/// Menus use `EXTRA_LARGE` (28), containers and cards `LARGE_INCREASED` (20), posters `MEDIUM`.
+/// Menus use `EXTRA_LARGE` (28), containers and cards `LARGE_INCREASED` (20), posters and the
+/// outer corners of connected rows `LARGE` (16).
 pub mod shape {
     pub const NONE: f32 = 0.0;
     pub const EXTRA_SMALL: f32 = 4.0;
@@ -127,6 +128,8 @@ pub mod shape {
     pub const EXTRA_LARGE: f32 = 28.0;
     pub const EXTRA_LARGE_INCREASED: f32 = 32.0;
     pub const EXTRA_EXTRA_LARGE: f32 = 48.0;
+    /// Between the items of a connected list or group.
+    pub const CONNECTED_GAP: f32 = 2.0;
 
     /// Corner radii `[tl, tr, br, bl]` of item `i` of `n` in a vertical connected list: the first
     /// has `outer` corners on top, the last at the bottom, every other corner is `inner`.
@@ -156,41 +159,32 @@ pub struct Ty {
 }
 
 impl Ty {
-    pub const fn new(weight: Weight, size: f32, lh: f32, tracking: f32) -> Ty {
-        Ty { s: TextStyle::new(weight, size).tracked(tracking), lh }
+    pub const fn new(weight: Weight, size: f32, lh: f32) -> Ty {
+        Ty { s: TextStyle::new(weight, size), lh }
     }
     /// Same size and line, weight 600.
     pub const fn semibold(self) -> Ty {
         Ty { s: self.s.weighted(Weight::SemiBold), lh: self.lh }
     }
-    /// The emphasized variant: same size, line and tracking, a heavier weight.
-    pub const fn emphasized(self) -> Ty {
-        let w = match self.s.weight {
-            Weight::Regular => Weight::Medium,
-            _ => Weight::Bold,
-        };
-        Ty { s: self.s.weighted(w), lh: self.lh }
-    }
 }
 
-/// The M3 type scale (Inter stands in for Roboto Flex). Medium is 500, Bold 700.
+/// The M3 type scale in Google Sans Flex, without letter spacing. Headings use the wider
+/// `Heading` face.
 pub mod ty {
     use super::Ty;
-    use crate::text::Weight::{Medium, Regular};
+    use crate::text::Weight::{Heading, Medium, Regular, SemiBold};
 
-    pub const DISPLAY_LARGE: Ty = Ty::new(Regular, 57.0, 64.0, -0.25);
-    pub const DISPLAY_MEDIUM: Ty = Ty::new(Regular, 45.0, 52.0, 0.0);
-    pub const DISPLAY_SMALL: Ty = Ty::new(Regular, 36.0, 44.0, 0.0);
-    pub const HEADLINE_LARGE: Ty = Ty::new(Regular, 32.0, 40.0, 0.0);
-    pub const HEADLINE_MEDIUM: Ty = Ty::new(Regular, 28.0, 36.0, 0.0);
-    pub const HEADLINE_SMALL: Ty = Ty::new(Regular, 24.0, 32.0, 0.0);
-    pub const TITLE_LARGE: Ty = Ty::new(Regular, 22.0, 28.0, 0.0);
-    pub const TITLE_MEDIUM: Ty = Ty::new(Medium, 16.0, 24.0, 0.15);
-    pub const TITLE_SMALL: Ty = Ty::new(Medium, 14.0, 20.0, 0.1);
-    pub const BODY_LARGE: Ty = Ty::new(Regular, 16.0, 24.0, 0.5);
-    pub const BODY_MEDIUM: Ty = Ty::new(Regular, 14.0, 20.0, 0.25);
-    pub const BODY_SMALL: Ty = Ty::new(Regular, 12.0, 16.0, 0.4);
-    pub const LABEL_LARGE: Ty = Ty::new(Medium, 14.0, 20.0, 0.1);
-    pub const LABEL_MEDIUM: Ty = Ty::new(Medium, 12.0, 16.0, 0.5);
-    pub const LABEL_SMALL: Ty = Ty::new(Medium, 11.0, 16.0, 0.5);
+    pub const DISPLAY_SMALL: Ty = Ty::new(Heading, 36.0, 44.0);
+    pub const HEADLINE_LARGE: Ty = Ty::new(Heading, 32.0, 40.0);
+    pub const HEADLINE_MEDIUM: Ty = Ty::new(Heading, 28.0, 36.0);
+    pub const HEADLINE_SMALL: Ty = Ty::new(Heading, 24.0, 32.0);
+    pub const TITLE_LARGE: Ty = Ty::new(Heading, 22.0, 28.0);
+    pub const TITLE_MEDIUM: Ty = Ty::new(SemiBold, 16.0, 24.0);
+    pub const TITLE_SMALL: Ty = Ty::new(SemiBold, 14.0, 20.0);
+    pub const BODY_LARGE: Ty = Ty::new(Regular, 16.0, 24.0);
+    pub const BODY_MEDIUM: Ty = Ty::new(Regular, 14.0, 20.0);
+    pub const BODY_SMALL: Ty = Ty::new(Regular, 13.0, 18.0);
+    pub const LABEL_LARGE: Ty = Ty::new(SemiBold, 14.0, 20.0);
+    pub const LABEL_MEDIUM: Ty = Ty::new(Medium, 13.0, 18.0);
+    pub const LABEL_SMALL: Ty = Ty::new(Medium, 12.0, 16.0);
 }

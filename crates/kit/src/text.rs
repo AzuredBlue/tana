@@ -1,7 +1,9 @@
-//! Text: embedded Inter via ab_glyph, a bounded A8 glyph cache, ellipsis and wrapping, and a
-//! lazily memory-mapped system fallback font for glyphs Inter lacks (CJK titles).
+//! Text: embedded Google Sans Flex via ab_glyph, a bounded A8 glyph cache, ellipsis and wrapping,
+//! and lazily memory-mapped system fallback fonts for glyphs it lacks (CJK titles, symbols,
+//! scripts outside Latin).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use ab_glyph::{Font, FontRef, GlyphId, PxScale, ScaleFont, point};
@@ -13,7 +15,8 @@ pub enum Weight {
     Regular = 0,
     Medium = 1,
     SemiBold = 2,
-    Bold = 3,
+    /// 600 at width 112.5, for headings.
+    Heading = 3,
 }
 
 /// `size` is the font size in logical px (CSS-like em size).
@@ -21,23 +24,20 @@ pub enum Weight {
 pub struct TextStyle {
     pub weight: Weight,
     pub size: f32,
-    /// Letter spacing in logical px (the M3 type scale's tracking).
-    pub tracking: f32,
 }
 
 impl TextStyle {
     pub const fn new(weight: Weight, size: f32) -> TextStyle {
-        TextStyle { weight, size, tracking: 0.0 }
-    }
-    pub const fn tracked(self, tracking: f32) -> TextStyle {
-        TextStyle { tracking, ..self }
+        TextStyle { weight, size }
     }
     pub const fn weighted(self, weight: Weight) -> TextStyle {
         TextStyle { weight, ..self }
     }
 }
 
+/// Font index of the first fallback; the embedded faces are below it.
 const FALLBACK: u8 = 4;
+const MAX_FALLBACKS: usize = 4;
 const CACHE_LIMIT: usize = 1 << 20;
 
 struct Glyph {
@@ -58,16 +58,50 @@ struct G {
     adv: f32,
 }
 
-enum Fallback {
-    Untried,
-    Missing,
-    Loaded(FontRef<'static>),
+/// System fonts loaded so far, and the characters no system font was found for.
+#[derive(Default)]
+struct Fallbacks {
+    fonts: Vec<FontRef<'static>>,
+    files: Vec<(PathBuf, u32)>,
+    missed: HashSet<char>,
+}
+
+impl Fallbacks {
+    /// The loaded font that has `ch`, loading one from the system if none does yet.
+    fn pick(&mut self, ch: char) -> Option<(usize, GlyphId)> {
+        let has = |f: &FontRef<'static>| Some(f.glyph_id(ch)).filter(|g| g.0 != 0);
+        if let Some(hit) = self.fonts.iter().enumerate().find_map(|(i, f)| has(f).map(|g| (i, g))) {
+            return Some(hit);
+        }
+        if self.fonts.len() >= MAX_FALLBACKS || self.missed.contains(&ch) {
+            return None;
+        }
+        for file in system_fonts(ch) {
+            if self.files.contains(&file) {
+                continue;
+            }
+            let Ok(f) = std::fs::File::open(&file.0) else { continue };
+            let Ok(map) = (unsafe { memmap2::Mmap::map(&f) }) else { continue };
+            if !FontRef::try_from_slice_and_index(&map[..], file.1).is_ok_and(|f| f.glyph_id(ch).0 != 0) {
+                continue;
+            }
+            // kept for the rest of the run: glyphs are rasterised from it on demand
+            let map: &'static memmap2::Mmap = Box::leak(Box::new(map));
+            let Ok(font) = FontRef::try_from_slice_and_index(&map[..], file.1) else { continue };
+            let g = font.glyph_id(ch);
+            self.fonts.push(font);
+            self.files.push(file);
+            return Some((self.fonts.len() - 1, g));
+        }
+        self.missed.insert(ch);
+        None
+    }
 }
 
 pub struct Text {
     scale: f32,
     fonts: [FontRef<'static>; 4],
-    fallback: Fallback,
+    fallback: Fallbacks,
     cache: HashMap<(u8, u16, u16, u8), Glyph>,
     old: HashMap<(u8, u16, u16, u8), Glyph>,
     cache_bytes: usize,
@@ -87,12 +121,12 @@ impl Text {
         Text {
             scale,
             fonts: [
-                load(include_bytes!("../assets/fonts/Inter-Regular.ttf")),
-                load(include_bytes!("../assets/fonts/Inter-Medium.ttf")),
-                load(include_bytes!("../assets/fonts/Inter-SemiBold.ttf")),
-                load(include_bytes!("../assets/fonts/Inter-Bold.ttf")),
+                load(include_bytes!("../assets/fonts/GoogleSansFlex-Regular.ttf")),
+                load(include_bytes!("../assets/fonts/GoogleSansFlex-Medium.ttf")),
+                load(include_bytes!("../assets/fonts/GoogleSansFlex-SemiBold.ttf")),
+                load(include_bytes!("../assets/fonts/GoogleSansFlex-Heading.ttf")),
             ],
-            fallback: Fallback::Untried,
+            fallback: Fallbacks::default(),
             cache: HashMap::new(),
             old: HashMap::new(),
             cache_bytes: 0,
@@ -120,35 +154,24 @@ impl Text {
         (top + (line_h - (a + d)) / 2.0 + a).round()
     }
 
-    // ---- fallback font --------------------------------------------------------------------
-
-    fn load_fallback(&mut self, ch: char) {
-        if !matches!(self.fallback, Fallback::Untried) {
-            return;
-        }
-        self.fallback = Fallback::Missing;
-        let Some((path, index)) = find_system_font(ch) else { return };
-        let Ok(file) = std::fs::File::open(&path) else { return };
-        let Ok(map) = (unsafe { memmap2::Mmap::map(&file) }) else { return };
-        let map: &'static memmap2::Mmap = Box::leak(Box::new(map));
-        if let Ok(f) = FontRef::try_from_slice_and_index(&map[..], index) {
-            self.fallback = Fallback::Loaded(f);
-        }
-    }
+    // ---- fallback fonts -------------------------------------------------------------------
 
     fn pick(&mut self, ch: char, weight: Weight) -> (u8, GlyphId) {
         let id = self.fonts[weight as usize].glyph_id(ch);
         if id.0 != 0 || ch.is_whitespace() {
             return (weight as u8, id);
         }
-        self.load_fallback(ch);
-        if let Fallback::Loaded(f) = &self.fallback {
-            let fid = f.glyph_id(ch);
-            if fid.0 != 0 {
-                return (FALLBACK, fid);
-            }
+        match self.fallback.pick(ch) {
+            Some((i, g)) => (FALLBACK + i as u8, g),
+            None => (weight as u8, id),
         }
-        (weight as u8, id)
+    }
+
+    fn font(&self, i: u8) -> &FontRef<'static> {
+        match i.checked_sub(FALLBACK) {
+            Some(f) => &self.fallback.fonts[f as usize],
+            None => &self.fonts[i as usize],
+        }
     }
 
     // ---- layout ---------------------------------------------------------------------------
@@ -158,21 +181,14 @@ impl Text {
         if cacheable && let Some((style, glyphs)) = self.layouts.get(s) && style == st {
             return glyphs.clone();
         }
-        let (weight, track) = (st.weight, st.tracking * self.scale);
+        let weight = st.weight;
         let mut out: Vec<G> = Vec::with_capacity(s.len());
         let mut pen = 0.0f32;
         let mut prev: Option<(u8, GlyphId)> = None;
         for (byte, ch) in s.char_indices() {
             let ch = if ch.is_control() { ' ' } else { ch };
             let (fi, gid) = self.pick(ch, weight);
-            let font = if fi == FALLBACK {
-                match &self.fallback {
-                    Fallback::Loaded(f) => f,
-                    _ => unreachable!(),
-                }
-            } else {
-                &self.fonts[fi as usize]
-            };
+            let font = self.font(fi);
             let sf = font.as_scaled(px_scale(font, size_phys));
             if let Some((pf, pg)) = prev {
                 if pf == fi {
@@ -181,7 +197,7 @@ impl Text {
             }
             let adv = sf.h_advance(gid);
             out.push(G { ch, byte, font: fi, gid, x: pen, adv });
-            pen += adv + track;
+            pen += adv;
             prev = Some((fi, gid));
         }
         let glyphs: Arc<[G]> = out.into();
@@ -248,17 +264,7 @@ impl Text {
                 }
                 let gl = match self.old.remove(&key) {
                     Some(gl) => gl,
-                    None => {
-                        let font = if g.font == FALLBACK {
-                            match &self.fallback {
-                                Fallback::Loaded(f) => f,
-                                _ => continue,
-                            }
-                        } else {
-                            &self.fonts[g.font as usize]
-                        };
-                        raster(font, g.gid, size, sub)
-                    }
+                    None => raster(self.font(g.font), g.gid, size, sub),
                 };
                 self.cache_bytes += gl.data.len() + 32;
                 self.cache.insert(key, gl);
@@ -409,28 +415,25 @@ fn raster(font: &FontRef<'_>, gid: GlyphId, size_phys: f32, sub: u8) -> Glyph {
     }
 }
 
+/// Font files (path, face index) that may have `ch`, the best first.
 #[cfg(unix)]
-fn find_system_font(ch: char) -> Option<(std::path::PathBuf, u32)> {
+fn system_fonts(ch: char) -> Vec<(PathBuf, u32)> {
     let out = std::process::Command::new("fc-match")
         .arg("-f")
         .arg("%{file}\n%{index}")
         .arg(format!(":charset={:x}", ch as u32))
-        .output()
-        .ok()?;
-    let s = String::from_utf8(out.stdout).ok()?;
+        .output();
+    let Some(s) = out.ok().and_then(|o| String::from_utf8(o.stdout).ok()) else { return Vec::new() };
     let mut it = s.lines();
-    let path = it.next()?.trim();
-    if path.is_empty() {
-        return None;
-    }
+    let Some(path) = it.next().map(str::trim).filter(|p| !p.is_empty()) else { return Vec::new() };
     let index = it.next().and_then(|i| i.trim().parse::<u32>().ok()).unwrap_or(0);
-    Some((path.into(), index))
+    vec![(path.into(), index)]
 }
 
 #[cfg(windows)]
-fn find_system_font(_ch: char) -> Option<(std::path::PathBuf, u32)> {
-    let dir = std::env::var_os("WINDIR").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Windows".into()).join("Fonts");
-    ["YuGothM.ttc", "meiryo.ttc", "msgothic.ttc"].iter().map(|f| dir.join(f)).find(|p| p.exists()).map(|p| (p, 0))
+fn system_fonts(_ch: char) -> Vec<(PathBuf, u32)> {
+    let dir = std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| "C:\\Windows".into()).join("Fonts");
+    ["YuGothM.ttc", "meiryo.ttc", "msgothic.ttc", "segoeui.ttf", "seguisym.ttf"].iter().map(|f| (dir.join(f), 0)).filter(|f| f.0.exists()).collect()
 }
 
 #[cfg(test)]
@@ -438,15 +441,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn caption_layout_tracks_style_and_scale() {
+    fn caption_layout_follows_style_and_scale() {
         let mut t = Text::new(1.0);
         let st = TextStyle::new(Weight::Regular, 14.0);
         let width = t.measure("Episode 1", &st);
         assert_eq!(width, t.measure("Episode 1", &st));
-        assert!(t.measure("Episode 1", &st.tracked(1.0)) > width);
+        assert!(t.measure("Episode 1", &st.weighted(Weight::Heading)) > width);
         assert_eq!(width, t.measure("Episode 1", &st));
         t.set_scale(2.0);
         assert_eq!(width, t.measure("Episode 1", &st));
+    }
+
+    #[test]
+    fn missing_characters_come_from_system_fonts_and_each_is_looked_up_once() {
+        let mut t = Text::new(1.0);
+        // an arrow first: the font found for it must not be the only one ever tried
+        for ch in ['\u{2192}', '\u{65e5}', '\u{416}'] {
+            let (font, gid) = t.pick(ch, Weight::Regular);
+            // a machine without such a font leaves the character to the embedded face
+            assert!(if font >= FALLBACK { gid.0 != 0 } else { t.fallback.missed.contains(&ch) });
+        }
+        let n = t.fallback.fonts.len();
+        t.pick('\u{2192}', Weight::Regular);
+        assert_eq!(n, t.fallback.fonts.len());
     }
 
     #[test]

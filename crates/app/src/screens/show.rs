@@ -32,10 +32,10 @@ const BANNER_KEY: u64 = 1 << 40;
 const BANNER_H: f32 = 240.0;
 const ROW_H: f32 = 56.0;
 const TEXT_X: f32 = 240.0;
-/// M3 shape `large increased`: the cover on the show page (posters in grids stay at 12).
+/// M3 shape `large increased`: the cover on the show page (posters in grids stay at 16).
 pub const COVER_RADIUS: f32 = 20.0;
 /// Gap between connected list rows.
-const ROW_GAP: f32 = 3.0;
+const ROW_GAP: f32 = shape::CONNECTED_GAP;
 
 #[derive(Default)]
 pub struct State {
@@ -691,12 +691,7 @@ fn episodes(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, vi
         if ui.visible(rect) {
             // an expanded row is followed by its other files, so its bottom corners are small
             let open = st.show.expanded.contains(&ep.number) && ep.files.len() > 1;
-            let mut radii = shape::connected(ri, count, 16.0, 4.0);
-            if open {
-                radii[2] = 4.0;
-                radii[3] = 4.0;
-            }
-            episode_row(ui, out, pg, ep, rect, radii, st.show.expanded.contains(&ep.number), &mut toggled);
+            episode_row(ui, out, pg, ep, rect, (ri, count), open, st.show.expanded.contains(&ep.number), &mut toggled);
         }
         y += ROW_H + ROW_GAP;
         if st.show.expanded.contains(&ep.number) {
@@ -765,7 +760,7 @@ fn file_cells(ui: &mut Ui, f: &VideoFile, r: Rect, color: Color) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn episode_row(ui: &mut Ui, out: &mut Vec<Action>, pg: &Page, ep: &Episode, r: Rect, radii: [f32; 4], expanded: bool, toggled: &mut Vec<u32>) {
+fn episode_row(ui: &mut Ui, out: &mut Vec<Action>, pg: &Page, ep: &Episode, r: Rect, (i, count): (usize, usize), open: bool, expanded: bool, toggled: &mut Vec<u32>) {
     let (show, key) = (pg.show, pg.key);
     let n = ep.number;
     let kind = row_kind(show, ep);
@@ -773,6 +768,10 @@ fn episode_row(ui: &mut Ui, out: &mut Vec<Action>, pg: &Page, ep: &Episode, r: R
     let resp = if playable { ui.control(id("ep", n), r) } else { Response { id: id("ep", n), rect: r, ..Default::default() } };
     // connected rows on `surface-container`; the next one to watch is a round `secondary-container`
     let up = kind == RowKind::UpNext;
+    let mut radii = ui.connected_radii(resp.id, i, count, resp.hovered && playable);
+    if open {
+        (radii[2], radii[3]) = (4.0, 4.0);
+    }
     let radii = if up { [28.0; 4] } else { radii };
     let pal = ui.pal;
     ui.p.fill_rounded_rect4(r, radii, if up { pal.secondary_container } else { pal.surface_container });

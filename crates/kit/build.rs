@@ -4,7 +4,7 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-const SIZES: [u32; 5] = [16, 20, 24, 32, 40];
+const SIZES: [u32; 3] = [16, 20, 24];
 const SCALES: [u32; 2] = [1, 2];
 
 fn pascal(name: &str) -> String {
@@ -60,7 +60,7 @@ fn main() {
         "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\n#[repr(u8)]\npub enum Icon {{\n{variants}}}\n\
          impl Icon {{\n    pub fn name(self) -> &'static str {{\n        match self {{\n{names}        }}\n    }}\n}}\n\
          /// Per icon: for each of SIZES x SCALES, (byte offset into icons.bin, side in physical px).\n\
-         pub(crate) static TABLE: [[(u32, u32); 10]; {n}] = [\n{table}];\n"
+         pub(crate) static TABLE: [[(u32, u32); 6]; {n}] = [\n{table}];\n"
     );
     std::fs::write(out.join("icons_gen.rs"), src).unwrap();
     std::fs::write(out.join("icons.bin"), bin).unwrap();

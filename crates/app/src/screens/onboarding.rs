@@ -4,7 +4,7 @@
 use tana_core::engine::{Command, SyncStatus};
 use tana_core::model::Settings;
 use tana_kit::ui::id;
-use tana_kit::{Align, ButtonVariant, FieldAction, FieldKind, FieldOpts, Icon, Rect, TextField, Ui};
+use tana_kit::{Align, ButtonVariant, FieldAction, FieldOpts, Icon, Rect, TextField, Ui};
 
 use super::forms::{self, FIELD_H};
 use crate::action::Action;
@@ -132,7 +132,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             st.onboarding.user_focused = true;
             ui.set_focus(Some(id("ob-user", 0)));
         }
-        let opts = FieldOpts::new(FieldKind::Outlined, "AniList username").error(error).ground(surface());
+        let opts = FieldOpts::new("AniList username").error(error);
         if ui.text_field_m3(id("ob-user", 0), Rect::new(x, y, w, FIELD_H), &mut field, &opts) == FieldAction::Submit {
             finish = true;
         }

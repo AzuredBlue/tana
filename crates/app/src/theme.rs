@@ -256,31 +256,31 @@ pub const CARD_H: f32 = 270.0;
 /// Poster 270 + gap 10 + meta 16 + gap 4 + title 40.
 pub const CARD_TOTAL_H: f32 = 340.0;
 pub const CARD_GAP: f32 = 20.0;
-/// M3 shape `medium`.
-pub const POSTER_RADIUS: f32 = 12.0;
+/// M3 shape `large`.
+pub const POSTER_RADIUS: f32 = 16.0;
 
 // ---- type (the M3 scale, `Ty` = style + line height) ------------------------------------------
 
-pub const WORDMARK: Ty = ty::TITLE_LARGE.emphasized();
+pub const WORDMARK: Ty = ty::TITLE_LARGE;
 pub const NAV_TAB: Ty = ty::TITLE_SMALL;
-pub const PAGE_TITLE: Ty = ty::HEADLINE_MEDIUM.semibold();
-/// Section titles: headline small, weight 600, drawn in `primary`.
-pub const ROW_HEADING: Ty = ty::HEADLINE_SMALL.semibold();
+pub const PAGE_TITLE: Ty = ty::HEADLINE_SMALL;
+/// Section titles, drawn in `primary`.
+pub const ROW_HEADING: Ty = ty::TITLE_LARGE;
 pub const ROW_COUNT: Ty = ty::BODY_MEDIUM;
 pub const CARD_TITLE: Ty = ty::TITLE_SMALL;
 pub const CARD_META: Ty = ty::BODY_SMALL;
-pub const POSTER_NAME: Ty = ty::TITLE_LARGE.emphasized();
+pub const POSTER_NAME: Ty = ty::TITLE_LARGE;
 pub const BODY: Ty = ty::BODY_LARGE;
 pub const UI_MED: Ty = ty::LABEL_LARGE;
 pub const UI: Ty = ty::BODY_MEDIUM;
 pub const HINT: Ty = ty::BODY_SMALL;
-pub const SHOW_TITLE: Ty = Ty::new(Weight::Bold, 36.0, 44.0, 0.0);
-pub const SHOW_ALT_TITLE: Ty = ty::TITLE_MEDIUM;
+pub const SHOW_TITLE: Ty = ty::DISPLAY_SMALL;
+pub const SHOW_ALT_TITLE: Ty = Ty::new(Weight::Medium, 16.0, 24.0);
 pub const SHOW_SYNOPSIS: Ty = ty::BODY_LARGE;
 pub const LABEL_MEDIUM: Ty = ty::LABEL_MEDIUM;
 pub const LABEL_LARGE: Ty = ty::LABEL_LARGE;
 /// The continue hero's title.
-pub const HERO_TITLE: Ty = Ty::new(Weight::Bold, 40.0, 48.0, 0.0);
+pub const HERO_TITLE: Ty = ty::HEADLINE_LARGE;
 
 /// Makes `seed` the app seed of this thread, as if a frame had applied it (tests).
 #[cfg(test)]

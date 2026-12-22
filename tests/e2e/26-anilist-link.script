@@ -7,9 +7,7 @@ wait 800
 expect_route show:Blue Box Season 2
 expect_eq opened 
 # the link button sits right after the title
-move 591 234
-wait 100
-click 591 234
+tap show-anilist
 expect_eq opened https://anilist.co/anime/178680
 # Tab walks the title bar and the page controls in paint order: the link is the 8th stop
 key Tab
