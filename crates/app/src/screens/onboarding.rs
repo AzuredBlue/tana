@@ -117,7 +117,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             st.onboarding.step = 1;
         }
         y += 40.0 + 16.0;
-        forms::manual_path(ui, st, out, &Target::Library, x, y, w, false);
+        forms::manual_path(ui, st, out, &Target::Library, x, y, w, None);
     } else {
         y += 12.0;
         let saved = st.settings.anilist_user.clone();

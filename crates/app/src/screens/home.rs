@@ -7,7 +7,7 @@ use tana_core::library::{Shelf, Show};
 use crate::clock::now;
 use tana_kit::hct::{scheme_dark, tinted};
 use tana_kit::ui::id;
-use tana_kit::{Align, Button, ButtonSize, ButtonVariant, Color, Cursor, HScroll, Icon, IconButton, IconVariant, Palette, Rect, Scroll, Source, Ui, Variant};
+use tana_kit::{Align, Button, ButtonSize, ButtonVariant, Color, Cursor, HScroll, Icon, IconButton, IconVariant, ImageCache, Motion, Palette, Rect, Scroll, Source, Ui, Variant, ty};
 
 use super::card;
 use crate::action::Action;
@@ -21,6 +21,17 @@ pub struct State {
     /// Row scroll positions by row key; kept while the app runs.
     pub rows: HashMap<u32, HScroll>,
     search: Option<Search>,
+    /// The hero's decoded banner: its cache key and the size it was decoded at.
+    banner: Option<(u64, (u32, u32))>,
+}
+
+impl State {
+    /// Home was left: free the hero's banner.
+    pub fn drop_banner(&mut self, images: Option<&mut ImageCache>) {
+        if let (Some((key, _)), Some(c)) = (self.banner.take(), images) {
+            c.remove(key);
+        }
+    }
 }
 
 struct Search {
@@ -36,6 +47,22 @@ thread_local! {
 const STEP: f32 = CARD_W + CARD_GAP;
 /// The continue hero: poster 270 plus 16 above and below.
 const HERO_H: f32 = 302.0;
+const HERO_PAD: f32 = 16.0;
+/// From the hero's poster to its text, and from the text to the picture.
+const TEXT_GAP: f32 = 28.0;
+const PICTURE_GAP: f32 = 24.0;
+/// The narrowest text column beside which the hero still shows the banner.
+const TEXT_MIN_W: f32 = 420.0;
+/// Cache keys of the hero's banner: apart from posters (AniList ids), the show page's banners
+/// (bit 40) and the show settings' thumbnails (bit 41).
+const HERO_BANNER_KEY: u64 = 1 << 42;
+
+/// The width of the banner picture in a hero `hero_w` wide, or none when the text column would
+/// be left too narrow. In steps of 8, so a window drag does not decode on every frame.
+fn banner_width(hero_w: f32) -> Option<f32> {
+    let w = (hero_w * 0.38 / 8.0).floor() * 8.0;
+    (hero_w - 2.0 * HERO_PAD - CARD_W - TEXT_GAP - PICTURE_GAP - w >= TEXT_MIN_W).then_some(w)
+}
 
 #[inline(never)]
 pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
@@ -68,12 +95,13 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     let cols = (view.w / STEP).ceil() as usize + 2;
     let rows_in_view = ((view.h + CARD_TOTAL_H) / (CARD_TOTAL_H + 80.0)).ceil() as usize;
     if search.is_none() {
-        card::set_budget(st, cols * rows_in_view + 1);
+        let picture = hero.and(banner_width(view.w - 2.0 * GUTTER)).map_or(0.0, |w| w * CARD_H * st.scale * st.scale * 4.0);
+        card::set_budget(st, cols * rows_in_view + 1, picture as usize);
     }
 
-    ui.vscroll(id("home-scroll", 0), view, &mut scroll, |ui, y0| {
+    ui.vscroll_inset(id("home-scroll", 0), view, PANE_RADIUS, &mut scroll, |ui, y0| {
         let w = view.w;
-        let mut y = y0 + 24.0;
+        let mut y = y0 + 20.0;
         if let Some(Search { query: filter, hits, .. }) = &search {
             let b = ui.tx.baseline_in(y, PAGE_TITLE.lh, &PAGE_TITLE.s);
             let tw = ui.tx.draw_ellipsis(ui.p, &format!("Results for \u{201c}{filter}\u{201d}"), GUTTER, b, w - 160.0, &PAGE_TITLE.s, on_surface());
@@ -96,10 +124,10 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         y = missing_notice(ui, st, out, y, w);
         if let Some(idx) = hero {
             hero_slot(ui, st, out, &shelf, idx, Rect::new(GUTTER, y, w - 2.0 * GUTTER, HERO_H));
-            y += HERO_H + 32.0;
+            y += HERO_H + 16.0;
         } else if !rows.iter().any(|r| r.key == 1 || r.key == 2) {
-            ui.text(Rect::new(GUTTER, y, w - 64.0, 24.0), "You're all caught up.", &BODY.s, on_surface_variant(), Align::Left);
-            y += 24.0 + 32.0;
+            ui.text(Rect::new(GUTTER, y, w - 2.0 * GUTTER, 24.0), "You're all caught up.", &BODY.s, on_surface_variant(), Align::Left);
+            y += 24.0 + 24.0;
         }
         let mut row_ys: Vec<f32> = Vec::new();
         for (ri, row) in rows.iter().enumerate() {
@@ -141,7 +169,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
                     }
                 }
             });
-            y += CARD_TOTAL_H + 32.0;
+            y += CARD_TOTAL_H + 24.0;
         }
         // arrows move the focus between the cards of the rows
         if ui.arrow_pending() && let Some(at) = rows.iter().enumerate().find_map(|(ri, row)| {
@@ -190,7 +218,7 @@ fn empty_state(ui: &mut Ui, st: &AppState, out: &mut Vec<Action>, view: Rect) {
     y += lines.max(1) as f32 * BODY.lh + 24.0;
     let open = Button::new(id("empty-settings", 0), "Open settings").icon(Icon::Gear).variant(ButtonVariant::Filled).size(ButtonSize::S);
     if open.show_at(ui, x, y).clicked {
-        out.push(Action::OpenSheet(crate::state::Sheet::AppSettings));
+        out.push(Action::Open(Route::Settings));
     }
 }
 
@@ -204,7 +232,7 @@ fn missing_notice(ui: &mut Ui, st: &AppState, out: &mut Vec<Action>, y: f32, w: 
     let tw = ui.tx.draw_ellipsis(ui.p, &text, GUTTER, ui.tx.baseline_in(y, 32.0, &BODY.s), (w - 2.0 * GUTTER - bw).max(80.0), &BODY.s, tertiary());
     let b = Button::new(id("missing-settings", 0), "Open settings").variant(ButtonVariant::Text).size(ButtonSize::XS);
     if b.show_at(ui, GUTTER + tw + 8.0, y).clicked {
-        out.push(Action::OpenSheet(crate::state::Sheet::AppSettings));
+        out.push(Action::Open(Route::Settings));
     }
     y + 32.0 + 16.0
 }
@@ -267,6 +295,43 @@ fn hero_colours(seed: Option<u32>, base: &Palette) -> Palette {
     }
 }
 
+/// The show's banner at the right of the hero `r`, cropped to the poster's height. The slot is
+/// there as soon as the show is known to have a banner, so nothing moves when it arrives; the
+/// picture fades in. Returns the slot.
+fn hero_banner(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shelf, show: &Show, r: Rect) -> Option<Rect> {
+    let width = banner_width(r.w)?;
+    let media = show.media.as_ref()?;
+    let path = show.banner.as_ref().or_else(|| st.banners.get(&media.id)).cloned();
+    if path.is_none() && media.banner_url.is_none() {
+        return None;
+    }
+    let slot = Rect::new(r.right() - HERO_PAD - width, r.y + HERO_PAD, width, CARD_H);
+    let Some(path) = path else {
+        // the boot shelf has no addresses, so this is after the first scan
+        if !shelf.provisional {
+            card::want_banner(st, out, show);
+        }
+        return Some(slot);
+    };
+    let size = ((slot.w * st.scale).round() as u32, (slot.h * st.scale).round() as u32);
+    let key = HERO_BANNER_KEY | media.id as u64;
+    let cache = st.images.as_mut()?;
+    if st.home.banner != Some((key, size))
+        && let Some((old, _)) = st.home.banner.replace((key, size))
+    {
+        cache.remove(old);
+    }
+    let image = cache.get(key);
+    if image.is_none() && !cache.knows(key) {
+        cache.request(key, Source::Thumbed(path), size.0, size.1);
+    }
+    if let Some(img) = image {
+        let a = ui.animate_from(id("hero-banner", media.id as u32), 0.0, 1.0, Motion::EFFECTS_DEFAULT).clamp(0.0, 1.0);
+        ui.p.draw_image_cropped(&img, slot, [16.0; 4], a);
+    }
+    Some(slot)
+}
+
 /// The continue slot: the show's poster and title, where the user is, and Play for the next
 /// episode as the one big action, on a container in the show's own colour.
 fn hero_slot(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shelf, idx: usize, r: Rect) {
@@ -282,9 +347,10 @@ fn hero_slot(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shel
     let hc = SeedFade::step(&mut fade, ui, "hero-colours", owner, fade_key(seed), target, target);
     HERO_FADE.set(fade);
     ui.p.fill_rounded_rect(r, 28.0, hc.surface_container_high);
+    let banner = hero_banner(ui, st, out, shelf, show, r);
 
     // the poster (the card's decoded image: nothing extra is held for the hero)
-    let poster = Rect::new(r.x + 16.0, r.y + 16.0, CARD_W, CARD_H);
+    let poster = Rect::new(r.x + HERO_PAD, r.y + HERO_PAD, CARD_W, CARD_H);
     let (pw, ph) = st.poster_px();
     let image = match (card::poster_key(show), &show.poster, st.images.as_mut()) {
         (Some(k), Some(path), Some(cache)) => {
@@ -302,10 +368,14 @@ fn hero_slot(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shel
         }
         ui.p.stroke_rounded_rect(poster, 16.0, edge());
     }
+    let tx = poster.right() + TEXT_GAP;
+    let tw = (banner.map_or(r.right() - HERO_PAD, |b| b.x - PICTURE_GAP) - tx).max(80.0);
+    // the title takes two lines; one that does not fit is set smaller, on three
+    let (style, max) = if ui.tx.wrap(&show.title, tw, 3, &HERO_TITLE.s).len() <= 2 { (HERO_TITLE, 2) } else { (ty::HEADLINE_MEDIUM, 3) };
+    let top = poster.y + 8.0;
+    let lines = ui.text_wrapped(Rect::new(tx, top, tw, 0.0), max, style.lh, &show.title, &style.s, hc.on_surface);
+    let title_r = Rect::new(tx, top, tw, lines.max(1) as f32 * style.lh);
     // poster and title open the show
-    let tx = poster.right() + 32.0;
-    let tw = (r.right() - 32.0 - tx).max(80.0);
-    let title_r = Rect::new(tx, r.y + 52.0, tw, HERO_TITLE.lh);
     for (k, hit) in [poster, title_r].into_iter().enumerate() {
         let resp = ui.interact(id("hero-open", k as u32 + 1), hit);
         if resp.hovered {
@@ -318,24 +388,23 @@ fn hero_slot(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shel
     }
 
     // where the user is
-    let when = if show.last_watched_at > 0 {
-        crate::clock::since(show.last_watched_at, now());
-        format!("Watched {}", ago(now() - show.last_watched_at))
-    } else {
-        String::new()
-    };
-    let b = ui.tx.baseline_in(r.y + 32.0, 20.0, &LABEL_LARGE.s);
-    ui.tx.draw_ellipsis(ui.p, &when, tx, b, tw, &LABEL_LARGE.s, hc.primary);
-    let b = ui.tx.baseline_in(title_r.y, HERO_TITLE.lh, &HERO_TITLE.s);
-    ui.tx.draw_ellipsis(ui.p, &show.title, tx, b, tw, &HERO_TITLE.s, hc.on_surface);
-    let b = ui.tx.baseline_in(r.y + 104.0, 24.0, &SHOW_ALT_TITLE.s);
-    ui.tx.draw_ellipsis(ui.p, &card::meta_left(show, now()), tx, b, tw, &SHOW_ALT_TITLE.s, hc.on_surface_variant);
-    // progress: a line of text over an M3 linear progress indicator (track and indicator 4 px,
-    // 4 px apart)
+    let meta = Rect::new(tx, title_r.bottom() + 8.0, tw, SHOW_ALT_TITLE.lh);
+    card::meta_line(ui, meta, &card::meta_left(show, now()), &SHOW_ALT_TITLE.s, hc.on_surface_variant, hc.on_surface);
+    // progress: an M3 linear progress indicator (track and indicator 4 px, 4 px apart) with the
+    // count beside it, or under it in a narrow column
     if let Some(total) = show.total_episodes.filter(|&t| t > 1) {
-        let b = ui.tx.baseline_in(r.y + 150.0, 20.0, &UI.s);
-        ui.tx.draw(ui.p, &format!("{} of {total} watched", show.progress), tx, b, &UI.s, hc.on_surface_variant);
-        let track = Rect::new(tx, r.y + 178.0, tw.min(320.0), 4.0);
+        let mut line = format!("{} of {total} watched", show.progress);
+        if show.last_watched_at > 0 {
+            crate::clock::since(show.last_watched_at, now());
+            let secs = now() - show.last_watched_at;
+            let last = if secs < 60 { "" } else { "last " };
+            line = format!("{line}, {last}{}", ago(secs));
+        }
+        let y = meta.bottom() + 12.0;
+        let track = Rect::new(tx, y + (HINT.lh - 4.0) / 2.0, tw.min(240.0), 4.0);
+        let beside = track.w + 16.0 + ui.measure(&line, &HINT.s) <= tw;
+        let count = if beside { Rect::new(track.right() + 16.0, y, tw - track.w - 16.0, HINT.lh) } else { Rect::new(tx, track.bottom() + 8.0, tw, HINT.lh) };
+        ui.text(count, &line, &HINT.s, hc.on_surface_variant, Align::Left);
         let done = (show.progress as f32 / total as f32).clamp(0.0, 1.0);
         let iw = ((track.w - 4.0) * done).max(4.0);
         ui.p.fill_rounded_rect(Rect::new(track.x, track.y, iw, 4.0), 2.0, hc.primary);
@@ -344,7 +413,7 @@ fn hero_slot(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shel
 
     // actions: Play (filled, 56), Show details (tonal), more (tonal icon button)
     ui.pal = hc;
-    let by = r.bottom() - 16.0 - 8.0 - 56.0;
+    let by = poster.bottom() - 8.0 - 56.0;
     let label = if card::is_movie(show) { "Play movie".to_string() } else { format!("Play episode {ep}") };
     let play = Button::new(id("hero-play", 0), &label).icon(Icon::Play).variant(ButtonVariant::Filled).size(ButtonSize::M);
     let pw = play.width(ui);
@@ -368,8 +437,15 @@ fn hero_slot(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shel
 mod tests {
     use tana_kit::hct::contrast_ratio as cr;
 
-    use super::{ago, hero_colours};
+    use super::{ago, banner_width, hero_colours};
     use crate::theme::{SEEDS, scheme_for, set_app_seed_for_test};
+
+    #[test]
+    fn the_hero_shows_the_banner_only_beside_a_wide_enough_text_column() {
+        assert_eq!(banner_width(1232.0), Some(464.0));
+        assert_eq!(banner_width(1392.0), Some(528.0));
+        assert_eq!(banner_width(952.0), None);
+    }
 
     #[test]
     fn ago_reads_naturally() {
@@ -396,7 +472,7 @@ mod tests {
                 for (what, fg, bg, want) in [
                     ("title on the hero", h.on_surface, ground, 7.0),
                     ("details on the hero", h.on_surface_variant, ground, 4.5),
-                    ("\"Watched\" line and progress in primary", h.primary, ground, 4.5),
+                    ("progress in primary", h.primary, ground, 4.5),
                     ("Play: on_primary on primary", h.on_primary, h.primary, 4.5),
                     ("tonal buttons: on_secondary_container on the track colour", h.on_secondary_container, h.secondary_container, 4.5),
                     ("the progress track against the hero", h.secondary_container, ground, 1.3),

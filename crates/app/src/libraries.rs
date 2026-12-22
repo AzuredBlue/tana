@@ -104,13 +104,13 @@ pub const NOT_ON_LIST: u32 = 6;
 /// 1. Continue (`CONTINUE`): the most recently watched show (the newer of tana's own progress
 ///    time and AniList's `updatedAt`, see `Show::last_watched_at`) whose next episode is on disk.
 ///    A caught-up show never takes it: the slot goes to the next show that has something to play.
-/// 2. Keep watching: the other started shows with their next episode on disk, same order, and
+/// 2. Continue watching: the other started shows with their next episode on disk, same order, and
 ///    the unstarted ones the list marks as watching (Current or Repeating).
-/// 3. Waiting for episodes: started shows with nothing to play yet, because the next episode
+/// 3. Ready to start: unstarted shows, and planned ones whatever their progress.
+/// 4. Waiting for episodes: started shows with nothing to play yet, because the next episode
 ///    has not aired or is not downloaded (finished shows are not waiting for anything).
-///    Rows 1 to 3 only hold shows being watched (AniList Current or Repeating, or no list status).
-/// 4. Ready to start (unstarted shows, and planned ones whatever their progress), Recently added
-///    per library.
+///    Rows 1, 2 and 4 only hold shows being watched (AniList Current or Repeating, or no list
+///    status). Then Recently added per library.
 /// 5. Paused and dropped: started shows with a folder whose AniList status is Paused or Dropped,
 ///    most recently watched first. They are in none of the rows above.
 /// 6. Not on your list (`NOT_ON_LIST`): downloaded shows the user's list does not hold (found by a
@@ -146,21 +146,7 @@ pub fn home_rows(shelf: &Shelf, libs: &[Library], assign: &[Option<usize>]) -> V
         let first = next.remove(pos);
         rows.push(HomeRow { key: CONTINUE, title: "Continue watching".into(), shows: vec![first], see_all: None });
     }
-    rows.push(HomeRow { key: 1, title: "Keep watching".into(), shows: cap(next), see_all: None });
-
-    let mut waiting: Vec<usize> = (0..shows.len())
-        .filter(|&i| {
-            let s = &shows[i];
-            let airing = s.media.as_ref().is_some_and(|m| m.next_airing.is_some());
-            with_folder(i)
-                && s.progress > 0
-                && s.next_episode.is_none()
-                && (s.is_behind() || airing)
-                && active(i)
-        })
-        .collect();
-    recent(&mut waiting);
-    rows.push(HomeRow { key: 4, title: "Waiting for episodes".into(), shows: cap(waiting), see_all: None });
+    rows.push(HomeRow { key: 1, title: "Continue watching".into(), shows: cap(next), see_all: None });
 
     let mut ready: Vec<usize> = (0..shows.len())
         .filter(|&i| {
@@ -175,6 +161,20 @@ pub fn home_rows(shelf: &Shelf, libs: &[Library], assign: &[Option<usize>]) -> V
         .collect();
     ready.sort_by_key(|&i| std::cmp::Reverse(shows[i].last_file_at));
     rows.push(HomeRow { key: 2, title: "Ready to start".into(), shows: cap(ready), see_all: None });
+
+    let mut waiting: Vec<usize> = (0..shows.len())
+        .filter(|&i| {
+            let s = &shows[i];
+            let airing = s.media.as_ref().is_some_and(|m| m.next_airing.is_some());
+            with_folder(i)
+                && s.progress > 0
+                && s.next_episode.is_none()
+                && (s.is_behind() || airing)
+                && active(i)
+        })
+        .collect();
+    recent(&mut waiting);
+    rows.push(HomeRow { key: 4, title: "Waiting for episodes".into(), shows: cap(waiting), see_all: None });
 
     for (li, lib) in libs.iter().enumerate().filter(|(_, l)| !l.hidden) {
         let mut v: Vec<usize> = (0..shows.len()).filter(|&i| assign[i] == Some(li)).collect();
@@ -301,7 +301,7 @@ mod tests {
         let rows = home_rows(&shelf, &libs, &assign);
         let row = |k: u32| rows.iter().find(|r| r.key == k).map(|r| r.shows.clone()).unwrap_or_default();
         assert_eq!(row(CONTINUE), [0]);
-        assert!(row(1).is_empty(), "paused and dropped shows are not in Keep watching");
+        assert!(row(1).is_empty(), "paused and dropped shows are not in Continue watching");
         assert!(row(4).is_empty(), "nor in Waiting for episodes");
         assert_eq!(row(5), [2, 1, 3], "most recently watched first, started shows only");
         let keys: Vec<u32> = rows.iter().map(|r| r.key).collect();
@@ -310,7 +310,7 @@ mod tests {
     }
 
     #[test]
-    fn planned_and_completed_shows_are_not_kept_watching() {
+    fn planned_and_completed_shows_are_not_continued() {
         let settings = Settings { library_dirs: vec!["/a/Anime".into()], ..Default::default() };
         let mut watching = show("/a/Anime", "", "Watching", false);
         (watching.progress, watching.next_episode, watching.last_watched_at, watching.list_status) =
@@ -326,8 +326,21 @@ mod tests {
         let rows = home_rows(&shelf, &libs, &assign);
         let row = |k: u32| rows.iter().find(|r| r.key == k).map(|r| r.shows.clone()).unwrap_or_default();
         assert_eq!(row(CONTINUE), [0]);
-        assert!(row(1).is_empty(), "planned and completed shows are not in Keep watching");
+        assert!(row(1).is_empty(), "planned and completed shows are not in Continue watching");
         assert_eq!(row(2), [1], "a planned show is ready to start, whatever its progress");
+    }
+
+    #[test]
+    fn what_can_be_played_comes_before_what_is_waited_for() {
+        let settings = Settings { library_dirs: vec!["/a/Anime".into()], ..Default::default() };
+        let mut waiting = show("/a/Anime", "", "Waiting", false);
+        waiting.media = Some(Media { next_airing: Some((4, 9_999)), ..Default::default() }.into());
+        (waiting.progress, waiting.next_episode, waiting.unwatched_downloaded) = (3, None, 0);
+        let ready = show("/a/Anime", "", "Ready", false);
+        let shelf = Shelf { shows: vec![waiting, ready], ..Default::default() };
+        let (libs, assign) = libraries(&shelf, &settings);
+        let keys: Vec<u32> = home_rows(&shelf, &libs, &assign).iter().map(|r| r.key).collect();
+        assert_eq!(keys, [2, 4, 100]);
     }
 
     #[test]

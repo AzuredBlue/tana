@@ -13,20 +13,25 @@ pub mod show;
 pub mod titlebar;
 
 use tana_kit::ui::id;
-use tana_kit::{Align, Button, Icon, Key, Motion, Rect, SnackTone, Ui};
+use tana_kit::{Align, Button, Icon, IconButton, Key, Motion, Rect, SnackTone, Ui};
 
 use crate::action::Action;
-use crate::state::{AppState, Route, Sheet, ToastKind};
+use crate::state::{AppState, Route, ToastKind};
 use crate::theme::*;
 
 /// One frame of the whole window.
 pub fn root(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
-    crate::theme::apply(ui, st.settings.theme_seed);
+    // a show page recolours the whole window with the show's colour
+    let page_seed = match &st.route {
+        Route::Show(key) => st.show(key).and_then(|s| s.accent_seed()).map(rgb_u32),
+        _ => None,
+    };
+    crate::theme::apply(ui, st.settings.theme_seed, page_seed);
     let (w, h) = ui.size;
     st.size = (w, h);
     st.content = Rect::new(0.0, BAR_H, w, h - BAR_H);
-    // tab order: the bar (layer 0), then the content, then a sheet
-    ui.focus_layer(1);
+    // tab order: the bar (layer 0), the page's Back button, the page, then a sheet
+    ui.focus_layer(2);
     // the wheel belongs to a sheet over the page, not to the page behind it
     ui.block_wheel(st.sheet_shown().is_some());
     match st.route.clone() {
@@ -34,18 +39,23 @@ pub fn root(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         Route::Library(_) => library::ui(ui, st, out),
         Route::Show(_) => show::ui(ui, st, out),
         Route::Onboarding => onboarding::ui(ui, st, out),
+        Route::Settings => settings_app::ui(ui, st, out),
     }
     transitions(ui, st);
     ui.block_wheel(false);
+    if matches!(st.route, Route::Show(_)) {
+        ui.focus_layer(1);
+        back_button(ui, st, out);
+    }
     ui.focus_layer(0);
     titlebar::ui(ui, st, out);
     let sliding_out = st.sheet.is_none();
     let before = out.len();
-    ui.focus_layer(2);
-    match st.sheet_shown().cloned() {
-        Some(Sheet::AppSettings) => settings_app::ui(ui, st, out),
-        Some(Sheet::ShowSettings(_)) => settings_show::ui(ui, st, out),
-        None => {}
+    ui.focus_layer(3);
+    if st.sheet_shown().is_some() {
+        settings_show::ui(ui, st, out);
+        // the sheet and its scrim stay inside the pane's rounded shape
+        titlebar::corners(ui, st.content);
     }
     if sliding_out {
         // a sheet on its way out takes no input
@@ -103,6 +113,24 @@ fn transitions(ui: &mut Ui, st: &mut AppState) {
     }
 }
 
+/// The show page's Back button, pinned to the pane's corner while the page scrolls.
+fn back_button(ui: &mut Ui, st: &AppState, out: &mut Vec<Action>) {
+    let r = Rect::new(st.content.x + 12.0, st.content.y + 12.0, 40.0, 40.0);
+    ui.p.fill_rounded_rect(r, 20.0, surface_container());
+    let b = IconButton::new(id("show-back", 0), Icon::Back).fit(40.0).show(ui, r);
+    if b.hovered {
+        let to = match st.back.last() {
+            Some(Route::Library(name)) => name.as_str(),
+            Some(Route::Settings) => "Settings",
+            _ => "Home",
+        };
+        ui.tooltip(&b, &format!("Back to {to}"));
+    }
+    if b.clicked {
+        out.push(Action::Back);
+    }
+}
+
 /// Keys no widget took.
 #[inline(never)]
 fn global_keys(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
@@ -112,11 +140,11 @@ fn global_keys(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         } else if !st.filter.text().is_empty() {
             st.filter.clear();
             ui.request_redraw();
-        } else if matches!(st.route, Route::Show(_)) {
+        } else if matches!(st.route, Route::Show(_) | Route::Settings) {
             out.push(Action::Back);
         }
     }
-    // Onboarding has no filter, no settings and nowhere to go back to; a sheet is modal.
+    // Onboarding has no filter, no settings and nowhere to go back to; the sheet is modal.
     let free = st.sheet.is_none() && st.route != Route::Onboarding;
     if (ui.key(Key::Char('/'), false, false) || ui.key(Key::Char('f'), true, false)) && free {
         ui.set_focus(Some(titlebar::filter_id()));
@@ -124,8 +152,8 @@ fn global_keys(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     if (ui.key(Key::Backspace, false, false) || ui.key(Key::Left, false, true)) && free {
         out.push(Action::Back);
     }
-    if ui.key(Key::Char(','), true, false) && st.route != Route::Onboarding && st.sheet.is_none() {
-        out.push(Action::OpenSheet(Sheet::AppSettings));
+    if ui.key(Key::Char(','), true, false) && free && st.route != Route::Settings {
+        out.push(Action::Open(Route::Settings));
     }
     // One window, so closing it quits.
     if ui.key(Key::Char('w'), true, false) || ui.key(Key::Char('q'), true, false) {

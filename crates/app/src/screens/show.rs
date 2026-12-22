@@ -14,18 +14,13 @@ use tana_core::scan::VideoFile;
 use tana_kit::ui::id;
 use tana_kit::{
     Align, Button, ButtonSize, ButtonVariant, Color, Cursor, GroupButton, Icon, IconButton, Image, ImageCache, ListItem, MenuItem, MenuResult, Motion,
-    Palette, Rect, Response, Scroll, Source, Ui, shape,
+    Rect, Response, Scroll, Source, Ui, shape,
 };
 
 use super::card;
 use crate::action::Action;
 use crate::state::{AppState, Route, Sheet, ToastKind};
 use crate::theme::*;
-
-thread_local! {
-    /// The page's accent scheme while it changes (page enter, colours read later).
-    static ACCENT_FADE: std::cell::Cell<Option<SeedFade>> = const { std::cell::Cell::new(None) };
-}
 
 /// Cache keys of banners: poster keys are AniList ids, so this bit keeps them apart.
 const BANNER_KEY: u64 = 1 << 40;
@@ -293,10 +288,6 @@ pub fn tidy_path(p: &std::path::Path) -> String {
 struct Page<'a> {
     show: &'a Show,
     key: &'a ShowKey,
-    /// The app scheme: controls that are not the show's own (back, settings, open folder).
-    base: Palette,
-    /// The banner-fade tint read from the banner, and how far it has faded in.
-    tint: Option<(Color, f32)>,
     banner: Option<Arc<Image>>,
     poster: Option<Arc<Image>>,
     provisional: bool,
@@ -362,28 +353,9 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
 
     let enter = ui.animate_from(id("show-enter", 0), 1.0, 0.0, Motion::EFFECTS_DEFAULT);
     let lift = ui.animate_from(id("show-lift", 0), 16.0, 0.0, Motion::SPATIAL_DEFAULT);
-    // per-show accent roles: from the colours read from the show's images (else AniList's
-    // cover colour), harmonized with the app seed; the surfaces stay on the app scheme. The page fades its accents
-    // in from the app's, and fades again if the colours are read while it is open.
-    let base = ui.pal;
-    let seed = show.accent_seed().map(rgb_u32);
-    let target = match seed.and_then(cached_accents) {
-        Some(a) => a.blend_into(&base, 1.0),
-        None => base,
-    };
-    let owner = media_id.map_or(u64::MAX, |m| m as u64);
-    let mut fade = ACCENT_FADE.take();
-    ui.pal = SeedFade::step(&mut fade, ui, "show-accent", owner, fade_key(seed), base, target);
-    ACCENT_FADE.set(fade);
-    // the banner fades into the page through the show's tint, so the page carries on from it
-    let tint_c = show.tint_seed().map(|c| harmonized(rgb_u32(c)));
-    let tint_t = ui.animate(id("show-tint", owner as u32), f32::from(tint_c.is_some()), Motion::EFFECTS_DEFAULT).clamp(0.0, 1.0);
-    let tint = tint_c.map(|c| (c, tint_t));
     let page = Page {
         show,
         key: &key,
-        tint,
-        base,
         banner,
         poster,
         provisional: shelf.provisional,
@@ -392,12 +364,11 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
 
     let mut scroll = std::mem::take(&mut st.show.scroll);
     let mut menu_anchor = None;
-    ui.vscroll(id("show-scroll", 0), view, &mut scroll, |ui, y0| draw(ui, st, out, &page, view, y0, &mut menu_anchor));
+    ui.vscroll_inset(id("show-scroll", 0), view, PANE_RADIUS, &mut scroll, |ui, y0| draw(ui, st, out, &page, view, y0, &mut menu_anchor));
     st.show.scroll = scroll;
     if enter > 0.004 {
         ui.p.fill_rect(view, surface().fade(enter));
     }
-    ui.pal = base;
 
     if st.show.menu
         && let Some(anchor) = menu_anchor
@@ -430,31 +401,18 @@ fn draw(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, view: 
     if let Some(img) = &pg.banner {
         let iw = img.w as f32 / st.scale;
         ui.p.draw_image(img, Rect::new((w - iw) / 2.0, y0, iw, BANNER_H), 0.0, 1.0, false);
-        // dimmed with, then faded through, a dark shade of the banner's own tint (when read),
-        // ending on the page ground: one fade in two stops
+        // dimmed, ending on the page ground: one fade in two stops
         let ground = surface();
-        let shade = match pg.tint {
-            Some((c, t)) => ground.lerp(c, 0.35 * t),
-            None => ground,
-        };
-        ui.p.fill_rect(Rect::new(0.0, y0, w, BANNER_H), shade.fade(0.35));
+        ui.p.fill_rect(Rect::new(0.0, y0, w, BANNER_H), ground.fade(0.35));
         let mid = y0 + 40.0 + (BANNER_H - 40.0) * 0.55;
-        ui.p.fill_gradient_v(Rect::new(0.0, y0 + 40.0, w, mid - y0 - 40.0), shade.fade(0.0), shade.fade(0.85));
-        ui.p.fill_gradient_v(Rect::new(0.0, mid, w, y0 + BANNER_H - mid), shade.fade(0.85), ground);
-    }
-    let accent = ui.pal;
-    ui.pal = pg.base;
-    let back = Rect::new(GUTTER, y0 + 16.0, 40.0, 40.0);
-    ui.p.fill_rounded_rect(back, 20.0, hud());
-    if IconButton::new(id("show-back", 0), Icon::ChevronLeft).fit(40.0).show(ui, back).clicked {
-        out.push(Action::Back);
+        ui.p.fill_gradient_v(Rect::new(0.0, y0 + 40.0, w, mid - y0 - 40.0), ground.fade(0.0), ground.fade(0.85));
+        ui.p.fill_gradient_v(Rect::new(0.0, mid, w, y0 + BANNER_H - mid), ground.fade(0.85), ground);
     }
     let settings = Button::new(id("show-settings", 0), "Show settings").icon(Icon::Sliders).variant(ButtonVariant::Tonal).size(ButtonSize::S);
     let sw = settings.width(ui);
     if settings.show(ui, Rect::new(w - GUTTER - sw, y0 + 16.0, sw, 40.0)).clicked {
         out.push(Action::OpenSheet(Sheet::ShowSettings(key.clone())));
     }
-    ui.pal = accent;
 
     // poster
     let poster = Rect::new(GUTTER, y0 + 120.0, CARD_W, CARD_H);
@@ -512,12 +470,10 @@ fn draw(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, view: 
     if media.is_none() && show.folder.is_some() {
         let note = "Not matched with an AniList entry.";
         let nw = ui.text(Rect::new(TEXT_X, ty + 252.0, text_w, 24.0), note, &BODY.s, on_surface_variant(), Align::Left);
-        let accent = std::mem::replace(&mut ui.pal, pg.base);
         let b = Button::new(id("show-match", 0), "Find a match").variant(ButtonVariant::Text).size(ButtonSize::XS);
         if b.show_at(ui, TEXT_X + nw + 4.0, ty + 248.0).clicked {
             out.push(Action::OpenSheet(Sheet::ShowSettings(key.clone())));
         }
-        ui.pal = accent;
     }
     // the facts sit in one `surface-container-high` card, no separators
     let facts = facts(show);
@@ -651,11 +607,9 @@ fn episodes(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, vi
     let open = Button::new(id("open-folder", 0), "Open folder").icon(Icon::Folder).variant(ButtonVariant::Tonal).size(ButtonSize::S);
     let ow = open.width(ui);
     let or = Rect::new(w - GUTTER - ow, y, ow, 40.0);
-    let accent = std::mem::replace(&mut ui.pal, pg.base);
     if open.show(ui, or).clicked {
         out.push(Action::OpenFolder(folder.path.clone()));
     }
-    ui.pal = accent;
     let path = tidy_path(&folder.path);
     let pw = ui.measure(&path, &HINT.s).min(360.0).min((or.x - GUTTER - tw - 80.0).max(0.0));
     let pb = ui.tx.baseline_in(y, 40.0, &HINT.s);

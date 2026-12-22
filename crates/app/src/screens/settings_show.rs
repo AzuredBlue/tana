@@ -235,7 +235,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             forms::pick_button(ui, st, out, id("ss-choose", 0), "Choose folder\u{2026}", Icon::Folder, Target::ShowFolder(key.clone()), ButtonVariant::Tonal, bx, y);
         }
         y += 40.0 + 12.0;
-        y = forms::manual_path(ui, st, out, &Target::ShowFolder(key.clone()), x, y, w, true);
+        y = forms::manual_path(ui, st, out, &Target::ShowFolder(key.clone()), x, y, w, Some(Action::CloseSheet));
         if linkable {
             let cur = folder.clone();
             let unlinked: Vec<_> = st.shelf.unlinked_folders.iter().filter(|p| Some(*p) != cur.as_ref()).take(40).cloned().collect();

@@ -1,34 +1,27 @@
-//! The 48 px top bar: wordmark, tabs, filter, sync status, settings and window controls.
-//! It is also the window's drag area.
+//! The 48 px top bar: wordmark, tabs, filter, AniList trouble, settings and window controls.
+//! It is also the window's drag area, and it rounds the top corners of the pane below it.
 
-use crate::clock::now;
 use tana_kit::ui::id;
-use tana_kit::{Align, Color, Cursor, FieldAction, Icon, IconButton, Motion, Rect, Ui};
+use tana_kit::{Align, Cursor, FieldAction, Icon, IconButton, IconVariant, Rect, Ui};
 use tana_kit::widgets::Id;
 
 use super::nav;
 use crate::action::Action;
-use crate::state::{AppState, Route, Sheet};
+use crate::state::{AppState, Route};
 use crate::theme::*;
+
+/// Hit width of a window button.
+const CONTROL_W: f32 = 46.0;
+const FILTER_W: f32 = 280.0;
 
 pub fn filter_id() -> Id {
     id("filter", 0)
 }
 
-fn sync_text(st: &AppState) -> (String, Color) {
-    let s = &st.status;
-    if !st.status_known {
-        // the engine reports within moments of the launch; until then there is nothing true to say
-        (String::new(), on_surface_variant())
-    } else if s.syncing {
-        ("Syncing\u{2026}".into(), on_surface_variant())
-    } else if s.error.is_some() || s.unknown_user {
-        ("Sync failed".into(), error())
-    } else if let Some(at) = s.last_synced {
-        (format!("Synced {}", super::forms::ago(at, now())), on_surface_variant())
-    } else {
-        ("Not synced yet".into(), on_surface_variant())
-    }
+/// Paints the bar's colour outside the rounded top corners of the pane, over whatever the page
+/// drew there.
+pub fn corners(ui: &mut Ui, pane: Rect) {
+    ui.p.fill_outside_rounded(pane, pane, [PANE_RADIUS, PANE_RADIUS, 0.0, 0.0], surface_container());
 }
 
 /// The window buttons at the right edge (not tab stops: the window manager has its own keys).
@@ -36,10 +29,10 @@ fn window_controls(ui: &mut Ui, st: &AppState, out: &mut Vec<Action>, x0: f32) {
     let max_icon = if st.maximized { Icon::WinRestore } else { Icon::WinMaximize };
     let controls = [(Icon::WinMinimize, 0), (max_icon, 1), (Icon::Close, 2)];
     for (i, (ic, kind)) in controls.into_iter().enumerate() {
-        let r = Rect::new(x0 + i as f32 * 46.0, 0.0, 46.0, BAR_H);
+        let r = Rect::new(x0 + i as f32 * CONTROL_W, 0.0, CONTROL_W, BAR_H);
         let resp = ui.interact(id("winctl", kind), r);
         if resp.hovered {
-            ui.p.fill_rect(r, if kind == 2 { error_container() } else { on_surface().fade(0.08) });
+            ui.p.fill_rounded_rect(r.centered(36.0, 36.0), 18.0, if kind == 2 { error_container() } else { on_surface().fade(0.08) });
         }
         ui.icon(r, ic, if resp.hovered { on_surface() } else { on_surface_variant() }, false);
         if resp.clicked {
@@ -52,11 +45,38 @@ fn window_controls(ui: &mut Ui, st: &AppState, out: &mut Vec<Action>, x0: f32) {
     }
 }
 
+/// Syncing needs no one, so the bar says nothing about it until it fails. Draws the trouble so
+/// that it ends at `right` and returns where it starts.
+fn trouble(ui: &mut Ui, st: &AppState, out: &mut Vec<Action>, right: f32) -> Option<f32> {
+    let unknown = st.status.unknown_user;
+    if !unknown && st.status.error.is_none() {
+        return None;
+    }
+    let text = if unknown { "AniList user not found" } else { "Can't reach AniList" };
+    let w = ui.measure(text, &HINT.s);
+    let r = Rect::new(right - w, (BAR_H - 32.0) / 2.0, w, 32.0);
+    let resp = if unknown { ui.control(id("sync-trouble", 0), r) } else { ui.interact(id("sync-trouble", 0), r) };
+    ui.text(r, text, &HINT.s, error(), Align::Left);
+    if unknown {
+        if resp.hovered {
+            ui.set_cursor(Cursor::Pointer);
+        }
+        ui.focus_ring(resp.id, r, 8.0);
+        if resp.clicked && st.route != Route::Settings {
+            out.push(Action::Open(Route::Settings));
+        }
+    } else if resp.hovered {
+        ui.tooltip(&resp, &super::forms::status_line(st).0);
+    }
+    Some(r.x)
+}
+
 #[inline(never)]
 pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     let (w, _) = ui.size;
     let bar = Rect::new(0.0, 0.0, w, BAR_H);
     ui.p.fill_rect(bar, surface_container());
+    corners(ui, st.content);
 
     // drag area: registered first, so everything else is on top of it
     let drag = ui.interact(id("drag", 0), bar);
@@ -66,7 +86,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
 
     // wordmark (a mouse shortcut for Home; the Home tab is the keyboard's)
     let ww = ui.measure("tana", &WORDMARK.s);
-    let wm = Rect::new(16.0, 0.0, ww, BAR_H);
+    let wm = Rect::new(20.0, 0.0, ww, BAR_H);
     let r = ui.interact(id("wordmark", 0), wm);
     if r.hovered {
         ui.set_cursor(Cursor::Pointer);
@@ -76,32 +96,23 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     }
     ui.text(wm, "tana", &WORDMARK.s, on_surface(), Align::Left);
 
-    let cx0 = w - 3.0 * 46.0;
+    let cx0 = w - 3.0 * CONTROL_W;
     if st.route == Route::Onboarding {
         window_controls(ui, st, out, cx0);
         return;
     }
 
-    // layout from the right: settings, refresh, sync status, filter
-    let gear = Rect::new(cx0 - 44.0, 4.0, 40.0, 40.0);
-    let refresh = Rect::new(gear.x - 4.0 - 40.0, 4.0, 40.0, 40.0);
-    let mut left = refresh.x;
-    let (sync, sync_c) = sync_text(st);
-    let sync_w = ui.measure(&sync, &HINT.s);
-    if w >= 1100.0 {
-        left = refresh.x - 12.0 - sync_w;
-    }
+    // layout from the right: settings, filter, trouble
+    let gear = Rect::new(cx0 - 4.0 - 40.0, 4.0, 40.0, 40.0);
     let fid = filter_id();
     let collapsed = w < 1000.0 && st.filter.text().is_empty() && !ui.is_focused(fid);
-    // a 36 high pill; it grows by 36 while it has focus or text
-    let grow = ui.animate(id("filter-grow", 0), if ui.is_focused(fid) || !st.filter.text().is_empty() { 36.0 } else { 0.0 }, Motion::SPATIAL_FAST);
-    let fw = if collapsed { 40.0 } else { 300.0 + grow };
-    let fr = if collapsed { Rect::new(left - 16.0 - fw, 4.0, fw, 40.0) } else { Rect::new(left - 16.0 - fw, 6.0, fw, 36.0) };
+    let fr = if collapsed { Rect::new(gear.x - 8.0 - 40.0, 4.0, 40.0, 40.0) } else { Rect::new(gear.x - 8.0 - FILTER_W, 8.0, FILTER_W, 32.0) };
+    let left = trouble(ui, st, out, fr.x - 12.0).unwrap_or(fr.x);
 
-    // drawn left to right, which is the tab order: tabs, filter, refresh, settings
-    let more = nav::ui(ui, st, out, 16.0 + ww + 24.0, fr.x - 16.0);
+    // drawn left to right, which is the tab order: tabs, filter, settings
+    let more = nav::ui(ui, st, out, wm.right() + 20.0, left - 16.0);
 
-    // filter field (a search button below 1000 px, expanding while it has focus or text)
+    // filter field (a search button below 1000 px, until it has focus or text)
     if collapsed {
         if IconButton::new(id("filter-btn", 0), Icon::Search).fit(40.0).show(ui, fr).clicked {
             ui.set_focus(Some(fid));
@@ -116,8 +127,8 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             }
             FieldAction::Changed => {
                 st.home.scroll.offset = 0.0;
-                // a show page has nothing to filter: typing goes back to the grid it came from
-                if matches!(st.route, Route::Show(_)) && !st.filter.text().is_empty() {
+                // these pages have nothing to filter: typing goes back to the one they came from
+                if matches!(st.route, Route::Show(_) | Route::Settings) && !st.filter.text().is_empty() {
                     out.push(Action::Back);
                 }
                 ui.request_redraw();
@@ -129,19 +140,12 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         }
     }
 
-    if w >= 1100.0 {
-        ui.text(Rect::new(left, 0.0, sync_w, BAR_H), &sync, &HINT.s, sync_c, Align::Right);
-    }
-    // while it syncs the button is disabled (38%)
-    let rr = IconButton::new(id("refresh", 0), Icon::Refresh).fit(40.0).enabled(!st.status.syncing).show(ui, refresh);
-    ui.tooltip(&rr, if sync.is_empty() { "Sync now" } else { &sync });
-    if rr.clicked {
-        out.push(Action::SyncNow);
-    }
-    let g = IconButton::new(id("gear", 0), Icon::Gear).fit(40.0).show(ui, gear);
+    let open = st.route == Route::Settings;
+    let (icon, variant) = if open { (Icon::GearFill, IconVariant::Tonal) } else { (Icon::Gear, IconVariant::Standard) };
+    let g = IconButton::new(id("gear", 0), icon).variant(variant).fit(40.0).show(ui, gear);
     ui.tooltip(&g, "Settings");
     if g.clicked {
-        out.push(Action::OpenSheet(Sheet::AppSettings));
+        out.push(if open { Action::Back } else { Action::Open(Route::Settings) });
     }
     window_controls(ui, st, out, cx0);
     if let Some(m) = more {

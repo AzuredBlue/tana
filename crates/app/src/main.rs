@@ -127,7 +127,10 @@ impl App for Tana {
                 self.st.set_scale(s);
                 cx.request_redraw();
             }
-            Event::CloseRequested => self.st.link.shutdown(),
+            Event::CloseRequested => {
+                self.st.leave_settings();
+                self.st.link.shutdown();
+            }
             Event::MouseDown { button: tana_kit::MouseButton::Back, .. } => {
                 action::apply(&mut self.st, cx, Action::Back);
                 cx.request_redraw();
@@ -205,10 +208,10 @@ impl Tana {
                 state::Route::Library(n) => format!("library:{n}"),
                 state::Route::Show(k) => format!("show:{}", title(k)),
                 state::Route::Onboarding => format!("onboarding:{}", st.onboarding.step),
+                state::Route::Settings => "settings".into(),
             },
             "sheet" => match &st.sheet {
                 None => "none".into(),
-                Some(state::Sheet::AppSettings) => "settings".into(),
                 Some(state::Sheet::ShowSettings(k)) => format!("show-settings:{}", title(k)),
             },
             "show" => match (&st.route, &st.sheet) {

@@ -25,12 +25,13 @@ pub enum Route {
     Library(String),
     Show(ShowKey),
     Onboarding,
+    /// The app settings.
+    Settings,
 }
 
 /// Panels over the current page.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Sheet {
-    AppSettings,
     ShowSettings(ShowKey),
 }
 
@@ -190,7 +191,7 @@ impl AppState {
             size: (1280.0, 800.0),
             content: Rect::default(),
             maximized: false,
-            filter: TextField::new("Filter"),
+            filter: TextField::new("Filter shows"),
             nav_more: false,
             card_menu: None,
             flight: None,
@@ -238,7 +239,10 @@ impl AppState {
                     self.route = Route::Show(s.key.clone());
                 }
             }
-            "settings" => self.sheet = Some(Sheet::AppSettings),
+            "settings" => {
+                self.route = Route::Settings;
+                self.link.send(Command::DetectPlayers);
+            }
             "show-settings" => {
                 if let Some(k) = first {
                     self.sheet = Some(Sheet::ShowSettings(k));
@@ -254,11 +258,13 @@ impl AppState {
         (self.libs, self.assign) = libraries::libraries(&self.shelf, &self.settings);
         self.rows = libraries::home_rows(&self.shelf, &self.libs, &self.assign);
         self.tints = self.shelf.shows.iter().map(card::title_tint).collect();
-        if let Route::Library(n) = &self.route
-            && !self.libs.iter().any(|l| &l.name == n && !l.hidden)
-            && !self.shelf.provisional
-        {
-            self.route = Route::Home;
+        if !self.shelf.provisional {
+            // a library hidden or gone is no page to be on, or to go back to
+            let gone = |r: &Route| matches!(r, Route::Library(n) if !self.libs.iter().any(|l| &l.name == n && !l.hidden));
+            self.back.retain(|r| !gone(r));
+            if gone(&self.route) {
+                self.route = Route::Home;
+            }
         }
     }
 
@@ -266,6 +272,7 @@ impl AppState {
         // Both a library folder and an AniList username are required. The onboarding screen
         // leaves by itself once the name checked out.
         if self.settings_loaded && !crate::screens::onboarding::complete(&self.settings) && self.route != Route::Onboarding {
+            self.leave_settings();
             self.route = Route::Onboarding;
             self.close_sheet();
             self.finish_sheet_exit();
@@ -290,9 +297,8 @@ impl AppState {
             }
         }
         for s in [&mut self.sheet, &mut self.sheet_exit].into_iter().flatten() {
-            if let Sheet::ShowSettings(k) = s {
-                fix(k);
-            }
+            let Sheet::ShowSettings(k) = s;
+            fix(k);
         }
         if let Some((k, _)) = &mut self.pending_play {
             fix(k);
@@ -321,7 +327,7 @@ impl AppState {
         // Cards across (the last one partly visible) and rows down (below the title bar; a row
         // is the heading plus a card plus the gap).
         let cols = (((size.0 as f32 - theme::GUTTER) / (theme::CARD_W + theme::CARD_GAP)).ceil() as usize).max(1);
-        let rows = (((size.1 as f32 - 48.0) / (theme::CARD_TOTAL_H + 80.0)).ceil() as usize).max(1);
+        let rows = (((size.1 as f32 - theme::BAR_H) / (theme::CARD_TOTAL_H + 72.0)).ceil() as usize).max(1);
         let mut cache = ImageCache::new(8 << 20, waker);
         for row in self.rows.iter().take(rows) {
             for &i in row.shows.iter().take(cols) {
@@ -348,10 +354,11 @@ impl AppState {
         }
     }
 
-    /// The top-level tab a page belongs to (a show keeps the tab it came from).
+    /// The top-level tab a page belongs to (a show keeps the tab it came from; the settings have
+    /// none).
     pub fn current_tab(&self) -> Route {
         match &self.route {
-            Route::Home | Route::Library(_) => self.route.clone(),
+            Route::Home | Route::Library(_) | Route::Settings => self.route.clone(),
             _ => self.back.iter().rev().find(|r| matches!(r, Route::Home | Route::Library(_))).cloned().unwrap_or(Route::Home),
         }
     }
@@ -582,7 +589,7 @@ mod tests {
         assert!(st.on_engine(Event::Shelf(shelf(vec![changed.clone()]))));
 
         // an open sheet or page reads more of the show: always repaint
-        st.sheet = Some(Sheet::AppSettings);
+        st.sheet = Some(Sheet::ShowSettings(k.clone()));
         assert!(st.on_engine(Event::Shelf(shelf(vec![changed.clone()]))));
         st.sheet = None;
         st.route = Route::Show(k);

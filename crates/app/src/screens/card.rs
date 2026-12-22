@@ -1,10 +1,10 @@
-//! The poster card, the justified grid and the gear menu.
+//! The poster card, the grid and the card menu.
 
 use tana_core::engine::Command;
 use tana_core::library::{Shelf, Show};
 use crate::clock::now;
 use tana_kit::ui::id;
-use tana_kit::{Align, Button, ButtonSize, ButtonVariant, Color, Cursor, Grid, Icon, MenuItem, MenuResult, Motion, Rect, Source, Ui};
+use tana_kit::{Align, Button, ButtonSize, ButtonVariant, Color, Cursor, Grid, Icon, Key, MenuItem, MenuResult, Motion, Rect, Source, TextStyle, Ui, Weight};
 
 use crate::action::Action;
 use crate::state::{AppState, CardMenu, Route, Sheet};
@@ -33,28 +33,40 @@ pub fn meta_left(show: &Show, now: i64) -> String {
     }
     if let Some(ep) = show.next_episode {
         return match show.unwatched_downloaded {
-            0 | 1 => format!("Episode {ep} next"),
-            n => format!("Episode {ep} next, {n} ready"),
+            0 | 1 => format!("Ep {ep} next"),
+            n => format!("Ep {ep} next, {n} ready"),
         };
     }
     if show.total_episodes.is_some_and(|t| t > 0 && show.progress >= t) {
         return "All watched".into();
     }
     if let Some(ep) = show.next_missing() {
-        return format!("Episode {ep} not downloaded");
+        return format!("Ep {ep} not downloaded");
     }
     if let Some((ep, at)) = show.media.as_ref().and_then(|m| m.next_airing) {
         let secs = at - now;
         if secs > 0 {
             crate::clock::until(at, now);
             return match secs / 3600 {
-                0..=23 => format!("Episode {ep} airs in {} h", (secs / 3600).max(1)),
-                24..=47 => format!("Episode {ep} airs tomorrow"),
-                h => format!("Episode {ep} airs in {} days", h / 24),
+                0..=23 => format!("Ep {ep} airs in {} h", (secs / 3600).max(1)),
+                24..=47 => format!("Ep {ep} airs tomorrow"),
+                h => format!("Ep {ep} airs in {} days", h / 24),
             };
         }
     }
     "Up to date".into()
+}
+
+/// The bytes of the leading episode ("Ep 8") of a `meta_left` line, 0 when it has none.
+fn episode_prefix(line: &str) -> usize {
+    line.strip_prefix("Ep ").map_or(0, |n| 3 + n.find(|c: char| !c.is_ascii_digit()).unwrap_or(n.len()))
+}
+
+/// A `meta_left` line in `r`: the episode in SemiBold `strong`, the rest in `st` and `rest`.
+pub fn meta_line(ui: &mut Ui, r: Rect, line: &str, st: &TextStyle, rest: Color, strong: Color) {
+    let (episode, tail) = line.split_at(episode_prefix(line));
+    let w = if episode.is_empty() { 0.0 } else { ui.text(r, episode, &st.weighted(Weight::SemiBold), strong, Align::Left) };
+    ui.text(Rect::new(r.x + w, r.y, (r.w - w).max(0.0), r.h), tail, st, rest, Align::Left);
 }
 
 /// The right caption: `5/12`, `7/?`, or the year for a film.
@@ -139,11 +151,12 @@ pub fn near(ui: &Ui, r: Rect, mx: f32, my: f32) -> bool {
     !r.intersect(&Rect::new(c.x - mx, c.y - my, c.w + 2.0 * mx, c.h + 2.0 * my)).is_empty()
 }
 
-/// Sizes the poster cache to `cards` decoded posters (the visible ones plus look-ahead).
-pub fn set_budget(st: &mut AppState, cards: usize) {
+/// Sizes the image cache to `cards` decoded posters (the visible ones plus look-ahead) and
+/// `extra` bytes of other pictures on the page.
+pub fn set_budget(st: &mut AppState, cards: usize, extra: usize) {
     let (w, h) = st.poster_px();
     if let Some(c) = &mut st.images {
-        c.set_budget(cards.max(4) * (w * h * 4) as usize);
+        c.set_budget(cards.max(4) * (w * h * 4) as usize + extra);
         c.trim();
     }
 }
@@ -151,7 +164,7 @@ pub fn set_budget(st: &mut AppState, cards: usize) {
 /// The loading state of a page: a heading block and a row of poster-sized blocks on
 /// `surface-container`. Static (nothing animates), so the page costs no frames while it waits.
 pub fn skeleton_rows(ui: &mut Ui, view: Rect, rows: usize) {
-    let mut y = view.y + 24.0;
+    let mut y = view.y + 20.0;
     for _ in 0..rows {
         ui.p.fill_rounded_rect(Rect::new(GUTTER, y + 8.0, 200.0, 24.0), 12.0, surface_container());
         y += 48.0;
@@ -159,13 +172,24 @@ pub fn skeleton_rows(ui: &mut Ui, view: Rect, rows: usize) {
         for i in 0..n {
             let x = GUTTER + i as f32 * (CARD_W + CARD_GAP);
             ui.p.fill_rounded_rect(Rect::new(x, y, CARD_W, CARD_H), POSTER_RADIUS, surface_container());
-            ui.p.fill_rounded_rect(Rect::new(x, y + CARD_H + 12.0, CARD_W * 0.55, 12.0), 6.0, surface_container());
-            ui.p.fill_rounded_rect(Rect::new(x, y + CARD_H + 32.0, CARD_W * 0.85, 14.0), 7.0, surface_container());
+            ui.p.fill_rounded_rect(Rect::new(x + 8.0, y + CARD_H + 13.0, CARD_W * 0.55, 12.0), 6.0, surface_container());
+            ui.p.fill_rounded_rect(Rect::new(x + 8.0, y + CARD_H + 35.0, CARD_W * 0.85, 14.0), 7.0, surface_container());
         }
-        y += CARD_TOTAL_H + 32.0;
+        y += CARD_TOTAL_H + 24.0;
         if y > view.bottom() {
             break;
         }
+    }
+}
+
+/// Asks for the show's banner when there is none yet, once per run.
+pub fn want_banner(st: &mut AppState, out: &mut Vec<Action>, show: &Show) {
+    if let Some(mid) = show.media.as_ref().map(|m| m.id)
+        && show.banner.is_none()
+        && !st.banners.contains_key(&mid)
+        && st.banners_asked.insert(mid)
+    {
+        out.push(Action::Engine(Command::WantBanner { media_id: mid }));
     }
 }
 
@@ -213,23 +237,20 @@ pub fn card(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shelf
     }
     let greyed = show.folder.is_none();
     let n = scope << 16 | idx as u32;
-    let (cid, gid, pid, lid) = (id("card", n), id("card-gear", n), id("card-play", n), id("card-link", n));
+    let (cid, pid, lid) = (id("card", n), id("card-play", n), id("card-link", n));
     let resp = ui.control(cid, rect);
     if resp.hovered {
         ui.set_cursor(Cursor::Pointer);
     }
     // keyboard focus on the card or one of its controls counts as hover, so Tab can walk from
-    // the card to its gear and Play without them vanishing under the focus
-    let focused = [cid, gid, pid, lid].iter().any(|&i| ui.is_focused(i));
-    let hover = st.force_hover == Some(idx) || ui.hover_any(&[cid, gid, pid, lid]) || focused;
-    // the show page's banner (and the colours read from it) is fetched ahead, once per show
-    if hover
-        && let Some(mid) = show.media.as_ref().map(|m| m.id)
-        && show.banner.is_none()
-        && !st.banners.contains_key(&mid)
-        && st.banners_asked.insert(mid)
-    {
-        out.push(Action::Engine(Command::WantBanner { media_id: mid }));
+    // the card to Play without it vanishing under the focus
+    let focused = [cid, pid, lid].iter().any(|&i| ui.is_focused(i));
+    let hover = st.force_hover == Some(idx) || ui.hover_any(&[cid, pid, lid]) || focused;
+    // where a right click on the card or its controls, or the menu key, asks for the menu
+    let mut menu_at = None;
+    // the show page's banner (and the colours read from it) is fetched ahead
+    if hover {
+        want_banner(st, out, show);
     }
     if resp.clicked {
         out.push(Action::Open(Route::Show(show.key.clone())));
@@ -237,8 +258,13 @@ pub fn card(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shelf
     }
 
     // `p` plays the focused card's next episode
-    if !greyed && ui.is_focused(cid) && let Some(ep) = show.next_episode && ui.key(tana_kit::Key::Char('p'), false, false) {
+    if !greyed && ui.is_focused(cid) && let Some(ep) = show.next_episode && ui.key(Key::Char('p'), false, false) {
         out.push(Action::Play { key: show.key.clone(), episode: ep });
+    }
+    if resp.context_clicked {
+        menu_at = Some(menu_at_pointer(ui));
+    } else if focused && ui.key(Key::Menu, false, false) {
+        menu_at = Some(Rect::new(x + CARD_W - 40.0, y + 8.0, 32.0, 32.0));
     }
 
     // poster (left to the flight while it comes back here from the show page)
@@ -274,36 +300,30 @@ pub fn card(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shelf
     }
     ui.focus_ring(cid, poster, POSTER_RADIUS);
 
-    // hover controls: the gear and the Play burst fade in and out with the hover (the poster
-    // itself never moves); they take clicks only while the card is hovered
+    // the hover control, Play (or Link folder), fades in and out with the hover (the poster
+    // itself never moves); it takes clicks only while the card is hovered
     if hover || fade > 0.002 {
-        let gear = Rect::new(x + CARD_W - 40.0, y + 8.0, 32.0, 32.0);
-        if hover {
-            let g = ui.control(gid, gear);
-            if g.hovered {
-                ui.set_cursor(Cursor::Pointer);
-            }
-            ui.tooltip(&g, "More");
-            if g.clicked {
-                out.push(Action::CardMenu(Some(CardMenu { key: show.key.clone(), anchor: gear })));
-            }
-        }
-        ui.p.fill_rounded_rect(gear, 16.0, if ui.hovered(gid) { hud_hover() } else { hud() }.fade(fade));
-        ui.icon_sized(gear, Icon::Gear, 16.0, on_surface().fade(fade), false);
-        ui.focus_ring(gid, gear, 16.0);
-        let target = if greyed { None } else { show.next_episode };
         if greyed {
             if hover {
                 let btn = Button::new(lid, "Link folder").variant(ButtonVariant::Filled).size(ButtonSize::S);
                 let w = btn.width(ui);
-                if btn.show(ui, poster.centered(w, 40.0)).clicked {
+                let b = btn.show(ui, poster.centered(w, 40.0));
+                if b.clicked {
                     out.push(Action::OpenSheet(Sheet::ShowSettings(show.key.clone())));
                 }
+                if b.context_clicked {
+                    menu_at = Some(menu_at_pointer(ui));
+                }
             }
-        } else if let Some(ep) = target {
+        } else if let Some(ep) = show.next_episode {
             let luma = image.as_deref().map(centre_luma);
-            play_burst(ui, (pid, n), poster, (hover, fade), luma, ||out.push(Action::Play { key: show.key.clone(), episode: ep }));
+            if play_burst(ui, (pid, n), poster, (hover, fade), luma, || out.push(Action::Play { key: show.key.clone(), episode: ep })) {
+                menu_at = Some(menu_at_pointer(ui));
+            }
         }
+    }
+    if let Some(anchor) = menu_at {
+        out.push(Action::CardMenu(Some(CardMenu { key: show.key.clone(), anchor })));
     }
 
     // caption: meta and title fade with the same spring; only the title takes the show's tint
@@ -311,13 +331,24 @@ pub fn card(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shelf
         return;
     }
     let meta_c = on_surface_variant().lerp(on_surface(), fade);
+    let (tx, tw) = (x + 8.0, CARD_W - 16.0);
+    let line = Rect::new(tx, y + CARD_H + 10.0, tw, CARD_META.lh);
     let right = meta_right(show);
-    let rw = if right.is_empty() { 0.0 } else { ui.text(Rect::new(x, y + 280.0, CARD_W, 16.0), &right, &CARD_META.s, meta_c, Align::Right) + 8.0 };
-    ui.text(Rect::new(x, y + 280.0, CARD_W - rw, 16.0), &meta_left(show, now()), &CARD_META.s, meta_c, Align::Left);
+    let rw = if right.is_empty() { 0.0 } else { ui.text(line, &right, &CARD_META.s, meta_c, Align::Right) + 8.0 };
+    meta_line(ui, Rect::new(line.x, line.y, line.w - rw, line.h), &meta_left(show, now()), &CARD_META.s, meta_c, on_surface());
     let rest = if greyed { on_surface_variant() } else { on_surface() };
     let tint = st.tints.get(idx).copied().filter(|c| c.alpha() > 0).unwrap_or_else(primary);
-    ui.text_wrapped(Rect::new(x, y + 300.0, CARD_W, 0.0), 2, CARD_TITLE.lh, &show.title, &CARD_TITLE.s, rest.lerp(tint, fade));
+    ui.text_wrapped(Rect::new(tx, y + CARD_H + 32.0, tw, 0.0), 2, CARD_TITLE.lh, &show.title, &CARD_TITLE.s, rest.lerp(tint, fade));
 }
+
+/// The anchor of a menu opened with the mouse: its top left corner lands on the pointer (menus
+/// align their right edge with the anchor's).
+fn menu_at_pointer(ui: &Ui) -> Rect {
+    let (x, y) = ui.mouse();
+    Rect::new(x + MENU_W, y, 0.0, 0.0)
+}
+
+const MENU_W: f32 = 288.0;
 
 /// How much of a show is watched, 0..=1, for the band on its poster: of AniList's episode count,
 /// else of the episodes on disk (full when caught up with them). `None` hides the band: films,
@@ -373,12 +404,14 @@ fn progress_band(ui: &mut Ui, poster: Rect, v: f32, caught_up: bool, tint: Color
 
 /// The card's Play control: a soft burst on `primary-container` in the middle of the poster.
 /// It grows in (0.7 to 1, fast spatial spring) as it fades in; hovered, its lobes turn half a
-/// step and take the hover state layer; pressed, it shrinks a little.
-fn play_burst(ui: &mut Ui, (pid, n): (tana_kit::widgets::Id, u32), poster: Rect, (hover, fade): (bool, f32), art_luma: Option<f32>, mut play: impl FnMut()) {
+/// step and take the hover state layer; pressed, it shrinks a little. Returns whether it was
+/// right-clicked.
+fn play_burst(ui: &mut Ui, (pid, n): (tana_kit::widgets::Id, u32), poster: Rect, (hover, fade): (bool, f32), art_luma: Option<f32>, mut play: impl FnMut()) -> bool {
     const R: f32 = 30.0;
     const LOBES: f32 = 10.0;
     let (cx, cy) = (poster.x + poster.w / 2.0, poster.y + poster.h / 2.0);
     let hit = Rect::new(cx - R, cy - R, 2.0 * R, 2.0 * R);
+    let mut context = false;
     if hover {
         let resp = ui.control(pid, hit);
         if resp.hovered {
@@ -388,6 +421,7 @@ fn play_burst(ui: &mut Ui, (pid, n): (tana_kit::widgets::Id, u32), poster: Rect,
         if resp.clicked {
             play();
         }
+        context = resp.context_clicked;
     }
     let grow = ui.animate_from(id("card-burst", n), 0.0, f32::from(hover), Motion::SPATIAL_FAST);
     let over = ui.animate(id("card-burst-over", n), f32::from(ui.hovered(pid)), Motion::SPATIAL_DEFAULT);
@@ -401,6 +435,7 @@ fn play_burst(ui: &mut Ui, (pid, n): (tana_kit::widgets::Id, u32), poster: Rect,
     tana_kit::m3::fill_burst(ui.p, cx, cy, r, LOBES, 0.08, turn, fill.fade(fade));
     ui.icon_sized(Rect::new(cx - 12.0, cy - 12.0, 24.0, 24.0), Icon::Play, 24.0, fg.fade(fade), false);
     ui.focus_ring(pid, hit, R);
+    context
 }
 
 /// Mean luma (0..1) of the middle of a poster, where the Play burst sits: a sparse sample of
@@ -419,16 +454,24 @@ fn centre_luma(img: &tana_kit::Image) -> f32 {
     if n == 0 { 0.5 } else { sum as f32 / n as f32 / 255.0 }
 }
 
-/// A justified grid of cards for `indices` (into `shelf.shows`) starting at `(x0, y0)`; returns
-/// its height. Only cards near the visible area are drawn or decoded.
+/// The columns of a card grid `view_w` wide: as many as fit with a gap of 12; the gap spreads up
+/// to 28, then the grid stays left aligned.
+fn columns(view_w: f32) -> Grid {
+    let mut g = Grid::justified(GUTTER, view_w - 2.0 * GUTTER, CARD_W, CARD_TOTAL_H, 12.0, 28.0);
+    g.gap = g.gap.min(28.0);
+    g
+}
+
+/// A grid of cards for `indices` (into `shelf.shows`) starting at `y0`; returns its height. Only
+/// cards near the visible area are drawn or decoded.
 pub fn grid(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shelf, indices: &[usize], scope: u32, (y0, view_w): (f32, f32)) -> f32 {
-    let g = Grid::justified(GUTTER, view_w - 2.0 * GUTTER, CARD_W, CARD_TOTAL_H, CARD_GAP, 28.0);
+    let g = columns(view_w);
     let pitch = g.item_h + g.row_gap;
     let clip = ui.p.clip_rect();
     // Count only rows whose poster can intersect the extended viewport,
     // including partially visible posters at either end.
     let rows_visible = ((clip.h + CARD_H + 2.0 * PREFETCH) / pitch).ceil() as usize;
-    set_budget(st, g.cols * rows_visible);
+    set_budget(st, g.cols * rows_visible, 0);
     let first = ((clip.y - PREFETCH - y0 - g.item_h) / pitch).ceil() as usize;
     let end = ((clip.bottom() + PREFETCH - y0) / pitch).ceil() as usize;
     for (i, &idx) in indices.iter().enumerate().take(end * g.cols).skip(first * g.cols) {
@@ -499,7 +542,7 @@ pub fn menu_overlay(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         Some(t) if show.media.is_some() && !is_movie(show) && !show.is_greyed() => format!("{} of {t} watched", show.progress),
         _ => meta_left(show, now()),
     };
-    match ui.menu_headed("card-menu", m.anchor, 288.0,(&show.title, &line), &list) {
+    match ui.menu_headed("card-menu", m.anchor, MENU_W, (&show.title, &line), &list) {
         MenuResult::Open => {}
         MenuResult::Dismissed => out.push(Action::CardMenu(None)),
         MenuResult::Chosen(i) => {
@@ -550,7 +593,9 @@ mod tests {
     fn captions() {
         let mut s = show(None);
         s.folder = Some(tana_core::scan::FolderScan { path: "/x".into(), name: "x".into(), files: vec![], modified: 0, category: String::new() });
-        assert_eq!(meta_left(&s, 0), "Episode 6 next, 2 ready");
+        assert_eq!(meta_left(&s, 0), "Ep 6 next, 2 ready");
+        assert_eq!(&meta_left(&s, 0)[..episode_prefix(&meta_left(&s, 0))], "Ep 6");
+        assert_eq!(episode_prefix("Up to date"), 0);
         assert_eq!(meta_right(&s), "5/12");
         s.total_episodes = None;
         assert_eq!(meta_right(&s), "5/?");
@@ -560,6 +605,15 @@ mod tests {
         s.total_episodes = Some(12);
         s.progress = 12;
         assert_eq!(meta_left(&s, 0), "All watched");
+    }
+
+    #[test]
+    fn grid_gaps_stop_spreading_at_28() {
+        let g = columns(1280.0);
+        assert_eq!((g.cols, g.gap), (6, 28.0));
+        let g = columns(1200.0);
+        assert_eq!((g.cols, g.gap), (6, 14.0));
+        assert_eq!(columns(300.0).cols, 1);
     }
 
     #[test]

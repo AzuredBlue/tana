@@ -39,7 +39,6 @@ pub enum Action {
     /// Any engine command (for screens that need more than the helpers above).
     Engine(Command),
     Toast(String, ToastKind),
-    SyncNow,
     DragWindow,
     Minimize,
     ToggleMaximize,
@@ -53,10 +52,21 @@ pub fn apply(st: &mut AppState, cx: &mut Cx<Msg>, a: Action) {
         return;
     }
     st.route_gen = st.route_gen.wrapping_add(1);
+    if before == Route::Settings {
+        st.leave_settings();
+    }
+    // Players are looked for when the settings open, not at startup.
+    if st.route == Route::Settings {
+        st.link.send(Command::DetectPlayers);
+    }
+    // Leaving Home drops the hero's decoded banner.
+    if before == Route::Home {
+        st.home.drop_banner(st.images.as_mut());
+    }
     // A poster flight belongs to this route change: one picked up from a card for the show
     // being opened, or, leaving a show page for a page of cards, its poster going back.
     match &before {
-        Route::Show(key) if !matches!(st.route, Route::Show(_) | Route::Onboarding) => {
+        Route::Show(key) if !matches!(st.route, Route::Show(_) | Route::Onboarding | Route::Settings) => {
             st.flight = st.show.poster_rect.map(|r| crate::state::Flight::new(key.clone(), r, crate::screens::show::COVER_RADIUS, true));
         }
         _ => st.flight = st.flight.take().filter(|f| f.at_route.is_none() && st.route == Route::Show(f.key.clone())),
@@ -73,6 +83,7 @@ pub fn apply(st: &mut AppState, cx: &mut Cx<Msg>, a: Action) {
 fn apply_action(st: &mut AppState, cx: &mut Cx<Msg>, a: Action) {
     match a {
         Action::Nav(r) => {
+            st.close_sheet();
             st.back.clear();
             st.route = r;
             st.card_menu = None;
@@ -91,10 +102,6 @@ fn apply_action(st: &mut AppState, cx: &mut Cx<Msg>, a: Action) {
             }
         }
         Action::OpenSheet(s) => {
-            // Players are looked for when the settings open, not at startup.
-            if s == Sheet::AppSettings {
-                st.link.send(Command::DetectPlayers);
-            }
             st.close_sheet();
             st.finish_sheet_exit();
             st.sheet = Some(s);
@@ -154,7 +161,6 @@ fn apply_action(st: &mut AppState, cx: &mut Cx<Msg>, a: Action) {
         Action::CardMenu(m) => st.card_menu = m,
         Action::Engine(c) => st.link.send(c),
         Action::Toast(t, k) => st.toast(t, k),
-        Action::SyncNow => st.link.send(Command::SyncNow),
         Action::DragWindow => cx.drag_window(),
         Action::Minimize => cx.minimize(),
         Action::ToggleMaximize => {
@@ -162,6 +168,7 @@ fn apply_action(st: &mut AppState, cx: &mut Cx<Msg>, a: Action) {
             st.maximized = !st.maximized;
         }
         Action::Quit => {
+            st.leave_settings();
             st.link.shutdown();
             cx.exit();
         }

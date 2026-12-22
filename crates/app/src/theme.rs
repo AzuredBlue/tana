@@ -9,7 +9,7 @@
 use std::cell::Cell;
 
 use tana_kit::hct::{harmonize, scheme_dark};
-use tana_kit::Variant;
+use tana_kit::{Accents, Variant};
 use tana_kit::ui::id;
 use tana_kit::{Color, Motion, Palette, Ui};
 pub use tana_kit::Ty;
@@ -92,31 +92,44 @@ pub fn harmonized(colour: u32) -> Color {
 }
 
 struct Live {
-    /// The scheme shown, the one a change starts from, the one it goes to, and its seed.
+    /// The scheme shown, the one a change starts from and the one it goes to.
     shown: Palette,
     from: Palette,
     to: Palette,
+    /// The app seed, and the seed of the show page when one recolours the window.
     seed: u32,
+    page: Option<u32>,
+    /// Counts the changes: each fade has its own animation.
+    generation: u32,
 }
 
 thread_local! {
     static LIVE: Cell<Option<Live>> = const { Cell::new(None) };
 }
 
-/// Sets this frame's scheme from `seed`: on a change the whole scheme crossfades from the one
-/// shown (slow effects spring, about 300 ms), so every surface and role moves together.
+/// The window's scheme: that of the app seed, or, on a show page, that of the show's colour
+/// harmonized with it (a grey colour has none of its own and keeps the app's).
+fn window_scheme(seed: u32, page: Option<u32>) -> Palette {
+    let colour = page.map(|s| harmonize(Color::rgb(s), Color::rgb(seed))).filter(|&c| Accents::new(c, Variant::Expressive).is_some());
+    colour.map_or_else(|| scheme_for(seed), |c| scheme_dark(c, Variant::Expressive))
+}
+
+/// Sets this frame's scheme from the app `seed` and, on a show page, the show's `page` seed: on a
+/// change the whole scheme crossfades from the one shown (slow effects spring, about 300 ms), so
+/// every surface and role moves together. The scheme is solved once per change.
 /// Resolve the ground before clearing so even an interrupted fade needs only one fill.
-pub fn apply(ui: &mut Ui, seed: u32) {
+pub fn apply(ui: &mut Ui, seed: u32, page: Option<u32>) {
     let mut live = LIVE.take().unwrap_or_else(|| {
-        let p = scheme_for(seed);
-        Live { shown: p, from: p, to: p, seed }
+        let p = window_scheme(seed, page);
+        Live { shown: p, from: p, to: p, seed, page, generation: 0 }
     });
-    if live.seed != seed {
+    if (live.seed, live.page) != (seed, page) {
         live.from = live.shown;
-        live.to = scheme_for(seed);
-        live.seed = seed;
+        live.to = window_scheme(seed, page);
+        (live.seed, live.page) = (seed, page);
+        live.generation = live.generation.wrapping_add(1);
     }
-    let t = ui.animate_from(id("scheme", seed), 0.0, 1.0, Motion::EFFECTS_SLOW).clamp(0.0, 1.0);
+    let t = ui.animate_from(id("scheme", live.generation), 0.0, 1.0, Motion::EFFECTS_SLOW).clamp(0.0, 1.0);
     if t >= 1.0 {
         live.from = live.to;
         live.shown = live.to;
@@ -230,13 +243,6 @@ roles!(
     outline_variant,
 );
 
-/// `surface` at 80%: the ground of the gear control on posters.
-pub fn hud() -> Color {
-    surface().fade(0.8)
-}
-pub fn hud_hover() -> Color {
-    surface().fade(0.95)
-}
 /// White at 8%: the 1 px inner line on posters.
 pub fn edge() -> Color {
     Color::rgba(0xFFFFFF, 20)
@@ -250,11 +256,13 @@ pub fn palette() -> Palette {
 // ---- metrics -------------------------------------------------------------------------------
 
 pub const BAR_H: f32 = 48.0;
-pub const GUTTER: f32 = 32.0;
+pub const GUTTER: f32 = 24.0;
+/// The radius of the content pane's top corners, under the top bar.
+pub const PANE_RADIUS: f32 = 28.0;
 pub const CARD_W: f32 = 180.0;
 pub const CARD_H: f32 = 270.0;
-/// Poster 270 + gap 10 + meta 16 + gap 4 + title 40.
-pub const CARD_TOTAL_H: f32 = 340.0;
+/// Poster 270 + gap 10 + meta 18 + gap 4 + title 40.
+pub const CARD_TOTAL_H: f32 = 342.0;
 pub const CARD_GAP: f32 = 20.0;
 /// M3 shape `large`.
 pub const POSTER_RADIUS: f32 = 16.0;
@@ -286,7 +294,7 @@ pub const HERO_TITLE: Ty = ty::HEADLINE_LARGE;
 #[cfg(test)]
 pub fn set_app_seed_for_test(seed: u32) {
     let p = scheme_for(seed);
-    LIVE.set(Some(Live { shown: p, from: p, to: p, seed }));
+    LIVE.set(Some(Live { shown: p, from: p, to: p, seed, page: None, generation: 0 }));
 }
 
 #[cfg(test)]
@@ -391,6 +399,22 @@ mod tests {
             for art in ART {
                 let Some(a) = cached_accents(art) else { continue };
                 let p = a.blend_into(&base, 1.0);
+                for (what, fg, bg, want) in pairs(&p) {
+                    let got = cr(fg, bg);
+                    assert!(got >= want, "{name} with art {art:06x}: {what} is {got:.2}, needs {want}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_show_page_scheme_stays_readable_and_grey_art_keeps_the_app_scheme() {
+        for (name, seed) in seeds() {
+            for art in ART {
+                let p = window_scheme(seed, Some(art));
+                if art == 0x808080 {
+                    assert_eq!(p.surface, scheme_for(seed).surface, "{name}");
+                }
                 for (what, fg, bg, want) in pairs(&p) {
                     let got = cr(fg, bg);
                     assert!(got >= want, "{name} with art {art:06x}: {what} is {got:.2}, needs {want}");

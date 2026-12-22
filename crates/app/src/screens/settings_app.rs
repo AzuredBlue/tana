@@ -1,4 +1,4 @@
-//! App settings sheet: library folders, AniList username (required), sync,
+//! App settings page: library folders, AniList username (required),
 //! player, after playing and titles. Everything is an M3 list, switch, button or field from the kit.
 
 use tana_core::model::{AfterPlay, PlayerChoice, Settings, TitleLanguage};
@@ -7,7 +7,6 @@ use tana_kit::ui::id;
 use tana_kit::{Align, Button, ButtonSize, ButtonVariant, FieldAction, GroupItem, Icon, ListItem, Rect, Scroll, TextField, Trailing, Ui};
 
 use super::forms::{self, FIELD_H, ROW_GAP, ROW_H};
-use super::sheet_frame;
 use crate::action::Action;
 use crate::picker::Target;
 use crate::state::AppState;
@@ -16,7 +15,7 @@ use crate::theme::*;
 #[derive(Default)]
 pub struct State {
     pub scroll: Scroll,
-    /// The username being typed; made from the saved one the first time the sheet draws.
+    /// The username being typed; made from the saved one the first time the page draws.
     pub user: Option<TextField>,
 }
 
@@ -26,7 +25,7 @@ fn pending_user(st: &AppState) -> Option<String> {
     (!typed.is_empty() && typed != st.settings.anilist_user).then_some(typed)
 }
 
-/// Saves a name typed but not entered (closing the sheet must not lose it). The name is required:
+/// Saves a name typed but not entered (leaving the page must not lose it). The name is required:
 /// an emptied field just gets the saved one back next time.
 pub fn commit_user(st: &mut AppState) {
     if let Some(name) = pending_user(st) {
@@ -38,18 +37,20 @@ pub fn commit_user(st: &mut AppState) {
 
 #[inline(never)]
 pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
-    let body = sheet_frame(ui, st, out, "Settings");
+    let view = st.content;
     let mut field = st.settings_app.user.take().unwrap_or_else(|| {
         let mut f = TextField::new("");
         f.set_text(&st.settings.anilist_user);
         f
     });
     let mut scroll = std::mem::take(&mut st.settings_app.scroll);
-    let (x, w) = (body.x + 24.0, body.w - 48.0);
+    // one centred column
+    let w = (view.w - 2.0 * GUTTER).min(560.0);
+    let x = view.x + (view.w - w) / 2.0;
     let settings = st.settings.clone();
 
-    ui.vscroll(id("sa-scroll", 0), body, &mut scroll, |ui, y0| {
-        let mut y = y0 + 24.0;
+    ui.vscroll_inset(id("sa-scroll", 0), view, PANE_RADIUS, &mut scroll, |ui, y0| {
+        let mut y = y0 + 20.0;
 
         // ---- library folders
         y = forms::section(ui, x, y, w, "Library folders", Some("Subfolders such as Seasonal or Movies become libraries by themselves."));
@@ -73,7 +74,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         y += 8.0;
         forms::pick_button(ui, st, out, id("sa-add-folder", 0), "Add folder\u{2026}", Icon::Plus, Target::Library, ButtonVariant::Tonal, x, y);
         y += 40.0 + 12.0;
-        y = forms::manual_path(ui, st, out, &Target::Library, x, y, w, true);
+        y = forms::manual_path(ui, st, out, &Target::Library, x, y, w, Some(Action::Back));
         y += 20.0;
 
         // ---- libraries: order and visibility
@@ -96,7 +97,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
                     out.push(Action::SetSettings(Box::new(s)));
                 }
             }
-            FieldAction::Escape => out.push(Action::CloseSheet),
+            FieldAction::Escape => out.push(Action::Back),
             _ => {}
         }
         y += FIELD_H + if error.is_some() { 26.0 } else { 8.0 };
@@ -109,10 +110,6 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             let mut s = settings.clone();
             s.anilist_user = name;
             out.push(Action::SetSettings(Box::new(s)));
-        }
-        let (sync, nx) = forms::button(ui, id("sa-sync", 0), "Sync now", Some(Icon::Refresh), ButtonVariant::Tonal, !st.status.syncing && !settings.anilist_user.is_empty(), nx, y);
-        if sync.clicked {
-            out.push(Action::SyncNow);
         }
         let last = match st.status.last_synced {
             Some(at) => format!("Last synced {}", forms::ago(at, now())),
@@ -161,7 +158,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         y += 8.0;
         forms::pick_button(ui, st, out, id("sa-choose-program", 0), "Choose a program\u{2026}", Icon::Folder, Target::Program, ButtonVariant::Tonal, x, y);
         y += 40.0 + 12.0;
-        y = forms::manual_path(ui, st, out, &Target::Program, x, y, w, true);
+        y = forms::manual_path(ui, st, out, &Target::Program, x, y, w, Some(Action::Back));
         y += 20.0;
 
         // ---- after playing: one switch

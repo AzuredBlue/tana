@@ -34,8 +34,17 @@ impl AppState {
         if self.sheet.is_none() {
             return;
         }
-        settings_app::commit_user(self);
         self.sheet_exit = self.sheet.take();
+    }
+
+    /// What every way of leaving the settings page does: a name typed but not entered is saved,
+    /// and the typed fields are dropped.
+    pub fn leave_settings(&mut self) {
+        settings_app::commit_user(self);
+        if self.settings_app.user.take().is_some() {
+            self.picker.manual = None;
+            self.picker.field = None;
+        }
     }
 
     /// The sheet that is drawn now: the open one, or the one sliding out.
@@ -55,7 +64,6 @@ impl AppState {
             }
         }
         self.settings_show = settings_show::State::default();
-        self.settings_app = settings_app::State::default();
         self.search_results = None;
         self.picker.manual = None;
         self.picker.field = None;
@@ -261,9 +269,9 @@ pub fn pick_button(ui: &mut Ui, st: &AppState, out: &mut Vec<Action>, key: Id, l
 }
 
 /// With no dialog tool on the system: a field to type the path into. Draws nothing otherwise;
-/// returns the y below it.
+/// returns the y below it. `escape` is what Escape in the field asks for.
 #[allow(clippy::too_many_arguments)]
-pub fn manual_path(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, target: &Target, x: f32, y: f32, w: f32, in_sheet: bool) -> f32 {
+pub fn manual_path(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, target: &Target, x: f32, y: f32, w: f32, mut escape: Option<Action>) -> f32 {
     if st.picker.manual.as_ref() != Some(target) {
         return y;
     }
@@ -276,7 +284,7 @@ pub fn manual_path(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, target
     let opts = FieldOpts::new(if target.is_folder() { "Folder path" } else { "Program path" });
     match ui.text_field_m3(fid, fr, st.picker.manual_field(), &opts) {
         FieldAction::Submit => submit = true,
-        FieldAction::Escape if in_sheet => out.push(Action::CloseSheet),
+        FieldAction::Escape => out.extend(escape.take()),
         _ => {}
     }
     if add.show(ui, Rect::new(fr.right() + 8.0, y, aw, FIELD_H)).clicked {

@@ -176,7 +176,7 @@ fn show_headings(sections: &[Section]) -> bool {
 
 // ---- drawing ---------------------------------------------------------------------------------
 
-const SECTION_GAP: f32 = 32.0;
+const SECTION_GAP: f32 = 28.0;
 
 #[inline(never)]
 pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
@@ -212,50 +212,52 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
 
     let chip = st.library.chip.get(&name).filter(|c| cache.sections.iter().any(|s| s.name == **c)).cloned();
     let mut sort_anchor = None;
-    ui.vscroll(id("library-scroll", 0), view, &mut scroll, |ui, y0| {
+    ui.vscroll_inset(id("library-scroll", 0), view, PANE_RADIUS, &mut scroll, |ui, y0| {
         let w = view.w;
-        let mut y = y0 + 24.0;
+        let mut y = y0 + 20.0;
 
-        // title and count on one baseline, the sort button at the right
-        let b = ui.tx.baseline_in(y, PAGE_TITLE.lh, &PAGE_TITLE.s);
-        let tw = ui.tx.draw_ellipsis(ui.p, &name, GUTTER, b, w - 2.0 * GUTTER - 260.0, &PAGE_TITLE.s, on_surface());
-        let count = if cache.shown == cache.total { cache.total.to_string() } else { format!("{} of {}", cache.shown, cache.total) };
-        ui.tx.draw(ui.p, &count, GUTTER + tw + 12.0, b, &ROW_COUNT.s, on_surface_variant());
-        y += PAGE_TITLE.lh + 16.0;
+        // the first line: filter chips when the library has named sections, else its name, and
+        // the sort button at the right
+        let label = format!("Sort: {}", sort.label());
+        let button = Button::new(id("sort", 0), &label).trailing_icon(Icon::Drop).variant(ButtonVariant::Tonal).size(ButtonSize::S);
+        let bw = button.width(ui);
+        let sort_r = Rect::new(w - GUTTER - bw, y, bw, 40.0);
+        if button.show(ui, sort_r).clicked {
+            st.library.menu = !st.library.menu;
+        }
+        sort_anchor = Some(sort_r);
+        let right = sort_r.x - 16.0;
 
-        // filter chips: All and one per named section (shown only when there are several)
+        // All and one chip per named section (only when there are several to choose from)
         let named: Vec<&Section> = cache.sections.iter().filter(|s| !s.name.is_empty()).collect();
         if named.len() > 1 || (named.len() == 1 && cache.sections.len() > 1) {
             let active = chip.as_deref().filter(|c| named.iter().any(|s| s.name == *c));
             let mut x = GUTTER;
             let all = tana_kit::Chip::new(id("chip-all", 0), "All", tana_kit::ChipKind::Filter).selected(active.is_none());
             let cw = all.width(ui);
-            if all.show(ui, Rect::new(x, y, cw, 32.0)).chip.clicked {
+            if all.show(ui, Rect::new(x, y + 4.0, cw, 32.0)).chip.clicked {
                 st.library.chip.remove(&name);
             }
             x += cw + 8.0;
             for (i, s) in named.iter().enumerate() {
                 let c = tana_kit::Chip::new(id("chip", i as u32), &s.name, tana_kit::ChipKind::Filter).selected(active == Some(s.name.as_str()));
                 let cw = c.width(ui);
-                if x + cw > w - GUTTER && x > GUTTER {
+                if x + cw > right && x > GUTTER {
                     x = GUTTER;
                     y += 40.0;
                 }
-                if c.show(ui, Rect::new(x, y, cw, 32.0)).chip.clicked {
+                if c.show(ui, Rect::new(x, y + 4.0, cw, 32.0)).chip.clicked {
                     st.library.chip.insert(name.clone(), s.name.clone());
                 }
                 x += cw + 8.0;
             }
-            y += 32.0 + 16.0;
+        } else {
+            let b = ui.tx.baseline_in(y, 40.0, &ROW_HEADING.s);
+            let tw = ui.tx.draw_ellipsis(ui.p, &name, GUTTER, b, right - GUTTER - 80.0, &ROW_HEADING.s, primary());
+            let count = if cache.shown == cache.total { cache.total.to_string() } else { format!("{} of {}", cache.shown, cache.total) };
+            ui.tx.draw(ui.p, &count, GUTTER + tw + 10.0, b, &ROW_COUNT.s, on_surface_variant());
         }
-
-        // sort: a split button, the label opens the menu and so does the chevron
-        let (lead, trail, bw) = ui.split_button(0x534F_5254, GUTTER, y, sort.label(), st.library.menu);
-        if lead || trail {
-            st.library.menu = !st.library.menu;
-        }
-        sort_anchor = Some(Rect::new(GUTTER, y, bw, 40.0));
-        y += 40.0 + 20.0;
+        y += 40.0 + 16.0;
 
         if cache.shown == 0 {
             let top = y + 80.0;
@@ -298,7 +300,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         && let Some(anchor) = sort_anchor
     {
         let items: Vec<MenuItem> = Sort::ALL.iter().map(|s| MenuItem::new(s.label()).selected(*s == sort)).collect();
-        match ui.menu_aligned("sort-menu", anchor, 224.0, &items, true) {
+        match ui.menu_aligned("sort-menu", anchor, 224.0, &items, false) {
             MenuResult::Open => {}
             MenuResult::Dismissed => st.library.menu = false,
             MenuResult::Chosen(i) => {
