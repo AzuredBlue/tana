@@ -65,6 +65,7 @@ pub fn root(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         }
     }
     card::menu_overlay(ui, st, out);
+    show::menu_overlay(ui, st, out);
     toasts(ui, st);
     global_keys(ui, st, out);
 }
@@ -100,6 +101,10 @@ fn transitions(ui: &mut Ui, st: &mut AppState) {
     let greyed = show.is_some_and(|s| s.folder.is_none());
     let img = show.and_then(card::poster_key).and_then(|k| st.images.as_mut()?.get(k));
     ui.p.push_clip(view);
+    // on the way to the show page a greyed poster has the page's ground under it, as there
+    if greyed && !f.back {
+        ui.p.fill_rounded_rect(r, radius, surface_container());
+    }
     match img {
         Some(img) => ui.p.draw_image(&img, r, radius, if greyed { 0.45 } else { 1.0 }, greyed),
         None => ui.p.fill_rounded_rect(r, radius, surface_container_low()),

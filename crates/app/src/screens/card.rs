@@ -43,18 +43,26 @@ pub fn meta_left(show: &Show, now: i64) -> String {
     if let Some(ep) = show.next_missing() {
         return format!("Ep {ep} not downloaded");
     }
-    if let Some((ep, at)) = show.media.as_ref().and_then(|m| m.next_airing) {
-        let secs = at - now;
-        if secs > 0 {
-            crate::clock::until(at, now);
-            return match secs / 3600 {
-                0..=23 => format!("Ep {ep} airs in {} h", (secs / 3600).max(1)),
-                24..=47 => format!("Ep {ep} airs tomorrow"),
-                h => format!("Ep {ep} airs in {} days", h / 24),
-            };
-        }
+    if let Some((ep, when)) = airing(show, now) {
+        return format!("Ep {ep} {when}");
     }
     "Up to date".into()
+}
+
+/// The next episode still to air and when: `(12, "airs in 5 days")`.
+pub fn airing(show: &Show, now: i64) -> Option<(u32, String)> {
+    let (ep, at) = show.media.as_ref()?.next_airing?;
+    let secs = at - now;
+    if secs <= 0 {
+        return None;
+    }
+    crate::clock::until(at, now);
+    let when = match secs / 3600 {
+        0..=23 => format!("airs in {} h", (secs / 3600).max(1)),
+        24..=47 => "airs tomorrow".into(),
+        h => format!("airs in {} days", h / 24),
+    };
+    Some((ep, when))
 }
 
 /// The bytes of the leading episode ("Ep 8") of a `meta_left` line, 0 when it has none.

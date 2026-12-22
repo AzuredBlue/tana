@@ -284,7 +284,6 @@ pub const UI: Ty = ty::BODY_MEDIUM;
 pub const HINT: Ty = ty::BODY_SMALL;
 pub const SHOW_TITLE: Ty = ty::DISPLAY_SMALL;
 pub const SHOW_ALT_TITLE: Ty = Ty::new(Weight::Medium, 16.0, 24.0);
-pub const SHOW_SYNOPSIS: Ty = ty::BODY_LARGE;
 pub const LABEL_MEDIUM: Ty = ty::LABEL_MEDIUM;
 pub const LABEL_LARGE: Ty = ty::LABEL_LARGE;
 /// The continue hero's title.
