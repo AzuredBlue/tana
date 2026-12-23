@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::matcher::{CONFIDENT, Candidate, IMPLAUSIBLE_PENALTY, KeyMemo, TitleKey, best_candidate, best_match_with, is_season_only, is_tags_only, score_media, title_key};
 use crate::model::{Cache, FolderLink, ListEntry, ListStatus, LocalProgress, Media, Settings, UserData};
+use crate::parse::contains_ignore_case;
 use crate::scan::{CandidateDir, FolderScan, VideoFile, dir_key};
 
 /// The key links are saved under: the folder's path. On Windows paths are case-insensitive and
@@ -1073,28 +1074,46 @@ fn goanime_order(a: &Show, b: &Show) -> Ordering {
         .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
 }
 
+/// What the files and the progress say about a folder's numbering.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Numbering {
+    offset: i32,
+    /// The range of episode numbers to remember for the folder (`FolderLink::seen`).
+    seen: Option<(u32, u32)>,
+    /// The offset, once the progress has decided it (`FolderLink::settled`).
+    settled: Option<i32>,
+}
+
 /// The offset that makes episode numbers `min..=max` AniList's, for an entry of `total` episodes:
 /// non-zero when the numbers count on from an earlier season ("- 25" for episode 1). `progress` is
-/// the episodes watched so far (merged local and AniList progress).
-fn auto_offset(min: u32, max: u32, total: u32, progress: u32) -> i32 {
+/// the episodes watched so far (`None` when nothing tracks the show yet), `first` the lowest number
+/// still on disk and `settled` the offset decided before. Also returns the offset to settle on.
+fn auto_offset(
+    min: u32,
+    max: u32,
+    total: u32,
+    progress: Option<u32>,
+    first: u32,
+    settled: Option<i32>,
+) -> (i32, Option<i32>) {
     if total == 0 || max <= total {
-        return 0;
+        return (0, None);
     }
     let span = max - min + 1;
     // A run as long as the season is the whole season, counted on from the earlier ones
     // ("S03E49..E72" of a 24 episode third season is 1..24).
     if span >= total {
-        return 1 - min as i32;
+        return (1 - min as i32, None);
     }
     // Every number is past the end: land on a season boundary (49..51 of 24 is 1..3, 15..24 of
     // 12 is 3..12), never on episode 1 of a season the run is only the tail of.
     if min > total {
-        return -(((min - 1) / total * total) as i32);
+        return (-(((min - 1) / total * total) as i32), None);
     }
     // A season that fits except for a file or two past the end ("10".."13" of 12, where 13 is an
     // OVA) keeps its numbers.
     if span * 2 <= total {
-        return 0;
+        return (0, None);
     }
     // A long run starts inside the season and spills past its end. Either the numbering continues
     // from an earlier stage ("S06E04".."E12" of an 11 episode entry, the first numbers belonging
@@ -1102,43 +1121,65 @@ fn auto_offset(min: u32, max: u32, total: u32, progress: u32) -> i32 {
     // entry's own plus a shift. The offset is at most `total - max` (the last file is at most the
     // last episode). When the progress says the first file is the next unwatched episode, that is
     // the offset; otherwise the tail reading wins.
-    let (low, high) = (1 - min as i32, total as i32 - max as i32);
-    let from_progress = progress as i32 + 1 - min as i32;
-    if progress > 0 && (low..=high).contains(&from_progress) { from_progress } else { low }
+    let possible = 1 - min as i32..=total as i32 - max as i32;
+    if let Some(offset) = settled.filter(|o| possible.contains(o)) {
+        return (offset, settled);
+    }
+    let low = *possible.start();
+    let Some(progress) = progress else { return (low, None) };
+    if progress == 0 {
+        return (low, Some(low));
+    }
+    // The first file is the next episode only until that one is watched, so what it says is
+    // settled on: the numbers must not move as the progress goes on, deleting files or not. After
+    // a deletion the first file left is the better clue.
+    let next_is = |n: u32| Some(progress as i32 + 1 - n as i32).filter(|o| possible.contains(o));
+    match next_is(first) {
+        Some(offset) => (offset, Some(offset)),
+        None => (next_is(min).unwrap_or(low), None),
+    }
 }
 
-/// The offset of a folder and the range of episode numbers to remember for it. The user's offset
-/// wins. Otherwise the offset comes from every number ever seen in the folder plus the current
-/// ones, so deleting watched files never changes it and new files refine it. When that would put a
-/// current file outside the entry (a renumbered re-download), only the current numbers count and
-/// the old range is forgotten.
+/// The offset of a folder and what to remember about it. The user's offset wins. Otherwise the
+/// offset comes from every number ever seen in the folder plus the current ones, and from the
+/// progress when those leave it open, so deleting watched files does not lose it and new files
+/// refine it. When that would put a current file outside the entry (a renumbered re-download),
+/// only the current numbers count and what was remembered is forgotten.
 fn resolve_offset(
     link: Option<&FolderLink>,
     numbers: &[u32],
     media: Option<&Media>,
-    progress: u32,
-) -> (i32, Option<(u32, u32)>) {
+    progress: Option<u32>,
+) -> Numbering {
     let seen = link.and_then(|l| l.seen);
+    let settled = link.and_then(|l| l.settled);
     if let Some(offset) = link.and_then(|l| l.offset) {
-        return (offset, seen);
+        return Numbering { offset, seen, settled };
     }
     let (Some(&min), Some(&max)) = (numbers.iter().min(), numbers.iter().max()) else {
-        return (0, seen);
+        return Numbering { offset: 0, seen, settled };
     };
     let total = media.and_then(|m| m.episodes).filter(|&t| t > 0);
     let wide = seen.map_or((min, max), |(lo, hi)| (lo.min(min), hi.max(max)));
-    let Some(total) = total else { return (0, Some(wide)) };
-    let offset = auto_offset(wide.0, wide.1, total, progress);
+    let Some(total) = total else { return Numbering { offset: 0, seen: Some(wide), settled } };
+    let (offset, settled) = auto_offset(wide.0, wide.1, total, progress, min, settled);
     let fits = numbers.iter().all(|&n| (1..=total as i64).contains(&(n as i64 + offset as i64)));
     if fits || wide == (min, max) {
-        (offset, Some(wide))
+        Numbering { offset, seen: Some(wide), settled }
     } else {
-        (auto_offset(min, max, total, progress), Some((min, max)))
+        let (offset, settled) = auto_offset(min, max, total, progress, min, None);
+        Numbering { offset, seen: Some((min, max)), settled }
     }
 }
 
-/// Stores the range of episode numbers seen in each folder in its link, so later scans keep the
-/// evidence after files are deleted. Returns whether anything changed (nothing to save otherwise).
+/// The progress, or `None` when neither the user nor the list has any for the show.
+fn known_progress(progress: u32, source: ProgressSource) -> Option<u32> {
+    (source != ProgressSource::None).then_some(progress)
+}
+
+/// Stores the range of episode numbers seen in each folder, and the offset the progress decided,
+/// in its link, so later scans keep the evidence after files are deleted. Returns whether anything
+/// changed (nothing to save otherwise).
 pub fn remember_seen_episodes(shelf: &Shelf, user: &mut UserData) -> bool {
     let mut changed = false;
     for show in &shelf.shows {
@@ -1148,9 +1189,11 @@ pub fn remember_seen_episodes(shelf: &Shelf, user: &mut UserData) -> bool {
             if link.offset.is_some() || link.media_id != Some(media.id) || !link.also.is_empty() {
                 continue;
             }
-            let (_, seen) = resolve_offset(Some(link), &episode_numbers(folder), Some(media), show.progress);
-            if seen != link.seen {
-                link.seen = seen;
+            let progress = known_progress(show.progress, show.progress_source);
+            let found = resolve_offset(Some(link), &episode_numbers(folder), Some(media), progress);
+            if (found.seen, found.settled) != (link.seen, link.settled) {
+                link.seen = found.seen;
+                link.settled = found.settled;
                 changed = true;
             }
         }
@@ -1218,56 +1261,98 @@ impl Source<'_> {
     }
 }
 
-/// A partial run can start well after episode one. Prefer the actual lengths of
-/// preceding seasons over assuming each one was as long as the current season.
+/// The offset of a folder whose numbers run on from the entries before `media`, worked out from
+/// the lengths of those entries on the list: "S06E02" is episode 1 of a "2nd STAGE" after a "1st
+/// STAGE" of one episode, and "- 49" is episode 1 of a third season after two of 24. It does not
+/// depend on the progress or on which files are still there. `None` when the files fit the entry
+/// as they are, or no run of earlier entries explains them.
 fn preceding_offset(scan: &FolderScan, link: &FolderLink, media: &Media, cache: &Cache) -> Option<i32> {
     let total = media.episodes?;
-    if link.offset.is_some() || media.format.as_deref() != Some("TV") || total <= 1 {
+    if link.offset.is_some() || total <= 1 || !is_series(media) {
         return None;
     }
-    let mut lo = u32::MAX;
-    let mut hi = 0;
-    for file in &scan.files {
-        if !file.in_subfolder && !file.parsed.extra && let Some(n) = file.parsed.episode {
-            if n <= total {
-                return None;
-            }
-            lo = lo.min(n);
-            hi = hi.max(n);
-        }
-    }
-    if hi == 0 {
+    let numbers = episode_numbers(scan);
+    let (&min, &max) = (numbers.iter().min()?, numbers.iter().max()?);
+    let wide = link.seen.map_or((min, max), |(lo, hi)| (lo.min(min), hi.max(max)));
+    if wide.1 <= total {
         return None;
     }
-    let own = title_key(&media.title_romaji);
-    let season = own.whole_season()?;
-    if season < 2 || season as usize > cache.list.len() + 1 || own.base.is_empty() {
-        return None;
+    let file_season = scan.files.iter().filter(|f| f.parsed.episode.is_some()).find_map(|f| f.parsed.season);
+    fn title(m: &Media, english: bool) -> Option<&str> {
+        if english { m.title_english.as_deref() } else { Some(&m.title_romaji) }
     }
-    let mut lengths = vec![None; season as usize - 1];
-    for candidate in cache.list.iter().filter_map(|e| cache.media.get(&e.media_id)) {
-        if candidate.id == media.id || candidate.format.as_deref() != Some("TV") {
-            continue;
-        }
-        let key = title_key(&candidate.title_romaji);
-        if key.base != own.base {
-            continue;
-        }
-        let n = key.whole_season()?;
-        if n >= season {
-            continue;
-        }
-        let slot = lengths.get_mut(n.checked_sub(1)? as usize)?;
-        if slot.replace(candidate.episodes.filter(|&e| e > 0)?).is_some() {
+    [false, true].into_iter().find_map(|english| {
+        let own_title = title(media, english)?;
+        let own = title_key(own_title);
+        let ((season, part), _) = own.place()?;
+        if own.base.is_empty() || (season, part) <= (1, 1) {
             return None;
         }
+        // Working out a key costs far more than a look for the longest word of the name.
+        let word = own
+            .base
+            .split_whitespace()
+            .filter(|w| w.is_ascii() && contains_ignore_case(own_title, w))
+            .max_by_key(|w| w.len());
+        let earlier: Vec<(TitleKey, &Media)> = cache
+            .list
+            .iter()
+            .filter_map(|e| cache.media.get(&e.media_id))
+            .filter(|m| m.id != media.id && is_series(m))
+            .filter_map(|m| Some((title(m, english)?, m.as_ref())))
+            .filter(|(title, _)| word.is_none_or(|w| contains_ignore_case(title, w)))
+            .map(|(title, m)| (title_key(title), m))
+            .filter(|(key, _)| key.base == own.base)
+            .collect();
+        let sums = lengths_before(&own, media, &earlier);
+        let offset_for = |(lo, hi): (u32, u32)| {
+            // Numbers that start inside the entry and carry its own season are its own ("S02E10"
+            // to "S02E13" of 12, where 13 is an extra), unless the season is split in parts.
+            if hi <= total || (lo <= total && part == 1 && file_season == Some(season)) {
+                return None;
+            }
+            let fits = |&&before: &&u32| lo > before && hi - before <= total;
+            // Files that name a season count from a nearby entry, plain numbers from the first.
+            let before = if file_season.is_some() { sums.iter().find(fits) } else { sums.iter().rev().find(fits) };
+            before.and_then(|&b| i32::try_from(b).ok()).map(|b| -b)
+        };
+        // A renumbered re-download leaves the remembered range behind.
+        offset_for(wide).or_else(|| offset_for((min, max)))
+    })
+}
+
+/// Whether an entry's episodes count towards a series' numbering (films and extras do not).
+fn is_series(media: &Media) -> bool {
+    matches!(media.format.as_deref(), Some("TV" | "TV_SHORT" | "ONA"))
+}
+
+/// How many episodes come before `own` counting from the entry right before it, from the two
+/// before it, and so on: 13 and 39 for a third season after seasons of 26 and 13. Stops at the
+/// first entry that is missing, of unknown length or named twice.
+fn lengths_before(own: &TitleKey, media: &Media, earlier: &[(TitleKey, &Media)]) -> Vec<u32> {
+    let mut sums = Vec::new();
+    let mut before = 0u32;
+    let Some((mut start, _)) = own.place() else { return sums };
+    loop {
+        let ends = |key: &TitleKey| {
+            let (from, to) = key.place()?;
+            let precedes = if start.1 > 1 { to == (start.0, start.1 - 1) } else { to.0 + 1 == start.0 };
+            (precedes && from < start).then_some((to.1, from))
+        };
+        // The last part of the season before; of two with the same place, the one alike in year
+        // and format ("Title (2024)" follows its own first season, not that of "Title").
+        let ranked = earlier.iter().filter_map(|(key, m)| {
+            let (part, from) = ends(key)?;
+            Some(((part, key.year == own.year, m.format == media.format), from, m.episodes))
+        });
+        let Some(best) = ranked.clone().map(|r| r.0).max() else { return sums };
+        let mut found = ranked.filter(|r| r.0 == best);
+        let (Some((_, from, Some(episodes))), None) = (found.next(), found.next()) else { return sums };
+        let Some(sum) = before.checked_add(episodes).filter(|_| episodes > 0) else { return sums };
+        before = sum;
+        sums.push(before);
+        start = from;
     }
-    let before = lengths.into_iter().try_fold(0u32, |sum, n| sum.checked_add(n?))?;
-    if let Some((min, max)) = link.seen {
-        lo = lo.min(min);
-        hi = hi.max(max);
-    }
-    (lo > before && hi <= before.checked_add(total)?).then_some(-i32::try_from(before).ok()?)
 }
 
 /// The entries a folder holds and the files of each: one for a plain folder, several when the link
@@ -1370,10 +1455,11 @@ fn make_show(
     let shared = media;
     let media = media.map(Arc::as_ref);
     let (progress, progress_source) = merge_progress(&key, entry, user);
+    let known = known_progress(progress, progress_source);
     // Each folder has its own offset: arcs of one series may count on from each other or restart.
     let offsets: Vec<i32> = sources
         .iter()
-        .map(|s| s.offset.unwrap_or_else(|| resolve_offset(s.link, &s.numbers(), media, progress).0))
+        .map(|s| s.offset.unwrap_or_else(|| resolve_offset(s.link, &s.numbers(), media, known).offset))
         .collect();
     let offset = offsets.first().copied().unwrap_or(0);
     let link = sources.first().and_then(|s| s.link);
@@ -2493,8 +2579,8 @@ mod tests {
     }
 
     /// One scan of a folder named `name` holding `files` (`{n}` in the pattern is the number),
-    /// linked to an entry of `total` episodes, with `progress` watched. The seen range is kept in
-    /// `user` between calls, like the engine does.
+    /// linked to an entry of `total` episodes, with `progress` watched (0: not on the list, so the
+    /// progress is unknown). What is remembered is kept in `user` between calls, like the engine does.
     fn scan_step(user: &mut UserData, pattern: &str, id: i32, total: u32, numbers: &[u32], progress: u32) -> Show {
         let names: Vec<(String, i64)> =
             numbers.iter().map(|n| (pattern.replace("{n}", &format!("{n:02}")), *n as i64)).collect();
@@ -2502,7 +2588,10 @@ mod tests {
         let scan = folder("Show", &refs);
         let mut m = media(id, "Show", None);
         m.episodes = Some(total);
-        let cache = all_listed(vec![m]);
+        let mut cache = all_listed(vec![m]);
+        if progress == 0 {
+            cache.list.clear();
+        }
         user.links.entry(link_key(&scan.path)).or_default().set_media(Some(id));
         if progress > 0 {
             set_progress(user, &ShowKey::Media(id), progress, 1);
@@ -2538,6 +2627,115 @@ mod tests {
         assert_eq!(scan_step(&mut user, SBR_PATTERN, 1, 11, &run, 0).offset, -3);
         // The evidence is the same; the progress now breaks the tie.
         assert_eq!(scan_step(&mut user, SBR_PATTERN, 1, 11, &run, 2).offset, -1);
+    }
+
+    #[test]
+    fn the_first_file_left_after_deleting_watched_ones_is_the_next_episode() {
+        let next_file = |show: &Show| {
+            let next = show.next_episode?;
+            let file = &show.episodes.iter().find(|e| e.number == next)?.files[0];
+            Some((next, file.parsed.episode?))
+        };
+        // E04..E12 were seen before, 8 episodes are watched and E10..E12 are left.
+        let mut user = UserData::default();
+        let run: Vec<u32> = (4..=12).collect();
+        scan_step(&mut user, SBR_PATTERN, 1, 11, &run, 0);
+        let left = [10, 11, 12];
+        let show = scan_step(&mut user, SBR_PATTERN, 1, 11, &left, 8);
+        assert_eq!((show.offset, next_file(&show)), (-1, Some((9, 10))));
+        // Watching on, with or without deleting, does not move the numbers.
+        let show = scan_step(&mut user, SBR_PATTERN, 1, 11, &left, 9);
+        assert_eq!((show.offset, next_file(&show)), (-1, Some((10, 11))));
+        let show = scan_step(&mut user, SBR_PATTERN, 1, 11, &[12], 10);
+        assert_eq!((show.offset, next_file(&show)), (-1, Some((11, 12))));
+        let show = scan_step(&mut user, SBR_PATTERN, 1, 11, &[12], 11);
+        assert_eq!((show.offset, next_file(&show)), (-1, None));
+
+        // Numbers that do count on from an earlier entry settle the same way.
+        let mut user = UserData::default();
+        scan_step(&mut user, SBR_PATTERN, 1, 11, &run, 0);
+        let rest: Vec<u32> = (6..=12).collect();
+        let show = scan_step(&mut user, SBR_PATTERN, 1, 11, &rest, 2);
+        assert_eq!((show.offset, next_file(&show)), (-3, Some((3, 6))));
+        let show = scan_step(&mut user, SBR_PATTERN, 1, 11, &rest, 3);
+        assert_eq!((show.offset, next_file(&show)), (-3, Some((4, 7))));
+    }
+
+    #[test]
+    fn a_settled_offset_does_not_move_when_nothing_is_deleted() {
+        let run: Vec<u32> = (4..=12).collect();
+        // The first file is episode 3 when the folder is first seen, or episode 1.
+        for (start, offset) in [(2, -1), (0, -3)] {
+            let mut user = UserData::default();
+            set_progress(&mut user, &ShowKey::Media(1), start, 1);
+            for progress in start..=9 {
+                let show = scan_step(&mut user, SBR_PATTERN, 1, 11, &run, progress);
+                assert_eq!((show.offset, show.progress), (offset, progress));
+            }
+        }
+    }
+
+    /// The offset of a folder of `files` for the last of `entries` (title, format, episodes), all
+    /// on the list, at every progress, seen for the first time and after `seen`.
+    fn chain_offset(entries: &[(&str, &str, u32)], pattern: &str, files: &[u32], seen: Option<(u32, u32)>) -> i32 {
+        let all: Vec<Media> = (1..)
+            .zip(entries)
+            .map(|(id, (title, format, episodes))| {
+                let mut m = media(id, title, None);
+                (m.format, m.episodes) = (Some(format.to_string()), Some(*episodes));
+                m
+            })
+            .collect();
+        let id = entries.len() as i32;
+        let cache = all_listed(all);
+        let names: Vec<String> = files.iter().map(|n| pattern.replace("{n}", &format!("{n:02}"))).collect();
+        let scan = folder("Show", &names.iter().map(|n| (n.as_str(), 1)).collect::<Vec<_>>());
+        let offsets: HashSet<i32> = (0..=entries[entries.len() - 1].2)
+            .map(|progress| {
+                let mut user = UserData::default();
+                user.links.insert(link_key(&scan.path), FolderLink { media_id: Some(id), seen, ..Default::default() });
+                set_progress(&mut user, &ShowKey::Media(id), progress, 1);
+                let shelf = build_shelf(std::slice::from_ref(&scan), &cache, &user, 0);
+                shelf.shows.iter().find(|s| s.key == ShowKey::Media(id)).unwrap().offset
+            })
+            .collect();
+        assert_eq!(offsets.len(), 1, "the progress moved the offset: {offsets:?}");
+        offsets.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn earlier_entries_give_the_offset_whatever_is_watched_or_deleted() {
+        let sbr = [
+            ("JoJo no Kimyou na Bouken: Stone Ocean", "ONA", 12),
+            ("JoJo no Kimyou na Bouken: Steel Ball Run - 1st STAGE", "ONA", 1),
+            ("JoJo no Kimyou na Bouken: Steel Ball Run - 2nd & 3rd STAGE", "ONA", 11),
+        ];
+        for first in 2..=12 {
+            let files: Vec<u32> = (first..=12).collect();
+            assert_eq!(chain_offset(&sbr, SBR_PATTERN, &files, None), -1);
+            assert_eq!(chain_offset(&sbr, SBR_PATTERN, &files, Some((4, 12))), -1);
+        }
+        // Only a file from the middle is left.
+        assert_eq!(chain_offset(&sbr, SBR_PATTERN, &[7], Some((4, 12))), -1);
+    }
+
+    #[test]
+    fn a_split_season_counts_on_from_its_first_part_or_from_the_start() {
+        let show = [("Show", "TV", 26), ("Show Season 2", "TV", 13), ("Show Season 2 Part 2", "TV", 12)];
+        assert_eq!(chain_offset(&show, "Show.S02E{n}.1080p.WEB-DL-GRP.mkv", &[20, 21, 25], None), -13);
+        assert_eq!(chain_offset(&show, "[Group] Show - {n} [1080p].mkv", &[45, 46], None), -39);
+    }
+
+    #[test]
+    fn a_season_with_an_extra_past_its_end_keeps_its_own_numbers() {
+        let show = [("Show", "TV", 9), ("Show Season 2", "TV", 12)];
+        assert_eq!(chain_offset(&show, "Show.S02E{n}.1080p.WEB-DL-GRP.mkv", &[10, 11, 12, 13], None), 0);
+    }
+
+    #[test]
+    fn a_remake_counts_on_from_its_own_first_season() {
+        let show = [("Show", "TV", 161), ("Show (2024)", "TV", 13), ("Show (2024) 2nd Season", "TV", 12)];
+        assert_eq!(chain_offset(&show, "[Group] Show (2024) - {n} [1080p].mkv", &[20, 21], None), -13);
     }
 
     #[test]
@@ -2585,7 +2783,8 @@ mod tests {
         let scan = folder("Show", &refs);
         let mut m = media(1, "Show", None);
         m.episodes = Some(11);
-        let cache = all_listed(vec![m]);
+        let mut cache = all_listed(vec![m]);
+        cache.list.clear();
         let shelf = build_shelf(std::slice::from_ref(&scan), &cache, &user, 0);
         assert!(!remember_seen_episodes(&shelf, &mut user));
         // Fewer files do not shrink it, more widen it (and are reported).

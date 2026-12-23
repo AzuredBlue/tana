@@ -213,6 +213,11 @@ pub struct FolderLink {
     /// written by older versions may carry an `auto_offset` field; it is ignored.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seen: Option<(u32, u32)>,
+    /// The automatic offset, once the progress decided between several that fit the files. Kept so
+    /// that it does not move as the progress goes on. Not used when the lengths of the earlier
+    /// entries give the offset. Cleared with `seen`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settled: Option<i32>,
     /// The entries after `media_id` that the same folder holds, in order: a folder of 25 files for
     /// two seasons of 13 and 12 episodes, or three films numbered 1 to 3. File numbers run on
     /// across the entries (the second starts after the last episode of the first). Worked out
@@ -231,6 +236,7 @@ impl FolderLink {
     pub fn set_media(&mut self, media_id: Option<i32>) {
         if self.media_id != media_id {
             self.seen = None;
+            self.settled = None;
             self.also.clear();
         }
         self.found = false;

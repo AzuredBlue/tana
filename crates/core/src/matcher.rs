@@ -407,10 +407,11 @@ fn bracketed_title_key(title: &str) -> Option<TitleKey> {
 }
 
 impl TitleKey {
-    /// Only a whole season can contribute its full length to absolute numbering.
-    pub(crate) fn whole_season(&self) -> Option<u32> {
-        (!self.bare_part && !self.movie && self.part.is_none() && self.season_end.is_none())
-            .then_some(self.season.unwrap_or(1))
+    /// Where the entry starts and ends in its series, as (season, part): (2, 1) to (3, 1) for "2nd
+    /// & 3rd STAGE", (2, 2) for "Season 2 Part 2", (1, 1) for a plain name. `None` for a film.
+    pub(crate) fn place(&self) -> Option<((u32, u32), (u32, u32))> {
+        let (from, part) = (self.season.unwrap_or(1), self.part.unwrap_or(1));
+        (!self.movie).then_some(((from, part), (self.season_end.unwrap_or(from), part)))
     }
 
     /// "Overlord 2": a sequel number written as a plain digit, read as season 2 of "Overlord".
