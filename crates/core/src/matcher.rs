@@ -414,6 +414,13 @@ impl TitleKey {
         (!self.movie).then_some(((from, part), (self.season_end.unwrap_or(from), part)))
     }
 
+    /// Whether this name carries the marker of the entry `entry` ("2nd - 3rd STAGE", "Season 2"),
+    /// the part alone being enough for a split season.
+    pub(crate) fn marks(&self, entry: &TitleKey) -> bool {
+        self.season.is_some()
+            && (self.place() == entry.place() || (self.bare_part && entry.part.is_some() && self.season == entry.part))
+    }
+
     /// "Overlord 2": a sequel number written as a plain digit, read as season 2 of "Overlord".
     /// Only a last word of 2 to 9 after at least one more word; the key as written stays the
     /// primary reading, since "Kaiju No. 8" and "Steins;Gate 0" really end in a number.

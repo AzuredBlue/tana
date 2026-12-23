@@ -767,7 +767,7 @@ impl Engine {
                 self.rematch();
             }
             Command::SetOffset { folder, offset } => {
-                self.user.links.entry(library::link_key(&folder)).or_default().offset = offset;
+                self.user.links.entry(library::link_key(&folder)).or_default().set_offset(offset);
                 self.mark_user();
                 self.shelf_dirty = true;
             }
@@ -1412,6 +1412,7 @@ impl Engine {
         if library::remember_seen_episodes(&shelf, &mut self.user) {
             self.mark_user();
         }
+        shelf.learned = Vec::new();
         for show in &mut shelf.shows {
             if let Some(media) = &show.media {
                 // A poster wider than wanted stays hidden until it is shrunk (never decoded big).

@@ -91,6 +91,7 @@ pub fn load(path: &Path) -> Option<Boot> {
         missing_dirs: file.missing_dirs,
         built_at,
         provisional: true,
+        ..Default::default()
     };
     Some(Boot { settings: file.settings, shelf: Arc::new(shelf) })
 }
