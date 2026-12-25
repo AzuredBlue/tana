@@ -1,0 +1,13 @@
+# Removing the last library folder: onboarding opens again, at its first step.
+engine on
+wait_for provisional false
+tap tab 2
+click 60 170
+expect_route show:Dandadan
+wait 500
+tap gear
+wait 800
+expect_route settings
+click 600 144
+wait_for route onboarding:0
+shot $SHOTS/onboarding.png

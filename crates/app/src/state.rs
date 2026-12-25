@@ -268,15 +268,19 @@ impl AppState {
         }
     }
 
-    fn check_onboarding(&mut self) {
+    /// Opens onboarding when the settings need it. True when it did.
+    fn check_onboarding(&mut self) -> bool {
         // Both a library folder and an AniList username are required. The onboarding screen
         // leaves by itself once the name checked out.
-        if self.settings_loaded && !crate::screens::onboarding::complete(&self.settings) && self.route != Route::Onboarding {
+        let needed = self.settings_loaded && !crate::screens::onboarding::complete(&self.settings) && self.route != Route::Onboarding;
+        if needed {
             self.leave_settings();
             self.route = Route::Onboarding;
+            self.onboarding = onboarding::State::default();
             self.close_sheet();
             self.finish_sheet_exit();
         }
+        needed
     }
 
     /// A show that was linked or unlinked changes key (`Folder(path)` <-> `Media(id)`) but keeps
@@ -401,7 +405,8 @@ impl AppState {
     pub fn on_engine(&mut self, ev: Event) -> bool {
         match ev {
             Event::Status(s) if self.status_known && self.status == s => return false,
-            Event::Settings(s) if self.settings_loaded && self.settings == s => return false,
+            // Set here before they were sent: only now is it time for onboarding, if they need it.
+            Event::Settings(s) if self.settings_loaded && self.settings == s => return self.check_onboarding(),
             _ => {}
         }
         let mut redraw = true;
@@ -420,6 +425,11 @@ impl AppState {
                     && !self.shelf.provisional
                 {
                     self.route = Route::Home;
+                }
+                if !self.shelf.provisional {
+                    // nor is a show that left a page to go back to
+                    let shows = &self.shelf.shows;
+                    self.back.retain(|r| !matches!(r, Route::Show(k) if !shows.iter().any(|s| s.key == *k)));
                 }
                 if !self.shelf.provisional
                     && let Some((key, episode)) = self.pending_play.take()
@@ -627,5 +637,31 @@ mod tests {
         st.sheet = None;
         st.route = Route::Show(k);
         assert!(st.on_engine(Event::Shelf(shelf(vec![changed]))));
+    }
+
+    #[test]
+    fn a_show_that_left_the_shelf_is_no_page_to_go_back_to() {
+        let (gone, kept) = (ShowKey::Folder("/lib/A".into()), ShowKey::Folder("/lib/B".into()));
+        let mut st = AppState::new(None);
+        st.on_engine(Event::Shelf(shelf(vec![show(gone.clone(), "/lib/A"), show(kept.clone(), "/lib/B")])));
+        st.back = vec![Route::Home, Route::Show(gone), Route::Show(kept.clone())];
+        st.route = Route::Settings;
+        st.on_engine(Event::Shelf(shelf(vec![show(kept.clone(), "/lib/B")])));
+        assert_eq!(st.back, [Route::Home, Route::Show(kept)]);
+        assert_eq!(st.route, Route::Settings);
+    }
+
+    #[test]
+    fn removing_the_last_folder_opens_onboarding() {
+        let mut st = AppState::new(None);
+        let full = Settings { library_dirs: vec!["/lib".into()], anilist_user: "me".into(), ..Settings::default() };
+        st.on_engine(Event::Settings(full.clone()));
+        st.onboarding.step = 1;
+        st.route = Route::Settings;
+        let none = Settings { library_dirs: Vec::new(), ..full };
+        st.set_settings(none.clone());
+        // the engine answers with the settings the app already shows
+        assert!(st.on_engine(Event::Settings(none)));
+        assert_eq!((st.route, st.onboarding.step), (Route::Onboarding, 0));
     }
 }

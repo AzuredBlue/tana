@@ -39,6 +39,27 @@ pub fn check_answered(base: &SyncStatus, now: &SyncStatus) -> bool {
     now != base && !now.unknown_user && !now.syncing && (now.last_synced != base.last_synced || now.error.is_some())
 }
 
+/// Starts waiting for a check. What the status says about the last one is cleared, so the same
+/// answer again (a second unknown name) is seen as an answer; the engine does the same with a
+/// new name.
+fn begin_check(st: &mut AppState, new_name: bool) {
+    let last_synced = st.status.last_synced.filter(|_| !new_name);
+    st.status = SyncStatus { last_synced, ..Default::default() };
+    st.onboarding.waiting = Some(st.status.clone());
+}
+
+/// Ends the wait once the check answered. True when onboarding is done.
+fn check_done(st: &mut AppState) -> bool {
+    let Some(base) = &st.onboarding.waiting else { return false };
+    // an unknown name stays here, with the error shown
+    let unknown = st.status.unknown_user && !st.status.syncing;
+    let answered = check_answered(base, &st.status);
+    if unknown || answered {
+        st.onboarding.waiting = None;
+    }
+    answered
+}
+
 #[inline(never)]
 pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     if !st.onboarding.started {
@@ -51,13 +72,8 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         f
     });
     // the check began earlier: leave once it answered, show the error when the name is unknown
-    if let Some(base) = &st.onboarding.waiting {
-        if st.status.unknown_user && st.status != *base {
-            st.onboarding.waiting = None;
-        } else if check_answered(base, &st.status) {
-            st.onboarding.waiting = None;
-            out.push(Action::Nav(Route::Home));
-        }
+    if check_done(st) {
+        out.push(Action::Nav(Route::Home));
     }
 
     let c = st.content;
@@ -138,7 +154,7 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             if name_checked(&saved, &typed, &st.status) {
                 out.push(Action::Nav(Route::Home));
             } else {
-                st.onboarding.waiting = Some(st.status.clone());
+                begin_check(st, saved != typed);
                 if saved == typed {
                     out.push(Action::Engine(Command::SyncNow));
                 } else {
@@ -180,6 +196,26 @@ mod tests {
         assert!(!check_answered(&base, &SyncStatus { unknown_user: true, ..Default::default() }));
         assert!(check_answered(&base, &SyncStatus { last_synced: Some(9), ..Default::default() }));
         assert!(check_answered(&base, &SyncStatus { error: Some("offline".into()), ..Default::default() }));
+    }
+
+    #[test]
+    fn a_second_unknown_name_ends_the_wait_too() {
+        let mut st = AppState::new(None);
+        let unknown = SyncStatus { unknown_user: true, error: Some("not found".into()), ..Default::default() };
+        st.status = unknown.clone();
+        // another name, then the same one again
+        for new_name in [true, false] {
+            begin_check(&mut st, new_name);
+            assert!(!check_done(&mut st) && st.onboarding.waiting.is_some());
+            st.status = SyncStatus { syncing: true, ..unknown.clone() };
+            assert!(!check_done(&mut st) && st.onboarding.waiting.is_some(), "still asking");
+            st.status = unknown.clone();
+            assert!(!check_done(&mut st) && st.onboarding.waiting.is_none(), "the error shows");
+        }
+        // a name that exists: onboarding is done
+        begin_check(&mut st, true);
+        st.status = SyncStatus { last_synced: Some(9), ..Default::default() };
+        assert!(check_done(&mut st) && st.onboarding.waiting.is_none());
     }
 
     #[test]
