@@ -1,0 +1,45 @@
+# While a menu or the settings sheet is open the keyboard belongs to it, not to the page behind.
+engine on
+wait_for provisional false
+tap tab 2
+wait 500
+# the menu key on the focused card (Dandadan) opens its menu
+key Tab shift
+key Left
+key Left
+wait 300
+key menu
+wait 500
+# arrows walk the menu; they do not move to the card behind it, and "/" does not reach the filter
+key Right
+key /
+expect focus:filter false
+key Down
+key Down
+key Down
+key Down
+expect focus:card-menu:3 true
+key Enter
+wait 800
+expect_route library:Seasonal
+expect sheet show-settings:Dandadan
+# with the focus still on a card, a sheet opened by mouse: Enter does nothing to the card
+key Escape
+wait 800
+expect sheet none
+key Tab shift
+key Left
+click 60 170 right
+wait 500
+tap card-menu 3
+wait 800
+expect sheet show-settings:Dandadan
+key Enter
+wait 500
+expect_route library:Seasonal
+expect sheet show-settings:Dandadan
+# closed again, the card has the keyboard back
+key Escape
+wait 800
+key Enter
+expect_route show:Kaiju

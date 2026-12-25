@@ -527,7 +527,7 @@ impl<'a> Painter<'a> {
         let d = self.phys(dst);
         let x = d.x0 + ((d.x1 - d.x0) - m.w as i32).div_euclid(2);
         let y = d.y0 + ((d.y1 - d.y0) - m.h as i32).div_euclid(2);
-        self.blit_a8(x, y, m.w as usize, m.h as usize, m.data, c);
+        self.blit_a8(x, y, m.w as usize, m.h as usize, &m.data, c);
     }
 
     /// Like `draw_mask`, mirrored left to right.

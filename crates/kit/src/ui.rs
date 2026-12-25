@@ -199,6 +199,11 @@ pub struct UiState {
     /// This frame's tab stops in paint order, with the layer that was current when they drew.
     order: Vec<(u8, Id)>,
     layer: u8,
+    /// Modals drawn so far this frame, and in the whole last one.
+    traps: usize,
+    traps_before: usize,
+    /// This frame's keys, kept from the widgets behind a modal until it draws.
+    held_keys: Vec<KeyEvent>,
     /// The keyboard moved the focus: the focused widget scrolls itself into view this frame.
     focus_moved: bool,
     moved_next: bool,
@@ -241,6 +246,9 @@ impl UiState {
             focus: None,
             order: Vec::new(),
             layer: 0,
+            traps: 0,
+            traps_before: 0,
+            held_keys: Vec::new(),
             focus_moved: false,
             moved_next: false,
             reveal: None,
@@ -376,6 +384,10 @@ impl UiState {
         self.wheel_moved = false;
         self.order.clear();
         self.layer = 0;
+        self.traps_before = std::mem::take(&mut self.traps);
+        if self.traps_before > 0 {
+            std::mem::swap(&mut self.held_keys, &mut self.input.keys);
+        }
         let now = std::time::Instant::now();
         if !self.fixed_dt {
             // After an idle gap the first step is one nominal frame, not the whole gap.
@@ -440,6 +452,11 @@ impl UiState {
         (inp.pressed, inp.released, inp.click, inp.context, inp.wheel) = (false, false, None, None, (0.0, 0.0));
         inp.keys.clear();
         inp.ime.clear();
+        if !self.held_keys.is_empty() {
+            // The modal they were kept for is gone: the next frame has them.
+            std::mem::swap(&mut self.held_keys, &mut inp.keys);
+            self.again = true;
+        }
         let mut fx = Effects { cursor: std::mem::replace(&mut self.cursor, Cursor::Default), ..Default::default() };
         let want = self.ime_want.take();
         if want.is_some() != self.ime_on {
@@ -957,9 +974,20 @@ impl Ui<'_, '_> {
         }
     }
 
-    /// A modal (sheet, dialog, menu) drew: widgets behind it are no longer tab stops.
+    /// A modal (sheet, dialog, menu) draws from here on: widgets behind it are no longer tab stops
+    /// and, while it stays up, get no keys.
     pub fn trap_focus(&mut self) {
         self.st.order.clear();
+        self.st.traps += 1;
+        // The topmost modal takes the keys.
+        if self.st.traps == self.st.traps_before {
+            self.st.input.keys.append(&mut self.st.held_keys);
+        }
+    }
+
+    /// A modal drew this frame.
+    pub fn trapped(&self) -> bool {
+        self.st.traps > 0
     }
 
     /// Moves the focus by keyboard (arrows): the focus ring shows and the widget scrolls into
@@ -1051,12 +1079,12 @@ impl Ui<'_, '_> {
     pub fn text_wrapped(&mut self, r: Rect, max_lines: usize, lh: f32, s: &str, st: &TextStyle, c: Color) -> usize {
         self.tx.draw_wrapped(self.p, s, r.x, r.y, r.w, max_lines, lh, st, c)
     }
-    /// An icon centred in `r` at the nearest built size to 16 (`mirror` flips it horizontally,
+    /// An icon of 16 px centred in `r` (`mirror` flips it horizontally,
     /// which is how chevron-right is made).
     pub fn icon(&mut self, r: Rect, i: Icon, c: Color, mirror: bool) {
         self.icon_sized(r, i, 16.0, c, mirror);
     }
-    /// An icon centred in `r` at the nearest built size (16, 20 or 24 logical px).
+    /// An icon centred in `r` at the nearest of 16, 20 and 24 logical px.
     pub fn icon_sized(&mut self, r: Rect, i: Icon, size: f32, c: Color, mirror: bool) {
         let m = icon(i, size as u32, self.scale);
         if mirror {
@@ -1628,6 +1656,32 @@ mod tests {
         };
         assert_eq!(run(&mut ui, 0.0, 1.0), (1.0, false), "a new animation starts at its target");
         assert_eq!(run(&mut ui, 0.0, 5.0), (5.0, false), "and a change lands at once, with no frames asked for");
+    }
+
+    #[test]
+    fn a_modal_keeps_the_keys_from_what_is_behind_it() {
+        let (mut ui, mut tx, mut buf) = (UiState::new(pal()), Text::new(1.0), vec![0u32; 200 * 100]);
+        let press = |key: Key, ui: &mut UiState| {
+            ev(Event::KeyDown(KeyEvent { key, text: None, mods: Default::default(), repeat: false }), ui);
+        };
+        let menu = |ui: &mut Ui| ui.menu("m", Rect::new(0.0, 0.0, 20.0, 10.0), 150.0, &[MenuItem::new("One"), MenuItem::new("Two")]);
+        ui.focus = Some(id("b", 0));
+        press(Key::Enter, &mut ui);
+        assert!(frame(&mut ui, &mut tx, &mut buf, |_| {}).0.clicked, "no modal: the focused button has the key");
+        frame(&mut ui, &mut tx, &mut buf, |ui| drop(menu(ui)));
+        press(Key::Enter, &mut ui);
+        assert!(!frame(&mut ui, &mut tx, &mut buf, |ui| drop(menu(ui))).0.clicked);
+        // the menu itself still has them
+        press(Key::Down, &mut ui);
+        frame(&mut ui, &mut tx, &mut buf, |ui| drop(menu(ui)));
+        press(Key::Enter, &mut ui);
+        frame(&mut ui, &mut tx, &mut buf, |ui| assert!(matches!(menu(ui), MenuResult::Chosen(0))));
+        // a key pressed as the menu goes is not lost: the frame after has it
+        ui.focus = Some(id("b", 0));
+        press(Key::Enter, &mut ui);
+        let (r, fx) = frame(&mut ui, &mut tx, &mut buf, |_| {});
+        assert!(!r.clicked && fx.redraw);
+        assert!(frame(&mut ui, &mut tx, &mut buf, |_| {}).0.clicked);
     }
 
     #[test]

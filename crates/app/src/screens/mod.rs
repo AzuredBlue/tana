@@ -149,8 +149,8 @@ fn global_keys(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             out.push(Action::Back);
         }
     }
-    // Onboarding has no filter, no settings and nowhere to go back to; the sheet is modal.
-    let free = st.sheet.is_none() && st.route != Route::Onboarding;
+    // Onboarding has no filter, no settings and nowhere to go back to; a sheet or menu is modal.
+    let free = !ui.trapped() && st.route != Route::Onboarding;
     if (ui.key(Key::Char('/'), false, false) || ui.key(Key::Char('f'), true, false)) && free {
         ui.set_focus(Some(titlebar::filter_id()));
     }
