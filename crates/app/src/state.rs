@@ -431,6 +431,10 @@ impl AppState {
                 }
             }
             Event::Status(s) => {
+                // A card page shows only trouble (the title bar), and "syncing" while it is empty:
+                // a sync in the background that goes well draws nothing.
+                let quiet = |s: &SyncStatus| s.error.is_none() && !s.unknown_user;
+                redraw = !(self.overlay_free() && !self.shelf.shows.is_empty() && quiet(&self.status) && quiet(&s));
                 self.status = s;
                 self.status_known = true;
             }
@@ -571,6 +575,32 @@ mod tests {
         st.on_engine(Event::Shelf(shelf(Vec::new())));
         st.on_engine(Event::Shelf(shelf(Vec::new())));
         assert_eq!(st.shelf_gen, g + 2);
+    }
+
+    #[test]
+    fn a_sync_that_goes_well_repaints_only_where_it_shows() {
+        let quiet = |at| SyncStatus { last_synced: Some(at), ..Default::default() };
+        let syncing = SyncStatus { syncing: true, ..quiet(1) };
+        let failed = SyncStatus { error: Some("offline".into()), ..quiet(1) };
+        let mut st = AppState::new(None);
+
+        // an empty page shows a skeleton while it syncs
+        assert!(st.on_engine(Event::Status(syncing.clone())));
+        assert!(st.on_engine(Event::Status(quiet(1))));
+
+        // over cards only trouble shows, when it comes and when it goes
+        st.on_engine(Event::Shelf(shelf(vec![show(ShowKey::Media(7), "/lib/A")])));
+        assert!(!st.on_engine(Event::Status(syncing.clone())));
+        assert!(!st.on_engine(Event::Status(quiet(2))));
+        assert_eq!(st.status, quiet(2), "the status is kept anyway");
+        assert!(st.on_engine(Event::Status(failed)));
+        assert!(st.on_engine(Event::Status(quiet(3))));
+        assert!(st.on_engine(Event::Status(SyncStatus { unknown_user: true, ..quiet(3) })));
+        assert!(st.on_engine(Event::Status(quiet(3))));
+
+        // the settings page says when the last sync was
+        st.route = Route::Settings;
+        assert!(st.on_engine(Event::Status(syncing)));
     }
 
     #[test]
