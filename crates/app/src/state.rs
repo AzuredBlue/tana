@@ -335,6 +335,9 @@ impl AppState {
                 if let (Some(key), Some(path)) = (card::poster_key(show), &show.poster) {
                     cache.request(key, Source::Thumbed(path.clone()), pw, ph);
                 }
+                if row.key == libraries::CONTINUE {
+                    crate::screens::home::prefetch_banner(&mut self.home, &mut cache, show, size.0 as f32, self.scale);
+                }
             }
         }
         self.images = Some(cache);

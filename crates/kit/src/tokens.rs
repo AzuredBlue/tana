@@ -6,7 +6,7 @@ use crate::paint::Color;
 use crate::text::{TextStyle, Weight};
 
 /// The colour roles of one M3 scheme. The app fills it from its theme; components only read roles.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Palette {
     pub primary: Color,
     pub on_primary: Color,

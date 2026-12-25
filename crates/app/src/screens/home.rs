@@ -23,6 +23,8 @@ pub struct State {
     search: Option<Search>,
     /// The hero's decoded banner: its cache key and the size it was decoded at.
     banner: Option<(u64, (u32, u32))>,
+    /// The hero was drawn without its banner: the picture fades in when it arrives.
+    banner_late: bool,
 }
 
 impl State {
@@ -56,6 +58,21 @@ const TEXT_MIN_W: f32 = 420.0;
 /// Cache keys of the hero's banner: apart from posters (AniList ids), the show page's banners
 /// (bit 40) and the show settings' thumbnails (bit 41).
 const HERO_BANNER_KEY: u64 = 1 << 42;
+
+/// Asks for the banner of the hero that shows `show` in a page `page_w` wide, before the first
+/// frame, so that it is there with the posters instead of fading in after them.
+pub fn prefetch_banner(home: &mut State, cache: &mut ImageCache, show: &Show, page_w: f32, scale: f32) {
+    let (Some(media), Some(path), Some(width)) = (&show.media, &show.banner, banner_width(page_w - 2.0 * GUTTER)) else { return };
+    let size = banner_px(width, scale);
+    let key = HERO_BANNER_KEY | media.id as u64;
+    home.banner = Some((key, size));
+    cache.request(key, Source::Thumbed(path.clone()), size.0, size.1);
+}
+
+/// The size in device pixels the hero's banner is decoded at.
+fn banner_px(width: f32, scale: f32) -> (u32, u32) {
+    ((width * scale).round() as u32, (CARD_H * scale).round() as u32)
+}
 
 /// The width of the banner picture in a hero `hero_w` wide, or none when the text column would
 /// be left too narrow. In steps of 8, so a window drag does not decode on every frame.
@@ -313,7 +330,7 @@ fn hero_banner(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Sh
         }
         return Some(slot);
     };
-    let size = ((slot.w * st.scale).round() as u32, (slot.h * st.scale).round() as u32);
+    let size = banner_px(slot.w, st.scale);
     let key = HERO_BANNER_KEY | media.id as u64;
     let cache = st.images.as_mut()?;
     if st.home.banner != Some((key, size))
@@ -322,13 +339,16 @@ fn hero_banner(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Sh
         cache.remove(old);
     }
     let image = cache.get(key);
-    if image.is_none() && !cache.knows(key) {
+    let image_missing = image.is_none();
+    if image_missing && !cache.knows(key) {
         cache.request(key, Source::Thumbed(path), size.0, size.1);
     }
     if let Some(img) = image {
-        let a = ui.animate_from(id("hero-banner", media.id as u32), 0.0, 1.0, Motion::EFFECTS_DEFAULT).clamp(0.0, 1.0);
+        let from = if st.home.banner_late { 0.0 } else { 1.0 };
+        let a = ui.animate_from(id("hero-banner", media.id as u32), from, 1.0, Motion::EFFECTS_DEFAULT).clamp(0.0, 1.0);
         ui.p.draw_image_cropped(&img, slot, [16.0; 4], a);
     }
+    st.home.banner_late = image_missing;
     Some(slot)
 }
 

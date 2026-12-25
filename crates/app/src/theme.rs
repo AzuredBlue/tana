@@ -129,7 +129,7 @@ pub fn apply(ui: &mut Ui, seed: u32, page: Option<u32>) {
         (live.seed, live.page) = (seed, page);
         live.generation = live.generation.wrapping_add(1);
     }
-    let t = ui.animate_from(id("scheme", live.generation), 0.0, 1.0, Motion::EFFECTS_SLOW).clamp(0.0, 1.0);
+    let t = ui.animate_from(id("scheme", live.generation), fade_start(&live.from, &live.to), 1.0, Motion::EFFECTS_SLOW).clamp(0.0, 1.0);
     if t >= 1.0 {
         live.from = live.to;
         live.shown = live.to;
@@ -139,6 +139,12 @@ pub fn apply(ui: &mut Ui, seed: u32, page: Option<u32>) {
     ui.pal = live.shown;
     ui.p.clear(live.shown.surface);
     LIVE.set(Some(live));
+}
+
+/// Where a crossfade starts: at its end when both schemes are the same, as on the first frame.
+/// Every step of a fade repaints the whole window, so one that changes nothing must not run.
+fn fade_start(from: &Palette, to: &Palette) -> f32 {
+    if from == to { 1.0 } else { 0.0 }
 }
 
 /// A scheme that follows a seed which can change while it is on screen (a show's colours are
@@ -166,7 +172,11 @@ impl SeedFade {
         if s.seed != seed {
             (s.from, s.seed, s.generation) = (s.shown, seed, s.generation.wrapping_add(1));
         }
-        let t = ui.animate_from(id(key, s.generation), 0.0, 1.0, Motion::EFFECTS_DEFAULT).clamp(0.0, 1.0);
+        let t = ui.animate_from(id(key, s.generation), fade_start(&s.from, &target), 1.0, Motion::EFFECTS_DEFAULT).clamp(0.0, 1.0);
+        if t >= 1.0 {
+            // done: it does not run again when the page is left and comes back
+            s.from = target;
+        }
         s.shown = s.from.lerp(&target, t);
         s.shown
     }
