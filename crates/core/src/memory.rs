@@ -40,6 +40,33 @@ pub fn release_code() {
     }
 }
 
+/// Runs `work` on a thread that ends with it, and waits for the result.
+///
+/// glibc keeps small freed blocks in a list per thread, for its next allocations. Those left by a
+/// scan or a JSON parse are spread over the whole heap, and each one keeps its page: with a list
+/// of 400 shows, 2 MB stayed resident for 0.4 MB in use, whatever `malloc_trim` did. The lists are
+/// emptied when their thread ends, so a trim after a burst gets nearly all of it back. The thread
+/// costs about 50 microseconds. Elsewhere `work` runs on the calling thread.
+pub(crate) fn burst<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        let mut work = Some(work);
+        let done = std::thread::scope(|s| {
+            let run = || work.take().map(|work| work());
+            let thread = std::thread::Builder::new().name("tana-engine".into()).stack_size(THREAD_STACK).spawn_scoped(s, run);
+            thread.ok().and_then(|t| t.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+        });
+        match (done, work) {
+            (Some(result), _) => result,
+            // No thread to be had: do it here.
+            (None, Some(work)) => work(),
+            (None, None) => unreachable!("the work ran and gave its result"),
+        }
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    work()
+}
+
 /// Stack for the threads tana starts: they walk folders, parse JSON and run TLS, none of which
 /// needs the 2 MiB default (the pages are only reserved, but a smaller stack caps a runaway).
 pub const THREAD_STACK: usize = 1024 * 1024;

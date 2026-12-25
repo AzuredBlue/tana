@@ -20,7 +20,7 @@ use crate::anilist::{AniList, AniListError};
 use crate::{boot, images, memory};
 use crate::matcher::KeyMemo;
 use crate::library::{self, Shelf, ShowKey};
-use crate::model::{Cache, ListEntry, Media, PlayerChoice, Settings, UserData, now};
+use crate::model::{ListEntry, Media, PlayerChoice, Settings, UserData, now};
 use crate::players::{self, DetectedPlayer};
 use crate::scan::{self, FolderScan};
 use crate::store;
@@ -274,7 +274,12 @@ pub fn spawn_with(config: Config, on_event: impl Fn(Event) + Send + 'static) -> 
         .name("tana-engine".into())
         .stack_size(memory::THREAD_STACK)
         .spawn(move || {
-            let mut engine = Engine::new(config, Box::new(on_event), tx);
+            let mut engine = memory::burst(|| {
+                let mut engine = Engine::new(config, Box::new(on_event), tx);
+                engine.first_shelf();
+                engine
+            });
+            memory::release_unused();
             engine.run(rx);
         });
     match result {
@@ -428,7 +433,7 @@ struct Engine {
     watch_enabled: bool,
 
     user: UserData,
-    cache: Cache,
+    cache: store::ParkedCache,
     library_scans: Vec<FolderScan>,
     scans: Vec<FolderScan>,
     /// The last file launched, and when: see `PLAY_DEBOUNCE`.
@@ -459,7 +464,6 @@ struct Engine {
     // Work flags.
     shelf_dirty: bool,
     user_dirty: bool,
-    cache_dirty: bool,
     /// The shelf changed since `boot.json` was written.
     boot_dirty: bool,
     /// Hash of the bytes last written to `boot.json`: an unchanged shelf is not rewritten.
@@ -486,8 +490,9 @@ impl Engine {
             let _ = std::fs::create_dir_all(dir);
         }
         let user = store::load_user_from(&dirs.user_file);
-        let mut cache = store::load_cache_from(&dirs.cache_file);
-        if cache.list_user != user.settings.anilist_user.trim() {
+        let mut parked = store::ParkedCache::load(&dirs.cache_file);
+        if parked.get().list_user != user.settings.anilist_user.trim() {
+            let cache = parked.edit();
             cache.list.clear();
             cache.list_user.clear();
             cache.list_synced_at = 0;
@@ -504,7 +509,7 @@ impl Engine {
         let poster_width = images::clamp_poster_width(poster_width);
 
         let status = SyncStatus {
-            last_synced: Some(cache.list_synced_at).filter(|&t| t > 0),
+            last_synced: Some(parked.list_synced_at()).filter(|&t| t > 0),
             ..Default::default()
         };
         Self {
@@ -515,7 +520,7 @@ impl Engine {
             launcher,
             watch_enabled: watch,
             user,
-            cache,
+            cache: parked,
             library_scans: Vec::new(),
             scans: Vec::new(),
             last_play: None,
@@ -538,7 +543,6 @@ impl Engine {
             startup_at: None,
             shelf_dirty: false,
             user_dirty: false,
-            cache_dirty: false,
             boot_dirty: false,
             boot_hash: 0,
             scan_missed_dirs: false,
@@ -566,7 +570,8 @@ impl Engine {
 
     // ---- loop ----
 
-    fn run(&mut self, rx: Receiver<Msg>) {
+    /// The start of a run, up to the first shelf.
+    fn first_shelf(&mut self) {
         // The first shelf comes from the cache and the folders only: no network yet, and the
         // watcher (which walks every folder to add its watches) starts after it.
         self.rescan_folders();
@@ -578,38 +583,41 @@ impl Engine {
         // The UI paints the shelf now, and that paint is the memory peak: the watcher, a due
         // sync (TLS) and the code they touch wait until it is done.
         self.startup_at = Some(Instant::now() + STARTUP_GAP);
-        memory::release_unused();
+    }
 
+    fn run(&mut self, mut rx: Receiver<Msg>) {
         loop {
             let message = match self.next_due() {
                 Some(wait) => rx.recv_timeout(wait),
                 None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
-            match message {
-                Ok(msg) => {
-                    if self.handle(msg) {
-                        break;
-                    }
-                    // Commands before background work.
-                    let mut stop = false;
-                    while let Ok(msg) = rx.try_recv() {
-                        if self.handle(msg) {
-                            stop = true;
-                            break;
-                        }
-                    }
-                    if stop {
-                        break;
-                    }
-                }
-                Err(RecvTimeoutError::Timeout) => {}
+            let message = match message {
+                Ok(msg) => Some(msg),
+                Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => break,
+            };
+            let (engine, queue) = (&mut *self, &mut rx);
+            if memory::burst(move || engine.work(message, queue)) {
+                break;
             }
-            self.tick();
             // The engine sleeps next: hand back what the scan, the parse or the sync freed.
             memory::release_unused();
         }
         self.save(true);
+    }
+
+    /// Handles `message` and those queued behind it, then does what is due. True to stop.
+    fn work(&mut self, message: Option<Msg>, queue: &mut Receiver<Msg>) -> bool {
+        // Commands before background work.
+        let mut next = message;
+        while let Some(msg) = next {
+            if self.handle(msg) {
+                return true;
+            }
+            next = queue.try_recv().ok();
+        }
+        self.tick();
+        false
     }
 
     fn next_due(&self) -> Option<Duration> {
@@ -634,7 +642,7 @@ impl Engine {
             let at = self.last_emit.map_or(Instant::now(), |t| t + EMIT_GAP);
             best = min_opt(best, at.saturating_duration_since(Instant::now()));
         }
-        if let Some(at) = self.save_at {
+        for at in [self.save_at, self.cache.park_due()].into_iter().flatten() {
             best = min_opt(best, at.saturating_duration_since(Instant::now()));
         }
         best
@@ -672,6 +680,10 @@ impl Engine {
         if self.save_at.is_some_and(|at| Instant::now() >= at) {
             self.save(false);
         }
+        if self.cache.park(Instant::now()) {
+            // Nothing else is due soon: what this run of work touched can go too.
+            memory::release_code();
+        }
     }
 
     /// Without a username tana asks AniList nothing in the background.
@@ -695,7 +707,8 @@ impl Engine {
         match msg {
             Msg::ImageDone { media_id, kind, path, read } => {
                 if let Some(hues) = read
-                    && let Some(media) = self.cache.media.get_mut(&media_id)
+                    && self.cache.get().media.contains_key(&media_id)
+                    && let Some(media) = self.cache.edit().media.get_mut(&media_id)
                 {
                     let palette = &mut Arc::make_mut(media).palette;
                     match kind {
@@ -749,7 +762,7 @@ impl Engine {
                 ShowKey::Folder(_) => self.toast("That show has no AniList entry to link."),
             },
             Command::LinkMedia { folder, media_id } => {
-                if !self.cache.media.contains_key(&media_id) {
+                if !self.cache.get().media.contains_key(&media_id) {
                     match self.api.fetch_media(&[media_id]) {
                         Ok(found) => self.store_media(found),
                         Err(e) => {
@@ -815,7 +828,6 @@ impl Engine {
     }
 
     fn mark_cache(&mut self) {
-        self.cache_dirty = true;
         self.save_at.get_or_insert(Instant::now() + SAVE_DELAY);
     }
 
@@ -889,10 +901,11 @@ impl Engine {
             self.rematch();
         }
         if old.anilist_user != new.anilist_user {
-            self.cache.list.clear();
-            self.cache.list_user.clear();
-            self.cache.list_synced_at = 0;
-            self.cache.list_full_at = 0;
+            let cache = self.cache.edit();
+            cache.list.clear();
+            cache.list_user.clear();
+            cache.list_synced_at = 0;
+            cache.list_full_at = 0;
             self.mark_cache();
             self.last_attempt = None;
             self.sync_retry = None;
@@ -980,6 +993,8 @@ impl Engine {
         let mut seen_paths: HashSet<String> =
             scans.iter().map(|s| library::link_key(&s.path)).collect();
 
+        let cache = self.cache.get();
+
         // Keep manually linked folders outside `library_dirs` scanned and eligible to claim media.
         let manual_external: Vec<String> = self
             .user
@@ -987,7 +1002,7 @@ impl Engine {
             .iter()
             .filter(|(k, l)| {
                 l.manual
-                    && l.media_id.is_some_and(|id| self.cache.media.contains_key(&id))
+                    && l.media_id.is_some_and(|id| cache.media.contains_key(&id))
                     && !seen_paths.contains(*k)
             })
             .map(|(k, _)| k.clone())
@@ -1006,11 +1021,11 @@ impl Engine {
             }
         }
 
-        library::match_locally(&scans, &self.cache, &mut self.user);
-        library::match_by_search(&scans, &self.cache, &mut self.user);
+        library::match_locally(&scans, cache, &mut self.user);
+        library::match_by_search(&scans, cache, &mut self.user);
 
         // For watching list entries still missing a folder, walk the wider search roots by name.
-        let missing = library::missing_watching_media(&scans, &self.cache, &self.user);
+        let missing = library::missing_watching_media(&scans, cache, &self.user);
         if !missing.is_empty() {
             let roots = library::effective_search_roots(&self.user.settings);
             if !roots.is_empty() {
@@ -1046,7 +1061,7 @@ impl Engine {
             }
         }
 
-        self.search_pending = !library::searches_wanted(&scans, &self.cache, &self.user).is_empty();
+        self.search_pending = !library::searches_wanted(&scans, cache, &self.user).is_empty();
         self.scans = scans;
         if self.user.links != before || self.user.progress != before_progress {
             self.mark_user();
@@ -1061,7 +1076,7 @@ impl Engine {
             self.has_user() && !self.status.unknown_user,
             self.focused,
             self.sync_retry,
-            self.last_attempt.unwrap_or(self.cache.list_synced_at),
+            self.last_attempt.unwrap_or(self.cache.list_synced_at()),
             self.user.settings.sync_minutes,
         );
     }
@@ -1113,9 +1128,10 @@ impl Engine {
         let now_s = now();
         self.status.syncing = true;
         self.emit_status();
-        let full = self.cache.list_user != user
-            || self.cache.list_full_at == 0
-            || now_s - self.cache.list_full_at > FULL_SYNC_EVERY;
+        let cache = self.cache.get();
+        let full = cache.list_user != user
+            || cache.list_full_at == 0
+            || now_s - cache.list_full_at > FULL_SYNC_EVERY;
         let result = if full {
             self.api.fetch_list_full(&user)
         } else {
@@ -1124,12 +1140,13 @@ impl Engine {
         self.last_attempt = Some(now_s);
         match result {
             Ok((entries, media)) => {
-                let changed = self.cache.list != entries || self.cache.list_user != user;
-                self.cache.list = entries;
-                self.cache.list_user = user;
-                self.cache.list_synced_at = now_s;
+                let cache = self.cache.edit();
+                let changed = cache.list != entries || cache.list_user != user;
+                cache.list = entries;
+                cache.list_user = user;
+                cache.list_synced_at = now_s;
                 if full {
-                    self.cache.list_full_at = now_s;
+                    cache.list_full_at = now_s;
                 }
                 self.store_media(media);
                 self.mark_cache();
@@ -1172,7 +1189,7 @@ impl Engine {
     /// priority (the governor's reserve stays for the user's own searches). Every query is
     /// cached, found or not, so it is never asked twice.
     fn step_searches(&mut self) {
-        let wanted = library::searches_wanted(&self.scans, &self.cache, &self.user);
+        let wanted = library::searches_wanted(&self.scans, self.cache.get(), &self.user);
         let batch: Vec<String> = wanted.into_iter().take(crate::anilist::SEARCH_BATCH).collect();
         if batch.is_empty() {
             self.search_pending = false;
@@ -1196,15 +1213,15 @@ impl Engine {
 
     /// Fetches media the list or a link names that the cache lacks. True when any was stored.
     fn fetch_missing(&mut self) -> bool {
-        let mut ids: Vec<i32> = self
-            .cache
+        let cache = self.cache.get();
+        let mut ids: Vec<i32> = cache
             .list
             .iter()
             .map(|e| e.media_id)
             .chain(self.scans.iter().filter_map(|s| {
                 self.user.links.get(&library::link_key(&s.path)).and_then(|l| l.media_id)
             }))
-            .filter(|id| !self.cache.media.contains_key(id) && !self.missing_tried.contains(id))
+            .filter(|id| !cache.media.contains_key(id) && !self.missing_tried.contains(id))
             .collect();
         ids.sort_unstable();
         ids.dedup();
@@ -1253,12 +1270,12 @@ impl Engine {
             .filter_map(|s| s.media.as_ref())
             .filter_map(|m| m.next_airing.map(|(_, at)| at))
             .min()?;
-        Some(first.max(self.cache.media_refreshed_at + MEDIA_REFRESH_EVERY))
+        Some(first.max(self.cache.media_refreshed_at() + MEDIA_REFRESH_EVERY))
     }
 
     fn do_refresh(&mut self) {
         let ids = self.stale_media();
-        self.cache.media_refreshed_at = now();
+        self.cache.edit().media_refreshed_at = now();
         self.mark_cache();
         if ids.is_empty() {
             return;
@@ -1279,15 +1296,16 @@ impl Engine {
             return;
         }
         let now_s = now();
+        let cache = self.cache.edit();
         for mut m in media {
             if m.fetched_at == 0 {
                 m.fetched_at = now_s;
             }
             // A refresh from AniList knows nothing of the downloaded images' colours.
-            if let Some(old) = self.cache.media.get(&m.id) {
+            if let Some(old) = cache.media.get(&m.id) {
                 m.palette = old.palette;
             }
-            self.cache.media.insert(m.id, Arc::new(m));
+            cache.media.insert(m.id, Arc::new(m));
         }
         self.mark_cache();
         self.shelf_dirty = true;
@@ -1295,13 +1313,14 @@ impl Engine {
 
     // ---- AniList: searches ----
 
-    fn cached_search(&self, key: &str) -> Option<Vec<Media>> {
-        let ids = self.cache.searches.get(key)?;
-        ids.iter().map(|id| self.cache.media.get(id).map(|m| Media::clone(m))).collect()
+    fn cached_search(&mut self, key: &str) -> Option<Vec<Media>> {
+        let cache = self.cache.get();
+        let ids = cache.searches.get(key)?;
+        ids.iter().map(|id| cache.media.get(id).map(|m| Media::clone(m))).collect()
     }
 
     fn store_search(&mut self, key: String, found: &[Media]) {
-        self.cache.searches.insert(key, found.iter().map(|m| m.id).collect());
+        self.cache.edit().searches.insert(key, found.iter().map(|m| m.id).collect());
         self.store_media(found.to_vec());
         self.mark_cache();
     }
@@ -1396,10 +1415,10 @@ impl Engine {
         if let Some(path) = self.image_path(media_id, ImageKind::Banner) {
             self.emit(Event::ImageReady { media_id, kind: ImageKind::Banner, path });
             // A banner from before colours were read: read them now, once.
-            if let Some(media) = self.cache.media.get(&media_id).filter(|m| !m.palette.banner_read).cloned() {
+            if let Some(media) = self.cache.get().media.get(&media_id).filter(|m| !m.palette.banner_read).cloned() {
                 self.queue_image(&media, ImageKind::Banner);
             }
-        } else if let Some(media) = self.cache.media.get(&media_id).cloned() {
+        } else if let Some(media) = self.cache.get().media.get(&media_id).cloned() {
             self.queue_image(&media, ImageKind::Banner);
         }
     }
@@ -1407,7 +1426,7 @@ impl Engine {
     // ---- shelf and saves ----
 
     fn emit_shelf(&mut self) {
-        let mut shelf = library::build_shelf(&self.scans, &self.cache, &self.user, now());
+        let mut shelf = library::build_shelf(&self.scans, self.cache.get(), &self.user, now());
         shelf.missing_dirs = self.missing_dirs();
         if library::remember_seen_episodes(&shelf, &mut self.user) {
             self.mark_user();
@@ -1453,11 +1472,8 @@ impl Engine {
                 }
             }
         }
-        if self.cache_dirty {
-            if let Err(e) = store::save_cache_to(&self.dirs.cache_file, &self.cache) {
-                log::error!("saving cache.json: {e:#}");
-            }
-            self.cache_dirty = false;
+        if let Err(e) = self.cache.save() {
+            log::error!("saving cache.json: {e:#}");
         }
         if self.boot_dirty {
             self.boot_dirty = false;
@@ -1479,7 +1495,7 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{FolderLink, ListStatus};
+    use crate::model::{Cache, FolderLink, ListStatus};
     use crate::store::testutil::TempDir;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};

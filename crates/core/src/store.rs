@@ -7,6 +7,7 @@
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -112,6 +113,83 @@ pub fn save_cache(cache: &Cache) -> anyhow::Result<()> {
     save_cache_to(&paths::cache_file(), cache)
 }
 
+/// How long after its last use the cache leaves the memory.
+const PARK_AFTER: Duration = Duration::from_secs(3);
+
+/// The AniList cache, in memory only while it is used. It holds the user's whole list with its
+/// titles and descriptions (about 4 KB of heap per entry), and between syncs only the shows on the
+/// shelf are needed, which the shelf has. So the engine parks it when idle and it is read again
+/// (a few milliseconds) by the next access.
+pub(crate) struct ParkedCache {
+    file: PathBuf,
+    /// `None` while parked.
+    held: Option<Cache>,
+    /// The file has everything `held` has.
+    saved: bool,
+    used: Instant,
+    list_synced_at: i64,
+    media_refreshed_at: i64,
+}
+
+impl ParkedCache {
+    pub fn load(file: &Path) -> Self {
+        let mut cache = Self { file: file.to_path_buf(), held: None, saved: true, used: Instant::now(), list_synced_at: 0, media_refreshed_at: 0 };
+        cache.get();
+        cache.remember_times();
+        cache
+    }
+
+    pub fn get(&mut self) -> &Cache {
+        self.used = Instant::now();
+        self.held.get_or_insert_with(|| load_cache_from(&self.file))
+    }
+
+    /// The cache to change. It then stays in memory until [`Self::save`].
+    pub fn edit(&mut self) -> &mut Cache {
+        (self.used, self.saved) = (Instant::now(), false);
+        self.held.get_or_insert_with(|| load_cache_from(&self.file))
+    }
+
+    pub fn list_synced_at(&self) -> i64 {
+        self.held.as_ref().map_or(self.list_synced_at, |c| c.list_synced_at)
+    }
+
+    pub fn media_refreshed_at(&self) -> i64 {
+        self.held.as_ref().map_or(self.media_refreshed_at, |c| c.media_refreshed_at)
+    }
+
+    /// Writes what changed. When it fails the cache stays in memory.
+    pub fn save(&mut self) -> anyhow::Result<()> {
+        if let Some(cache) = self.held.as_ref().filter(|_| !self.saved) {
+            save_cache_to(&self.file, cache)?;
+            self.saved = true;
+        }
+        Ok(())
+    }
+
+    /// When [`Self::park`] may free the cache: some time after its last use. `None` while parked,
+    /// or while it has changes the file does not.
+    pub fn park_due(&self) -> Option<Instant> {
+        (self.held.is_some() && self.saved).then(|| self.used + PARK_AFTER)
+    }
+
+    /// Frees the cache if it is due. True when it did.
+    pub fn park(&mut self, now: Instant) -> bool {
+        let due = self.park_due().is_some_and(|at| at <= now);
+        if due {
+            self.remember_times();
+            self.held = None;
+        }
+        due
+    }
+
+    fn remember_times(&mut self) {
+        if let Some(c) = &self.held {
+            (self.list_synced_at, self.media_refreshed_at) = (c.list_synced_at, c.media_refreshed_at);
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod testutil {
     use std::path::PathBuf;
@@ -146,6 +224,27 @@ mod tests {
     use super::testutil::TempDir;
     use super::*;
     use crate::model::{FolderLink, LocalProgress, ListEntry, ListStatus};
+
+    #[test]
+    fn a_parked_cache_comes_back_and_unsaved_changes_are_never_dropped() {
+        let dir = TempDir::new();
+        let file = dir.0.join("cache.json");
+        let mut cache = ParkedCache::load(&file);
+        cache.edit().list_synced_at = 7;
+        cache.edit().searches.insert("frieren".into(), vec![1]);
+        let later = Instant::now() + 2 * PARK_AFTER;
+        cache.park(later);
+        assert!(cache.park_due().is_none() && cache.held.is_some(), "not in the file yet");
+
+        cache.save().unwrap();
+        cache.park(Instant::now());
+        assert!(cache.held.is_some(), "just used");
+        cache.park(later);
+        assert!(cache.held.is_none());
+        assert_eq!(cache.list_synced_at(), 7, "known without reading the file");
+        assert!(cache.held.is_none());
+        assert_eq!(cache.get().searches["frieren"], [1]);
+    }
 
     #[test]
     fn missing_file_gives_default() {
