@@ -50,7 +50,9 @@ fn is_space(b: u8) -> bool {
 
 /// `needle` in any letter case.
 pub(crate) fn contains_ignore_case(s: &str, needle: &str) -> bool {
-    s.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+    let first = needle.as_bytes()[0].to_ascii_lowercase();
+    // The first letter alone rules out nearly every place.
+    s.as_bytes().windows(needle.len()).any(|w| w[0].to_ascii_lowercase() == first && w.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
 fn is_word_byte(b: u8) -> bool {
@@ -73,14 +75,37 @@ fn starts_with_ignore_case(word: &[u8], prefix: &str) -> bool {
     word.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
+/// How release tags start, in lower case.
+const TAG_PREFIXES: &[&str] = &[
+    "aac", "ac3", "adn", "amzn", "av1", "avc", "batch", "bd", "blu", "complete", "cr", "dd", "dsnp", "dts",
+    "dual", "dvd", "eac3", "eng", "flac", "h26", "hdtv", "hevc", "hi10", "hidive", "jpn", "lpcm", "msubs",
+    "multi", "nf", "opus", "proper", "remux", "repack", "truehd", "uhd", "uncensored", "uncut", "web", "x26",
+];
+
+/// For each byte that may follow a first letter, one bit per first letter: the pairs
+/// [`TAG_PREFIXES`] start with. Few words of a title start with one of them.
+const TAG_PAIRS: [u32; 128] = {
+    let mut pairs = [0; 128];
+    let mut i = 0;
+    while i < TAG_PREFIXES.len() {
+        let prefix = TAG_PREFIXES[i].as_bytes();
+        pairs[prefix[1] as usize] |= 1 << (prefix[0] - b'a');
+        i += 1;
+    }
+    pairs
+};
+
+fn starts_like_a_tag(word: &[u8]) -> bool {
+    let &[a, b, ..] = word else { return false };
+    let first = a.to_ascii_lowercase().wrapping_sub(b'a');
+    first < 26
+        && TAG_PAIRS.get(b.to_ascii_lowercase() as usize).is_some_and(|firsts| firsts >> first & 1 == 1)
+        && TAG_PREFIXES.iter().any(|p| starts_with_ignore_case(word, p))
+}
+
 /// Whether a release tag (a resolution, codec, source or the like) may be in `s`: what the noise
 /// patterns here and in the title keys need.
 pub(crate) fn may_have_release_tag(s: &str) -> bool {
-    const PREFIXES: &[&str] = &[
-        "aac", "ac3", "adn", "amzn", "av1", "avc", "batch", "bd", "blu", "complete", "cr", "dd", "dsnp", "dts",
-        "dual", "dvd", "eac3", "eng", "flac", "h26", "hdtv", "hevc", "hi10", "hidive", "jpn", "lpcm", "msubs",
-        "multi", "nf", "opus", "proper", "remux", "repack", "truehd", "uhd", "uncensored", "uncut", "web", "x26",
-    ];
     let mut after_number = false;
     words(s).any(|(word, rest)| {
         // "10 bits": the number and its unit are two words.
@@ -93,7 +118,7 @@ pub(crate) fn may_have_release_tag(s: &str) -> bool {
         } else if matches!(word, [b'x' | b'X' | b'h' | b'H']) {
             rest[1..].starts_with(b".26")
         } else {
-            PREFIXES.iter().any(|p| starts_with_ignore_case(word, p))
+            starts_like_a_tag(word)
         }
     })
 }
@@ -113,20 +138,25 @@ fn has_roman_tail(s: &str) -> bool {
     ["ii", "iii", "iv", "v", "vi"].iter().any(|r| word.eq_ignore_ascii_case(r.as_bytes()))
 }
 
-/// An ordinal such as "2nd".
-pub(crate) fn has_ordinal(s: &str) -> bool {
-    s.as_bytes().windows(3).any(|w| w[0].is_ascii_digit() && ["st", "nd", "rd", "th"].iter().any(|o| w[1..].eq_ignore_ascii_case(o.as_bytes())))
+/// How many ordinals such as "2nd" are in `s`.
+pub(crate) fn ordinals(s: &str) -> usize {
+    let ordinal = |w: &&[u8]| w[0].is_ascii_digit() && ["st", "nd", "rd", "th"].iter().any(|o| w[1..].eq_ignore_ascii_case(o.as_bytes()));
+    s.as_bytes().windows(3).filter(ordinal).count()
 }
 
-/// Whether a season number may be in `s`: a digit after the last letter of "S", "Season",
-/// "Stage", "Part", "Pt." and the like, an ordinal ("2nd"), or a roman number at the end.
+/// Whether a season number may be in `s`: a digit after "S", "Season", "Stage", "Part", "Pt." and
+/// the like, an ordinal ("2nd"), or a roman number at the end.
 pub(crate) fn may_name_season(s: &str) -> bool {
     let bytes = s.as_bytes();
     has_roman_tail(s)
-        || has_ordinal(s)
+        || ordinals(s) > 0
         || (0..bytes.len()).filter(|&i| bytes[i].is_ascii_digit()).any(|i| {
-            let marker = bytes[..i].iter().rfind(|&&b| !is_space(b));
-            marker.is_some_and(|b| matches!(b.to_ascii_lowercase(), b's' | b'n' | b'a' | b'l' | b'e' | b't' | b'r' | b'.'))
+            let end = bytes[..i].iter().rposition(|&b| !is_space(b)).map_or(0, |at| at + 1);
+            let before = bytes[..end].strip_suffix(b".").unwrap_or(&bytes[..end]);
+            let start = before.iter().rposition(|&b| !is_word_byte(b)).map_or(0, |at| at + 1);
+            ["s", "season", "saison", "temporada", "staffel", "stage", "part", "cour", "pt"]
+                .iter()
+                .any(|marker| before[start..].eq_ignore_ascii_case(marker.as_bytes()))
         })
 }
 

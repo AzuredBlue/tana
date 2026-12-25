@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::model::Media;
-use crate::parse::{self, contains_ignore_case, has_ordinal, may_have_release_tag, may_have_scene_group, may_name_season};
+use crate::parse::{self, contains_ignore_case, may_have_release_tag, may_have_scene_group, may_name_season, ordinals};
 use crate::pattern::Pattern;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -160,6 +160,15 @@ fn fold_accent(c: char) -> char {
     }
 }
 
+/// Letters outside ASCII that are their own lower case, by ranges: Cyrillic, Hebrew, Arabic, Thai,
+/// kana, kanji and Hangul. Half of all titles are written in them, and the standard library looks
+/// each one up in compressed tables. `false` says nothing about a character.
+fn is_plain_letter(c: char) -> bool {
+    matches!(c,
+        'а'..='я' | '\u{5D0}'..='\u{5EA}' | '\u{620}'..='\u{64A}' | '\u{E01}'..='\u{E3A}' | '\u{E40}'..='\u{E46}'
+        | '\u{3041}'..='\u{3096}' | '\u{30A1}'..='\u{30FA}' | '\u{4E00}'..='\u{9FFF}' | '\u{AC00}'..='\u{D7A3}')
+}
+
 /// Lower case, letters and digits only, words separated by single spaces.
 pub fn simplify(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -183,6 +192,9 @@ pub fn simplify(s: &str) -> String {
             space = true;
         } else if c.is_ascii_alphanumeric() {
             out.push(c.to_ascii_lowercase());
+            space = false;
+        } else if is_plain_letter(c) {
+            out.push(c);
             space = false;
         } else if c.is_alphanumeric() {
             for lower in c.to_lowercase() {
@@ -258,7 +270,9 @@ fn may_name_part(s: &str) -> bool {
 
 /// [`may_name_season`], and what it does not cover: "Second Season" and "第2期".
 fn may_have_season_marker(s: &str) -> bool {
-    may_name_season(s) || contains_ignore_case(s, "season") || s.contains('第')
+    may_name_season(s)
+        || (contains_ignore_case(s, "season") && ["second", "third", "fourth", "fifth"].iter().any(|n| contains_ignore_case(s, n)))
+        || (s.contains('第') && s.bytes().any(|b| b.is_ascii_digit()))
 }
 
 fn strip_title_with(title: &str, drop_brackets: bool) -> Stripped {
@@ -315,7 +329,7 @@ fn strip_title_with(title: &str, drop_brackets: bool) -> Stripped {
     };
 
     let mut span: Option<(u32, u32)> = None;
-    let without_range = if !has_ordinal(&without_year) {
+    let without_range = if ordinals(&without_year) < 2 {
         Cow::Borrowed(&*without_year)
     } else {
         SEASON_RANGE.replace_all(&without_year, |caps: &regex_lite::Captures| {
@@ -496,18 +510,22 @@ fn similarity(a: &TitleKey, b: &TitleKey) -> f64 {
 fn exact_form(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut space = false;
+    // Whether only ASCII letters can change in lower case.
+    let mut ascii_case = true;
     for c in s.chars() {
-        if c.is_alphanumeric() || c == '?' || c == '!' {
+        let plain = c.is_ascii() || is_plain_letter(c);
+        if is_plain_letter(c) || c.is_alphanumeric() || c == '?' || c == '!' {
             if space && !out.is_empty() {
                 out.push(' ');
             }
             out.push(c);
+            ascii_case &= plain;
             space = false;
         } else {
             space = true;
         }
     }
-    if out.is_ascii() {
+    if ascii_case {
         out.make_ascii_lowercase();
         out
     } else {
@@ -1059,13 +1077,21 @@ mod tests {
     }
 
     #[test]
+    fn plain_letters_are_letters_that_never_change() {
+        for c in (char::MIN..=char::MAX).filter(|&c| is_plain_letter(c)) {
+            assert!(c.is_alphanumeric() && !c.is_ascii(), "{c:?}");
+            assert!(c.to_lowercase().eq([c]) && fold_accent(c) == c, "{c:?}");
+        }
+    }
+
+    #[test]
     fn a_gate_never_hides_a_title_marker() {
         type Gate = fn(&str) -> bool;
         let gates: [(&Pattern, Gate); 6] = [
             (&SCENE_GROUP, may_have_scene_group),
             (&RELEASE_NOISE, may_have_release_tag),
             (&YEAR, |s| has_digit_run(s, 4)),
-            (&SEASON_RANGE, has_ordinal),
+            (&SEASON_RANGE, |s| parse::ordinals(s) >= 2),
             (&PART, may_name_part),
             (&SEASON, may_have_season_marker),
         ];
