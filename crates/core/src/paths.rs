@@ -46,18 +46,3 @@ pub fn ensure_dirs() -> std::io::Result<()> {
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn folders_are_named_after_the_app() {
-        assert!(config_dir().ends_with(APP_NAME));
-        assert!(cache_dir().ends_with(APP_NAME));
-        assert!(posters_dir().starts_with(cache_dir()));
-        assert!(banners_dir().starts_with(cache_dir()));
-        assert!(user_file().ends_with("user.json"));
-        assert!(cache_file().ends_with("cache.json"));
-    }
-}

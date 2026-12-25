@@ -29,28 +29,10 @@ pub fn id(name: &str, i: u32) -> Id {
 // ---- layout --------------------------------------------------------------------------------
 
 impl Rect {
-    /// `(left of width w, the rest)`.
-    pub fn split_left(self, w: f32) -> (Rect, Rect) {
-        let w = w.clamp(0.0, self.w);
-        (Rect::new(self.x, self.y, w, self.h), Rect::new(self.x + w, self.y, self.w - w, self.h))
-    }
-    /// `(the rest, right of width w)`, in left-to-right order.
-    pub fn split_right(self, w: f32) -> (Rect, Rect) {
-        let w = w.clamp(0.0, self.w);
-        (Rect::new(self.x, self.y, self.w - w, self.h), Rect::new(self.right() - w, self.y, w, self.h))
-    }
     /// `(top of height h, the rest)`.
     pub fn split_top(self, h: f32) -> (Rect, Rect) {
         let h = h.clamp(0.0, self.h);
         (Rect::new(self.x, self.y, self.w, h), Rect::new(self.x, self.y + h, self.w, self.h - h))
-    }
-    /// `(the rest, bottom of height h)`, in top-to-bottom order.
-    pub fn split_bottom(self, h: f32) -> (Rect, Rect) {
-        let h = h.clamp(0.0, self.h);
-        (Rect::new(self.x, self.y, self.w, self.h - h), Rect::new(self.x, self.bottom() - h, self.w, h))
-    }
-    pub fn inset_xy(self, dx: f32, dy: f32) -> Rect {
-        Rect::new(self.x + dx, self.y + dy, (self.w - 2.0 * dx).max(0.0), (self.h - 2.0 * dy).max(0.0))
     }
     /// A `w` x `h` rectangle centred in `self`.
     pub fn centered(self, w: f32, h: f32) -> Rect {
@@ -144,7 +126,6 @@ impl Motion {
     /// M3 spatial springs (position, size, shape): damping 0.9, a hint of overshoot.
     pub const SPATIAL_FAST: Motion = Motion { stiffness: 1400.0, damping: 0.9 };
     pub const SPATIAL_DEFAULT: Motion = Motion { stiffness: 700.0, damping: 0.9 };
-    pub const SPATIAL_SLOW: Motion = Motion { stiffness: 300.0, damping: 0.9 };
     /// Effects springs (colour, opacity) never overshoot.
     pub const EFFECTS_FAST: Motion = Motion { stiffness: 3800.0, damping: 1.0 };
     pub const EFFECTS_DEFAULT: Motion = Motion { stiffness: 1600.0, damping: 1.0 };
@@ -362,7 +343,6 @@ impl UiState {
             Event::KeyDown(k) => self.input.keys.push(k.clone()),
             Event::Ime(i) => self.input.ime.push(i.clone()),
             Event::Timer(t) if *t == TIP_TOKEN | (self.tip_epoch & 0xFFFF_FFFF) => self.tip_shown = self.tip_target,
-            Event::MouseDown { .. } | Event::MouseUp { .. } | Event::Click { .. } | Event::Timer(_) | Event::Focus(_) => redraw = false,
             _ => redraw = false,
         }
         redraw
@@ -843,9 +823,6 @@ impl Ui<'_, '_> {
     }
     pub fn press_count(&self) -> u32 {
         self.st.input.press_count
-    }
-    pub fn shift(&self) -> bool {
-        self.st.input.shift
     }
     pub fn set_cursor(&mut self, c: Cursor) {
         self.st.cursor = c;
@@ -1656,15 +1633,8 @@ mod tests {
     #[test]
     fn splits_flows_and_ids() {
         let r = Rect::new(10.0, 20.0, 100.0, 50.0);
-        let (a, b) = r.split_left(30.0);
-        assert_eq!((a, b), (Rect::new(10.0, 20.0, 30.0, 50.0), Rect::new(40.0, 20.0, 70.0, 50.0)));
-        let (a, b) = r.split_right(30.0);
-        assert_eq!((a.w, b.x, b.w), (70.0, 80.0, 30.0));
         let (a, b) = r.split_top(10.0);
         assert_eq!((a.h, b.y, b.h), (10.0, 30.0, 40.0));
-        let (a, b) = r.split_bottom(60.0);
-        assert_eq!((a.h, b.y, b.h), (0.0, 20.0, 50.0));
-        assert_eq!(r.inset_xy(5.0, 10.0), Rect::new(15.0, 30.0, 90.0, 30.0));
         assert_eq!(r.centered(20.0, 10.0), Rect::new(50.0, 40.0, 20.0, 10.0));
         let mut f = Flow::row(0.0, 5.0, 4.0);
         let (x, y) = (f.next(10.0, 8.0), f.next(6.0, 8.0));
@@ -1674,6 +1644,5 @@ mod tests {
         assert_eq!(c.next(5.0, 5.0).y, 3.0);
         assert_eq!(c.next(5.0, 5.0).y, 10.0);
         assert_ne!(id("card", 1), id("card", 2));
-        assert_eq!(id("card", 1), id("card", 1));
     }
 }

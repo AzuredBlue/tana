@@ -115,10 +115,6 @@ fn write_entry(
                 .split_inclusive('\n')
                 .map(|line| {
                     let body = line.trim_end_matches(['\r', '\n']);
-                    if body == OLD_ICON {
-                        changed = true;
-                        return format!("{ICON}{}", &line[body.len()..]);
-                    }
                     if seen || !body.starts_with("Exec=") {
                         return line.to_string();
                     }
@@ -153,9 +149,6 @@ fn write_entry(
 
 #[cfg(not(windows))]
 const ICON: &str = "Icon=tana";
-/// The icon earlier versions wrote.
-#[cfg(not(windows))]
-const OLD_ICON: &str = "Icon=applications-multimedia";
 
 #[cfg(not(windows))]
 fn entry(exe: &std::path::Path) -> io::Result<String> {
@@ -294,24 +287,6 @@ mod tests {
         let moved = read(&user);
         assert_eq!(moved, edited.replace("\"/opt/tana\"", "\"/new/tana\""));
         assert!(moved.contains("Name=My shelf\n") && moved.contains("NoDisplay=true\n"));
-    }
-
-    #[test]
-    fn the_old_generic_icon_becomes_ours() {
-        let tmp = TempDir::new();
-        let stamp = tmp.0.join("stamp");
-        let user = tmp.0.join("apps");
-        write_entry(&user, &[], Path::new("/opt/tana"), &stamp).unwrap();
-        let old = read(&user).replace("Icon=tana", "Icon=applications-multimedia");
-        std::fs::write(user.join("tana.desktop"), &old).unwrap();
-        assert!(write_entry(&user, &[], Path::new("/opt/tana"), &stamp).unwrap());
-        assert_eq!(read(&user), old.replace("Icon=applications-multimedia", "Icon=tana"));
-
-        // an icon the user chose stays
-        let chosen = old.replace("Icon=applications-multimedia", "Icon=my-icon");
-        std::fs::write(user.join("tana.desktop"), &chosen).unwrap();
-        write_entry(&user, &[], Path::new("/opt/tana"), &stamp).unwrap();
-        assert_eq!(read(&user), chosen);
     }
 
     #[test]

@@ -137,10 +137,6 @@ fn draw(ui: &mut Ui, f: &mut TextField, f2: &mut TextField, f3: &mut TextField, 
     cy += 20.0;
     ui.linear_progress(cx, cy, 200.0, None, false);
     cy += 16.0;
-    ui.circular_progress(cx + 24.0, cy + 28.0, false, Some(0.7));
-    ui.circular_progress(cx + 84.0, cy + 28.0, false, None);
-    ui.loading_indicator(cx + 160.0, cy + 28.0, false);
-    ui.loading_indicator(cx + 230.0, cy + 28.0, true);
     cy += 72.0;
 
     label(ui, cx, cy, "Text fields (filled, empty, error)");

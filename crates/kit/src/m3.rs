@@ -117,16 +117,6 @@ impl<'a> ListItem<'a> {
         self.middle_ellipsis = true;
         self
     }
-    /// 56 with one line, 72 with supporting text; 64 for a connected one line row.
-    pub fn height(&self) -> f32 {
-        if self.supporting.is_some() {
-            72.0
-        } else if self.connected.is_some() {
-            64.0
-        } else {
-            56.0
-        }
-    }
 }
 
 pub struct ListResponse {
@@ -171,7 +161,6 @@ impl<'a> FieldOpts<'a> {
 /// worked out per pixel from the shape's own distance field into a mask on the stack, so a
 /// frame draws it at any size, scale or turn without allocating; pixels well inside or outside
 /// skip the trigonometry.
-#[allow(clippy::too_many_arguments)]
 pub fn fill_burst(p: &mut crate::paint::Painter, cx: f32, cy: f32, r: f32, lobes: f32, depth: f32, turn: f32, c: Color) {
     const MAX: usize = 192;
     if r <= 0.0 || c.alpha() == 0 {
@@ -348,7 +337,6 @@ impl Ui<'_, '_> {
         ListResponse { row, action }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn list_text(&mut self, s: &str, x: f32, y: f32, w: f32, h: f32, st: &TextStyle, c: Color, middle: bool) {
         if middle {
             let b = self.tx.baseline_in(y, h, st);

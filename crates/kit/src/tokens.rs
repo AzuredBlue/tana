@@ -124,10 +124,7 @@ pub mod shape {
     pub const SMALL: f32 = 8.0;
     pub const MEDIUM: f32 = 12.0;
     pub const LARGE: f32 = 16.0;
-    pub const LARGE_INCREASED: f32 = 20.0;
     pub const EXTRA_LARGE: f32 = 28.0;
-    pub const EXTRA_LARGE_INCREASED: f32 = 32.0;
-    pub const EXTRA_EXTRA_LARGE: f32 = 48.0;
     /// Between the items of a connected list or group.
     pub const CONNECTED_GAP: f32 = 2.0;
 
@@ -142,9 +139,7 @@ pub mod shape {
 /// State-layer and disabled opacities.
 pub mod state {
     pub const HOVER: f32 = 0.08;
-    pub const FOCUS: f32 = 0.10;
     pub const PRESSED: f32 = 0.10;
-    pub const DRAGGED: f32 = 0.16;
     pub const DISABLED_CONTENT: f32 = 0.38;
     pub const DISABLED_CONTAINER: f32 = 0.10;
     /// Black scrim behind modal surfaces.
@@ -161,10 +156,6 @@ pub struct Ty {
 impl Ty {
     pub const fn new(weight: Weight, size: f32, lh: f32) -> Ty {
         Ty { s: TextStyle::new(weight, size), lh }
-    }
-    /// Same size and line, weight 600.
-    pub const fn semibold(self) -> Ty {
-        Ty { s: self.s.weighted(Weight::SemiBold), lh: self.lh }
     }
 }
 
@@ -186,5 +177,4 @@ pub mod ty {
     pub const BODY_SMALL: Ty = Ty::new(Regular, 13.0, 18.0);
     pub const LABEL_LARGE: Ty = Ty::new(SemiBold, 14.0, 20.0);
     pub const LABEL_MEDIUM: Ty = Ty::new(Medium, 13.0, 18.0);
-    pub const LABEL_SMALL: Ty = Ty::new(Medium, 12.0, 16.0);
 }

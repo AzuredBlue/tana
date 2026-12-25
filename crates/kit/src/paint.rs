@@ -31,9 +31,6 @@ impl Rect {
     pub fn inset(&self, d: f32) -> Rect {
         Rect::new(self.x + d, self.y + d, (self.w - 2.0 * d).max(0.0), (self.h - 2.0 * d).max(0.0))
     }
-    pub fn offset(&self, dx: f32, dy: f32) -> Rect {
-        Rect::new(self.x + dx, self.y + dy, self.w, self.h)
-    }
     pub fn intersect(&self, o: &Rect) -> Rect {
         let x = self.x.max(o.x);
         let y = self.y.max(o.y);
@@ -179,7 +176,6 @@ impl IRect {
 pub struct Painter<'a> {
     buf: &'a mut [u32],
     w: usize,
-    h: usize,
     scale: f32,
     clip: IRect,
     stack: Vec<IRect>,
@@ -189,13 +185,9 @@ const MAX_CORNER: usize = 64;
 
 impl<'a> Painter<'a> {
     pub fn new(buf: &'a mut [u32], w: usize, h: usize, scale: f32) -> Painter<'a> {
-        Painter { buf, w, h, scale, clip: IRect { x0: 0, y0: 0, x1: w as i32, y1: h as i32 }, stack: Vec::new() }
+        Painter { buf, w, scale, clip: IRect { x0: 0, y0: 0, x1: w as i32, y1: h as i32 }, stack: Vec::new() }
     }
 
-    /// Logical size of the surface.
-    pub fn size(&self) -> (f32, f32) {
-        (self.w as f32 / self.scale, self.h as f32 / self.scale)
-    }
     pub fn scale(&self) -> f32 {
         self.scale
     }
@@ -334,26 +326,6 @@ impl<'a> Painter<'a> {
         self.clip = saved;
     }
 
-    /// Vertical linear gradient from `top` to `bottom`.
-    pub fn fill_gradient_v(&mut self, r: Rect, top: Color, bottom: Color) {
-        let p = self.phys(r);
-        let h = (p.y1 - p.y0).max(1);
-        let vis = p.intersect(self.clip);
-        if vis.x1 <= vis.x0 {
-            return;
-        }
-        for y in vis.y0..vis.y1 {
-            let t = (y - p.y0) as f32 / (h - 1).max(1) as f32;
-            let c = top.lerp(bottom, t);
-            let row = &mut self.buf[y as usize * self.w + vis.x0 as usize..y as usize * self.w + vis.x1 as usize];
-            if c.is_opaque() {
-                row.fill(c.0);
-            } else {
-                blend_row(row, c.0);
-            }
-        }
-    }
-
     // ---- strokes --------------------------------------------------------------------------
 
     pub fn hline(&mut self, x0: f32, x1: f32, y: f32, c: Color) {
@@ -361,23 +333,6 @@ impl<'a> Painter<'a> {
         let mut p = self.phys(Rect::new(x0, y, x1 - x0, 0.0));
         p.y1 = p.y0 + lw;
         self.fill_rect_i(p, c);
-    }
-
-    pub fn vline(&mut self, x: f32, y0: f32, y1: f32, c: Color) {
-        let lw = self.line_px();
-        let mut p = self.phys(Rect::new(x, y0, 0.0, y1 - y0));
-        p.x1 = p.x0 + lw;
-        self.fill_rect_i(p, c);
-    }
-
-    /// 1 px (logical) border drawn inside `r`.
-    pub fn stroke_rect(&mut self, r: Rect, c: Color) {
-        let lw = self.line_px();
-        let p = self.phys(r);
-        self.fill_rect_i(IRect { x0: p.x0, y0: p.y0, x1: p.x1, y1: p.y0 + lw }, c);
-        self.fill_rect_i(IRect { x0: p.x0, y0: p.y1 - lw, x1: p.x1, y1: p.y1 }, c);
-        self.fill_rect_i(IRect { x0: p.x0, y0: p.y0 + lw, x1: p.x0 + lw, y1: p.y1 - lw }, c);
-        self.fill_rect_i(IRect { x0: p.x1 - lw, y0: p.y0 + lw, x1: p.x1, y1: p.y1 - lw }, c);
     }
 
     /// 1 px (logical) anti-aliased rounded border drawn inside `r`.
@@ -453,91 +408,6 @@ impl<'a> Painter<'a> {
         if a > 0 {
             let d = &mut self.buf[y as usize * self.w + x as usize];
             *d = over(*d, mul255(c.0, a));
-        }
-    }
-
-    /// Fills a simple polygon (logical px, any winding) with 4 vertical samples per pixel row and
-    /// exact horizontal coverage.
-    pub fn fill_polygon(&mut self, pts: &[(f32, f32)], c: Color) {
-        const SUB: usize = 4;
-        let n = pts.len();
-        if n < 3 || c.alpha() == 0 {
-            return;
-        }
-        let s = self.scale;
-        let (mut ymin, mut ymax, mut xmin, mut xmax) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
-        for &(x, y) in pts {
-            ymin = ymin.min(y);
-            ymax = ymax.max(y);
-            xmin = xmin.min(x);
-            xmax = xmax.max(x);
-        }
-        let y0 = ((ymin * s).floor() as i32).max(self.clip.y0);
-        let y1 = ((ymax * s).ceil() as i32).min(self.clip.y1);
-        let x0 = ((xmin * s).floor() as i32).max(self.clip.x0);
-        let x1 = ((xmax * s).ceil() as i32).min(self.clip.x1);
-        if x1 <= x0 || y1 <= y0 {
-            return;
-        }
-        let mut cov = vec![0f32; (x1 - x0) as usize];
-        let mut xs: Vec<f32> = Vec::with_capacity(8);
-        for y in y0..y1 {
-            cov.fill(0.0);
-            for sy in 0..SUB {
-                let yy = (y as f32 + (sy as f32 + 0.5) / SUB as f32) / s;
-                xs.clear();
-                for i in 0..n {
-                    let (ax, ay) = pts[i];
-                    let (bx, by) = pts[(i + 1) % n];
-                    if (ay <= yy && by > yy) || (by <= yy && ay > yy) {
-                        xs.push(ax + (yy - ay) / (by - ay) * (bx - ax));
-                    }
-                }
-                xs.sort_by(|a, b| a.total_cmp(b));
-                for pair in xs.chunks_exact(2) {
-                    let (a, b) = (pair[0] * s, pair[1] * s);
-                    let ia = (a.floor() as i32).max(x0);
-                    let ib = (b.ceil() as i32).min(x1);
-                    for px in ia..ib {
-                        let l = a.max(px as f32);
-                        let r = b.min(px as f32 + 1.0);
-                        if r > l {
-                            cov[(px - x0) as usize] += (r - l) / SUB as f32;
-                        }
-                    }
-                }
-            }
-            for (i, &k) in cov.iter().enumerate() {
-                if k > 0.0 {
-                    self.blend(x0 + i as i32, y, c, k);
-                }
-            }
-        }
-    }
-
-    /// A ring segment of `thickness` around `(cx, cy)`: outer radius `r_out`, angles in radians
-    /// from the +x axis, increasing clockwise on screen. `round` adds round caps.
-    #[allow(clippy::too_many_arguments)]
-    pub fn fill_arc(&mut self, cx: f32, cy: f32, r_out: f32, thickness: f32, a0: f32, a1: f32, round: bool, c: Color) {
-        let (a0, a1) = if a1 < a0 { (a1, a0) } else { (a0, a1) };
-        let r_in = (r_out - thickness).max(0.0);
-        let steps = (((a1 - a0) * r_out / 1.5).ceil() as usize).clamp(2, 240);
-        let mut pts = Vec::with_capacity(steps * 2 + 2);
-        for i in 0..=steps {
-            let a = a0 + (a1 - a0) * i as f32 / steps as f32;
-            pts.push((cx + r_out * a.cos(), cy + r_out * a.sin()));
-        }
-        for i in (0..=steps).rev() {
-            let a = a0 + (a1 - a0) * i as f32 / steps as f32;
-            pts.push((cx + r_in * a.cos(), cy + r_in * a.sin()));
-        }
-        self.fill_polygon(&pts, c);
-        if round {
-            let rm = (r_out + r_in) / 2.0;
-            for a in [a0, a1] {
-                let (x, y) = (cx + rm * a.cos(), cy + rm * a.sin());
-                self.fill_rounded_rect(Rect::new(x - thickness / 2.0, y - thickness / 2.0, thickness, thickness), thickness / 2.0, c);
-            }
         }
     }
 

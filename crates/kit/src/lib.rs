@@ -32,4 +32,4 @@ pub use paint::{Color, Painter, Rect, resize_cover};
 pub use text::{Text, TextStyle, Weight};
 pub use tokens::{Palette, Ty, shape, state, ty};
 pub use ui::{Align, Button, ButtonSize, ButtonStyle, ButtonVariant, Flow, Grid, HScroll, MenuItem, MenuResult, Motion, Response, Ui, UiState};
-pub use widgets::{FieldAction, FieldStyle, Hits, Id, Scroll, TextField, Tooltip, TooltipStyle};
+pub use widgets::{FieldAction, Id, Scroll, TextField};

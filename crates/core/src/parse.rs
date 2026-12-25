@@ -35,7 +35,6 @@ pub struct ParsedName {
     pub range: Option<(u32, u32)>,
     /// The number of a season-0 file ("S00E02"): an extra beside a show's episodes, but the
     /// episode itself in a folder that holds nothing else (an OVA released as "S00E01..03").
-    #[serde(default)]
     pub special: Option<u32>,
 }
 

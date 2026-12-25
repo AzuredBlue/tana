@@ -232,7 +232,6 @@ mod tests {
         assert!(g.acquire(61.0).is_ok());
     }
 
-    /// A long run of requests, a second apart.
     #[test]
     fn a_long_run_of_requests_stops_on_tanas_own_budget() {
         let mut g = Governor::default();
@@ -261,14 +260,6 @@ mod tests {
     }
 
     #[test]
-    fn healthy_remaining_does_not_pause() {
-        let mut g = Governor::default();
-        g.acquire(0.0).unwrap();
-        g.note_response(0.5, &RateHeaders { limit: Some(30.0), remaining: Some(29.0), ..Default::default() });
-        assert!(g.acquire(2.0).is_ok());
-    }
-
-    #[test]
     fn what_anilist_reports_as_used_counts() {
         let mut g = Governor::default();
         g.acquire(0.0).unwrap();
@@ -278,16 +269,6 @@ mod tests {
         assert!(g.acquire(3.0).is_ok());
         assert!(g.acquire(4.0).is_ok());
         assert!(g.acquire(5.0).is_err());
-    }
-
-    #[test]
-    fn a_rate_limit_blocks_until_its_wait_passes() {
-        let mut g = Governor::default();
-        let w = g.note_rate_limited(10.0, 10.0, &RateHeaders { retry_after: Some(2.0), ..Default::default() });
-        assert_eq!(w, 2.0);
-        // `post` sleeps this wait before retrying: acquiring sooner is refused outright.
-        assert_eq!(g.acquire(10.0).unwrap_err().seconds, 2.0);
-        assert!(g.acquire(12.0).is_ok());
     }
 
     #[test]

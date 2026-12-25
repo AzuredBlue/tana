@@ -91,7 +91,6 @@ pub(super) fn run<A: App>(mut app: A, opts: WindowOpts, path: String) {
         pass: 0,
         fail: 0,
         frames: 0,
-        events: 0,
         mark: 0,
         file: path.clone(),
         line: 0,
@@ -153,7 +152,6 @@ struct Script<A: App> {
     pass: u32,
     fail: u32,
     frames: u64,
-    events: u64,
     mark: u64,
     file: String,
     line: usize,
@@ -210,11 +208,8 @@ impl<A: App> Script<A> {
         self.fail += 1;
         eprintln!("FAIL {}:{}: {cmd} -- {why}", self.file, self.line);
     }
-    fn ok(&mut self, cmd: &str) {
+    fn ok(&mut self, _cmd: &str) {
         self.pass += 1;
-        if std::env::var_os("TANA_SCRIPT_VERBOSE").is_some() {
-            println!("ok   {}:{}: {cmd}", self.file, self.line);
-        }
     }
     fn check(&mut self, cmd: &str, cond: bool, why: impl FnOnce() -> String) {
         if cond {
@@ -226,7 +221,6 @@ impl<A: App> Script<A> {
     }
 
     fn dispatch(&mut self, ev: Event<A::Msg>) {
-        self.events += 1;
         self.app.event(&mut self.cx, ev);
     }
 
@@ -782,7 +776,6 @@ impl<A: App> Script<A> {
                     self.check(cmd, (kb as f64 / 1024.0) <= max, || format!("rss {:.1} MB above {max}", kb as f64 / 1024.0));
                 }
             }
-            "stat" => println!("frames={} events={} (total)", self.frames, self.events),
             "echo" => println!("{rest}"),
             other => self.fail(other, "unknown command".into()),
         }

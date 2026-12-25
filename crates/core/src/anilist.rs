@@ -82,17 +82,14 @@ const MEDIA_FRAGMENT: &str = "fragment MediaFields on Media {
   format
   status
   episodes
-  duration
   season
   seasonYear
   startDate { year }
   coverImage { extraLarge large color }
   bannerImage
   description(asHtml: false)
-  genres
   averageScore
   nextAiringEpisode { episode airingAt }
-  siteUrl
 }";
 
 pub struct AniList {
@@ -442,7 +439,6 @@ fn parse_media(v: &Value) -> Option<Media> {
         format: text(&v["format"]),
         status: text(&v["status"]),
         episodes: v["episodes"].as_u64().map(|n| n as u32),
-        duration: v["duration"].as_u64().map(|n| n as u32).filter(|&n| n > 0),
         season: text(&v["season"]),
         season_year: v["seasonYear"].as_i64().map(|n| n as i32),
         start_year: v["startDate"]["year"].as_i64().map(|n| n as i32),
@@ -451,14 +447,11 @@ fn parse_media(v: &Value) -> Option<Media> {
         cover_color: text(&v["coverImage"]["color"]),
         banner_url: text(&v["bannerImage"]),
         description: v["description"].as_str().map(clean_description).filter(|s| !s.is_empty()),
-        genres: v["genres"].as_array().into_iter().flatten().filter_map(text).collect(),
         average_score: v["averageScore"].as_u64().map(|n| n as u32),
         next_airing: match (v["nextAiringEpisode"]["episode"].as_u64(), v["nextAiringEpisode"]["airingAt"].as_i64()) {
             (Some(ep), Some(at)) => Some((ep as u32, at)),
             _ => None,
         },
-        site_url: text(&v["siteUrl"]),
-        fetched_at: now(),
         palette: Default::default(),
     })
 }
@@ -543,7 +536,6 @@ mod tests {
         assert_eq!(m.title_romaji, "Sousou no Frieren");
         assert_eq!(m.title_english.as_deref(), Some("Frieren: Beyond Journey's End"));
         assert_eq!(m.episodes, Some(28));
-        assert_eq!(m.duration, Some(24));
         assert_eq!(m.start_year, Some(2023));
         assert_eq!(m.cover_url.as_deref(), Some("https://s4.anilist.co/x.jpg"));
         assert_eq!(m.cover_large.as_deref(), Some("https://s4.anilist.co/l.jpg"));
@@ -551,7 +543,6 @@ mod tests {
         assert_eq!(m.banner_url, None);
         assert_eq!(m.next_airing, Some((29, 1700000000)));
         assert_eq!(m.average_score, Some(91));
-        assert!(m.fetched_at > 0);
         assert_eq!(m.description.as_deref(), Some("The mage \"Frieren\"\n\nTom & Jerry! It's ok."));
     }
 

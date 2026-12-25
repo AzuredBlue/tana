@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::model::{Cache, UserData};
-use crate::paths;
+
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name: OsString = path.file_name().map(OsString::from).unwrap_or_default();
@@ -97,22 +97,6 @@ pub fn save_cache_to(path: &Path, cache: &Cache) -> anyhow::Result<()> {
     save_json(path, cache)
 }
 
-pub fn load_user() -> UserData {
-    load_user_from(&paths::user_file())
-}
-
-pub fn save_user(user: &UserData) -> anyhow::Result<()> {
-    save_user_to(&paths::user_file(), user)
-}
-
-pub fn load_cache() -> Cache {
-    load_cache_from(&paths::cache_file())
-}
-
-pub fn save_cache(cache: &Cache) -> anyhow::Result<()> {
-    save_cache_to(&paths::cache_file(), cache)
-}
-
 /// How long after its last use the cache leaves the memory.
 const PARK_AFTER: Duration = Duration::from_secs(3);
 
@@ -135,7 +119,6 @@ impl ParkedCache {
     pub fn load(file: &Path) -> Self {
         let mut cache = Self { file: file.to_path_buf(), held: None, saved: true, used: Instant::now(), list_synced_at: 0, media_refreshed_at: 0 };
         cache.get();
-        cache.remember_times();
         cache
     }
 
@@ -253,16 +236,6 @@ mod tests {
     }
 
     #[test]
-    fn settings_saved_before_after_play_still_load() {
-        let dir = TempDir::new();
-        let path = dir.0.join("user.json");
-        std::fs::write(&path, r#"{"settings":{"anilist_user":"me"}}"#).unwrap();
-        let settings = load_user_from(&path).settings;
-        assert_eq!(settings.anilist_user, "me");
-        assert_eq!(settings.after_play, crate::model::AfterPlay::Stay);
-    }
-
-    #[test]
     fn the_old_minimise_setting_loads_as_stay() {
         let dir = TempDir::new();
         let path = dir.0.join("user.json");
@@ -280,7 +253,6 @@ mod tests {
             .unwrap();
         let link = &load_user_from(&path).links["/a/b"];
         assert_eq!((link.media_id, link.seen), (Some(7), None));
-        assert!(!dir.0.join("user.json.bad").exists());
     }
 
     #[test]

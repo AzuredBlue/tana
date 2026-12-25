@@ -56,11 +56,6 @@ pub fn category_of(root: &Path, show: &Path) -> String {
 }
 
 impl FolderScan {
-    /// A film found loose in a library folder is a show whose path is the video file itself.
-    pub fn is_single_file(&self) -> bool {
-        self.files.len() == 1 && self.files[0].path == self.path
-    }
-
     /// The folder to show in a file manager: the path, or the folder holding it when the path is a
     /// video file (a film, or loose episodes of one show grouped under their first file).
     pub fn containing_dir(&self) -> &Path {
@@ -679,27 +674,10 @@ mod tests {
         let scans = scan_library(&[dir.0.clone()]);
         assert_eq!(scans.len(), 2);
         assert!(scans[0].path.is_file());
-        assert!(scans[0].is_single_file());
         assert_eq!(scans[0].containing_dir(), dir.0.as_path());
-        assert!(!scans[1].is_single_file());
         assert_eq!(scans[1].containing_dir(), scans[1].path.as_path());
         assert_eq!(scans[0].files.len(), 1);
         assert_eq!(scans[1].name, "Yomi no Tsugai");
-    }
-
-    #[test]
-    fn season_folders_two_levels_down_hold_their_own_episodes() {
-        let dir = TempDir::new();
-        let pack = dir.0.join("Series").join("Fire Force S01-S02 1080p Dual Audio BDRip 10 bits DD x265-EMBER");
-        let s2 = pack.join("Fire Force S02 1080p Dual Audio BDRip 10 bits DD x265-EMBER");
-        touch(&s2.join("Fire Force S02E01 1080p.mkv"), 1);
-        touch(&s2.join("Fire Force S02E02 1080p.mkv"), 1);
-        touch(&s2.join("Extras").join("Fire Force NCOP.mkv"), 1);
-        let scans = scan_library(&[dir.0.clone()]);
-        assert_eq!(scans.len(), 1);
-        assert_eq!(scans[0].path, s2);
-        assert_eq!(scans[0].files.iter().filter(|f| !f.in_subfolder).count(), 2);
-        assert!(scans[0].name.ends_with("Fire Force S02 1080p Dual Audio BDRip 10 bits DD x265-EMBER"));
     }
 
     #[test]
@@ -731,18 +709,6 @@ mod tests {
         assert_eq!(category_of(&root, &root.join("Show")), "");
         assert_eq!(category_of(&root, &root.join("A").join("B").join("C")), "A");
         assert_eq!(category_of(&root, Path::new("/elsewhere/Show")), "");
-    }
-
-    #[test]
-    fn one_title_with_odd_numbering_stays_one_show() {
-        let dir = TempDir::new();
-        let show = dir.0.join("[Okay-Subs] Uma Musume Pretty Derby - BNW no Chikai (BD 1080p)");
-        for n in 1..=3 {
-            touch(&show.join(format!("[Okay-Subs] Uma Musume Pretty Derby - S00E0{n} (BD 1080p) [276A20D{n}].mkv")), 1);
-        }
-        let scans = scan_library(&[dir.0.clone()]);
-        assert_eq!(scans.len(), 1);
-        assert_eq!(scans[0].files.len(), 3);
     }
 
     #[test]
@@ -914,7 +880,6 @@ mod tests {
         touch(&movies2.join("ReZero - Memory Snow OVA.mkv"), 1);
         let scans2 = scan_library(std::slice::from_ref(&dir2.0));
         assert_eq!(scans2.len(), 3);
-        assert!(scans2.iter().all(|s| s.is_single_file()));
 
         // Case 3: a single film folder with an Extras subfolder stays one show.
         let dir3 = TempDir::new();

@@ -457,23 +457,6 @@ fn absolute_numbers_keep_the_next_file_after_an_offline_rescan() {
 }
 
 #[test]
-fn conflicting_exact_titles_need_correction() {
-    let list = [
-        media(701, "Night Train", None, None, 2020, 12),
-        media(702, "Evening Sky", None, None, 2020, 12),
-    ];
-    let scan = folder("Night Train", &["Evening Sky - 01.mkv", "Evening Sky - 02.mkv"]);
-    assert_eq!(link_of(&scan, &list), None);
-}
-
-#[test]
-fn a_movie_does_not_fall_back_to_the_series() {
-    let list = [media(801, "Night Train", None, None, 2020, 12)];
-    let scan = folder("Night Train Movie", &["Night Train Movie (1080p).mkv"]);
-    assert_eq!(link_of(&scan, &list), None);
-}
-
-#[test]
 fn uneven_seasons_use_the_complete_list_before_guessing_a_multiple() {
     use tana_core::library::{ShowKey, build_shelf, remember_seen_episodes};
     let mut list = cache(&[

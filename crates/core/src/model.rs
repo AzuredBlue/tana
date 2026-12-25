@@ -18,30 +18,20 @@ pub struct Media {
     pub format: Option<String>,
     pub status: Option<String>,
     pub episodes: Option<u32>,
-    /// Minutes per episode, when AniList knows.
-    #[serde(default)]
-    pub duration: Option<u32>,
     pub season: Option<String>,
     pub season_year: Option<i32>,
     pub start_year: Option<i32>,
     pub cover_url: Option<String>,
     /// AniList's `large` cover (about 230 px wide): enough for a 1x screen, and a fifth of the
     /// download and decode of `cover_url`.
-    #[serde(default)]
     pub cover_large: Option<String>,
     /// AniList's dominant cover colour, `#rrggbb`.
     pub cover_color: Option<String>,
     pub banner_url: Option<String>,
     pub description: Option<String>,
-    #[serde(default)]
-    pub genres: Vec<String>,
     pub average_score: Option<u32>,
     /// The next episode to air and when (epoch seconds).
     pub next_airing: Option<(u32, i64)>,
-    pub site_url: Option<String>,
-    /// When this was fetched, epoch seconds.
-    #[serde(default)]
-    pub fetched_at: i64,
     /// Colours read from the downloaded poster and banner (see `palette`). Kept across AniList
     /// refreshes; old caches load without it.
     #[serde(default)]

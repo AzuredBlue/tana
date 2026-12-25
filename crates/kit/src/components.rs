@@ -173,7 +173,6 @@ impl Ui<'_, '_> {
     /// connected group (2 px apart, inner corners small); otherwise the standard group (12 px
     /// apart) where the pressed item grows 15% and its neighbours give way. Returns the total
     /// width through `width_out`.
-    #[allow(clippy::too_many_arguments)]
     pub fn button_group(&mut self, key: u32, x: f32, y: f32, size: ButtonSize, connected: bool, items: &[GroupItem], selected: Option<usize>) -> (Option<usize>, f32) {
         let pal = self.pal;
         let sp = size.spec();
@@ -453,43 +452,6 @@ impl Ui<'_, '_> {
     }
 }
 
-// ---- split button --------------------------------------------------------------------------
-
-impl Ui<'_, '_> {
-    /// An M3 Expressive split button (small, tonal) at `(x, y)`: a leading action with the
-    /// label and a 48 px trailing chevron, 2 px apart; the inner corners are 4 px and the outer
-    /// ones round. The chevron points up while `open`. Returns `(leading, trailing)`
-    /// clicks and the total width.
-    pub fn split_button(&mut self, key: u32, x: f32, y: f32, label: &str, open: bool) -> (bool, bool, f32) {
-        let pal = self.pal;
-        let ts = ty::LABEL_LARGE.s;
-        let lw = self.tx.measure(label, &ts) + 36.0;
-        let (h, tw) = (40.0, 48.0);
-        let lead = Rect::new(x, y, lw, h);
-        let trail = Rect::new(x + lw + 2.0, y, tw, h);
-        let mut out = [false; 2];
-        for (i, r) in [lead, trail].into_iter().enumerate() {
-            let rid = crate::ui::id("split", key ^ i as u32);
-            let resp = self.control(rid, r);
-            if resp.hovered {
-                self.set_cursor(Cursor::Pointer);
-            }
-            let (outer, inner) = (h / 2.0, if resp.held { 2.0 } else { 4.0 });
-            let radii = if i == 0 { [outer, inner, inner, outer] } else { [inner, outer, outer, inner] };
-            self.p.fill_rounded_rect4(r, radii, pal.secondary_container);
-            self.state_layer4(&resp, r, radii, pal.on_secondary_container);
-            self.focus_ring(rid, r, radii[0].max(radii[1]));
-            if i == 0 {
-                self.text(Rect::new(r.x + 4.0, r.y, r.w, r.h), label, &ts, pal.on_secondary_container, Align::Center);
-            } else {
-                self.icon_sized(r, if open { Icon::ChevronUp } else { Icon::ChevronDown }, 24.0, pal.on_secondary_container, false);
-            }
-            out[i] = resp.clicked;
-        }
-        (out[0], out[1], lw + 2.0 + tw)
-    }
-}
-
 // ---- search bar ----------------------------------------------------------------------------
 
 impl Ui<'_, '_> {
@@ -707,62 +669,6 @@ impl Ui<'_, '_> {
         }
     }
 
-    /// Circular progress centred at `(cx, cy)`: 40 px (48 when `large`), 4 px thick.
-    pub fn circular_progress(&mut self, cx: f32, cy: f32, large: bool, value: Option<f32>) {
-        let pal = self.pal;
-        let size = if large { 48.0 } else { 40.0 };
-        let (r_out, th) = ((size - 4.0) / 2.0, 4.0);
-        let top = -std::f32::consts::FRAC_PI_2;
-        let tau = std::f32::consts::TAU;
-        let gap = 4.0 / (r_out - th / 2.0);
-        match value {
-            Some(v) => {
-                let v = v.clamp(0.0, 1.0);
-                let end = top + tau * v;
-                if v < 1.0 {
-                    self.p.fill_arc(cx, cy, r_out, th, end + gap, top + tau - gap * if v > 0.0 { 1.0 } else { 0.0 }, true, pal.secondary_container);
-                }
-                if v > 0.0 {
-                    self.p.fill_arc(cx, cy, r_out, th, top, end, true, pal.primary);
-                }
-            }
-            None => {
-                let t = self.clock();
-                let sweep = 0.6 + 4.0 * (0.5 + 0.5 * (t * tau / 1.4).sin());
-                let start = top + t * tau / 1.6;
-                self.p.fill_arc(cx, cy, r_out, th, start, start + sweep, true, pal.primary);
-                self.keep_animating();
-            }
-        }
-    }
-
-    /// The M3 Expressive loading indicator: a 38 px shape that morphs through rounded polygons
-    /// while turning. `contained` puts it on a 48 px `primary-container` square.
-    pub fn loading_indicator(&mut self, cx: f32, cy: f32, contained: bool) {
-        let pal = self.pal;
-        if contained {
-            self.p.fill_rounded_rect(Rect::new(cx - 24.0, cy - 24.0, 48.0, 48.0), 24.0, pal.primary_container);
-        }
-        let ink = if contained { pal.on_primary_container } else { pal.primary };
-        let t = self.clock();
-        let seq = t / 0.45;
-        let (k0, f) = (seq.floor() as i32, seq.fract());
-        let f = f * f * (3.0 - 2.0 * f);
-        let lobes = |k: i32| [3.0, 5.0, 4.0, 6.0, 7.0][k.rem_euclid(5) as usize];
-        let (a, b) = (lobes(k0), lobes(k0 + 1));
-        let rot = t * 2.4;
-        let n = 72;
-        let pts: Vec<(f32, f32)> = (0..n)
-            .map(|i| {
-                let th = std::f32::consts::TAU * i as f32 / n as f32;
-                let wob = (1.0 - f) * (a * (th + rot)).cos() + f * (b * (th + rot)).cos();
-                let rr = 15.5 * (1.0 + 0.13 * wob);
-                (cx + rr * th.cos(), cy + rr * th.sin())
-            })
-            .collect();
-        self.p.fill_polygon(&pts, ink);
-        self.keep_animating();
-    }
 }
 
 // ---- snackbar ------------------------------------------------------------------------------

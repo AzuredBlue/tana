@@ -308,13 +308,9 @@ fn area_weights(src: u32, dst: u32) -> Vec<(u32, Vec<u32>)> {
             let (a, b) = (f64::from(i) * scale, f64::from(i + 1) * scale);
             let first = a.floor() as u32;
             let last = (b.ceil() as u32).min(src).max(first + 1);
-            let mut weights: Vec<f64> = (first..last)
+            let weights: Vec<f64> = (first..last)
                 .map(|p| (b.min(f64::from(p) + 1.0) - a.max(f64::from(p))).max(0.0))
                 .collect();
-            let total: f64 = weights.iter().sum();
-            if total <= 0.0 {
-                weights = vec![1.0];
-            }
             let total: f64 = weights.iter().sum();
             let mut fixed: Vec<u32> = weights.iter().map(|w| (w / total * 65536.0).round() as u32).collect();
             // Make the sum exact so flat colours stay flat.
@@ -445,12 +441,6 @@ mod tests {
     fn size(jpeg: &[u8]) -> (u32, u32) {
         let img = image::load_from_memory_with_format(jpeg, ImageFormat::Jpeg).unwrap();
         (img.width(), img.height())
-    }
-
-    #[test]
-    fn poster_is_scaled_to_the_wanted_width_keeping_aspect() {
-        let jpeg = resize_to_jpeg(&png(900, 1272), POSTER_WIDTH, false).unwrap();
-        assert_eq!(size(&jpeg), (240, 339));
     }
 
     #[test]

@@ -122,12 +122,6 @@ fn decode_rgb(data: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     Some((rgb, w, h))
 }
 
-/// Decodes a JPEG at full size into an opaque image.
-pub fn decode_jpeg(data: &[u8]) -> Option<Image> {
-    let (rgb, w, h) = decode_rgb(data)?;
-    Some(pack_rgb(&rgb, w, h))
-}
-
 fn pack_rgb(rgb: &[u8], w: u32, h: u32) -> Image {
     let px = rgb[..w as usize * h as usize * 3]
         .chunks_exact(3)
@@ -181,7 +175,6 @@ pub fn resize_cover_rgb(rgb: &[u8], sw: u32, sh: u32, w: u32, h: u32) -> Image {
 /// Where a cached image comes from.
 pub enum Source {
     File(PathBuf),
-    Bytes(Vec<u8>),
     /// A JPEG file whose decoded and resized pixels are kept next to it as a raw thumbnail
     /// (`thumbs/<stem>.<w>x<h>.argb`): the first decode writes it, later ones map it (Linux) or
     /// read it back with no JPEG decode and no resize, and get exactly the same pixels. The file
@@ -313,7 +306,6 @@ type ThumbToWrite = (PathBuf, PathBuf, (u64, u64));
 fn load(src: Source, w: u32, h: u32) -> (Option<Arc<Image>>, Option<ThumbToWrite>) {
     let decode = |d: &[u8]| decode_jpeg_cover(d, w, h).map(Arc::new);
     let result = match src {
-        Source::Bytes(b) => (decode(&b), None),
         Source::File(p) => (std::fs::read(p).ok().and_then(|d| decode(&d)), None),
         Source::Thumbed(p) => {
             let cache = thumb_path(&p, w, h).zip(file_stamp(&p));
@@ -405,10 +397,6 @@ impl ImageCache {
 
     pub fn contains(&self, key: u64) -> bool {
         self.map.contains_key(&key)
-    }
-
-    pub fn is_pending(&self, key: u64) -> bool {
-        self.pending.contains(&key)
     }
 
     /// True when `request` would do nothing: cached, pending or failed. Check it before building
@@ -524,10 +512,6 @@ impl ImageCache {
         self.map.clear();
         self.failed.clear();
         self.bytes = 0;
-    }
-
-    pub fn bytes(&self) -> usize {
-        self.bytes
     }
 
     /// Changes the byte budget (e.g. when the window or the card size changes). Takes effect at

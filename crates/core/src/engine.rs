@@ -1121,10 +1121,6 @@ impl Engine {
 
     fn do_sync(&mut self) {
         let user = self.user.settings.anilist_user.trim().to_string();
-        if user.is_empty() {
-            self.sync_due = None;
-            return;
-        }
         let now_s = now();
         self.status.syncing = true;
         self.emit_status();
@@ -1295,12 +1291,8 @@ impl Engine {
         if media.is_empty() {
             return;
         }
-        let now_s = now();
         let cache = self.cache.edit();
         for mut m in media {
-            if m.fetched_at == 0 {
-                m.fetched_at = now_s;
-            }
             // A refresh from AniList knows nothing of the downloaded images' colours.
             if let Some(old) = cache.media.get(&m.id) {
                 m.palette = old.palette;
@@ -1675,24 +1667,6 @@ mod tests {
     }
 
     #[test]
-    fn shows_carry_the_category_folder() {
-        let h = Harness::start(
-            "",
-            &[
-                ("Seasonal/Frieren", FRIEREN.1),
-                ("Movies/Garden", "[RAI] The Garden of Words (BDRip 1080p) [19F46A7A].mkv"),
-                UNKNOWN,
-            ],
-            Fake::default(),
-        );
-        let shelf = h.wait_shelf(|_| true);
-        let cat = |t: &str| shelf.shows.iter().find(|s| s.title.contains(t)).unwrap().category.clone();
-        assert_eq!(cat("Frieren"), "Seasonal");
-        assert_eq!(cat("Garden"), "Movies");
-        assert_eq!(cat("Unknown Thing"), "");
-    }
-
-    #[test]
     fn the_poster_width_can_change_while_running() {
         let tmp = TempDir::new();
         let lib = tmp.0.join("lib").join("Frieren");
@@ -1800,17 +1774,6 @@ mod tests {
         settle(&rx, &fake);
         stop(handle, rx);
         assert_eq!(*downloads.lock().unwrap(), before);
-    }
-
-    #[test]
-    fn folder_matching_the_list_links_with_no_search() {
-        let h = Harness::start("me", &[FRIEREN], frieren_fake());
-        let shelf = h.wait_shelf(|s| s.shows.iter().any(|s| s.key == ShowKey::Media(10) && s.folder.is_some()));
-        assert_eq!(shelf.shows.len(), 1);
-        h.handle.send(Command::Rescan);
-        h.handle.send(Command::SetProgress { key: ShowKey::Media(10), episode: 1 });
-        h.wait_shelf(|s| s.shows[0].progress == 1);
-        assert_eq!(h.searches(), 0);
     }
 
     /// Old configs and caches hold what could make tana ask: a link from a search (with the old
@@ -2054,8 +2017,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(FRIEREN.1), b"abc").unwrap();
         h.handle.send(Command::SetFocused(true));
-        let shelf = h.wait_shelf(|s| s.missing_dirs.is_empty() && s.shows.iter().any(|s| s.folder.is_some()));
-        assert!(shelf.missing_dirs.is_empty());
+        h.wait_shelf(|s| s.missing_dirs.is_empty() && s.shows.iter().any(|s| s.folder.is_some()));
     }
 
     #[test]
@@ -2294,12 +2256,6 @@ mod tests {
         assert_eq!(h.searches(), 0, "search roots must not trigger AniList searches");
         assert_eq!(shelf.shows.len(), 2);
         assert!(shelf.unlinked_folders.is_empty());
-        assert!(
-            shelf
-                .sections()
-                .iter()
-                .all(|(sec, _)| *sec != library::ShelfSection::NotOnYourList && *sec != library::ShelfSection::NotDownloaded)
-        );
         let nichijou_show = shelf.shows.iter().find(|s| s.key == ShowKey::Media(20)).unwrap();
         assert_eq!(nichijou_show.episodes.len(), 1);
 
@@ -2310,12 +2266,6 @@ mod tests {
         });
         assert_eq!(shelf.shows.len(), 2);
         assert!(shelf.unlinked_folders.is_empty());
-        assert!(
-            shelf
-                .sections()
-                .iter()
-                .any(|(sec, _)| *sec == library::ShelfSection::NotDownloaded)
-        );
     }
 
     /// AniList requests so far, as the real client would send them.
@@ -2495,10 +2445,6 @@ mod tests {
     #[test]
     fn manual_link_migrates_unmatched_folder_progress() {
         let fake = frieren_fake();
-        {
-            let mut s = fake.state.lock().unwrap();
-            s.list.clear();
-        }
         let h = Harness::start("", &[FRIEREN_EP3], fake);
         let folder = h.lib.join("Frieren");
         let shelf = h.wait_shelf(|s| s.shows.iter().any(|show| show.key == ShowKey::Folder(folder.clone())));

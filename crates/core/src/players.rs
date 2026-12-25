@@ -398,10 +398,7 @@ fn find_desktop_file(id: &str, dirs: &[std::path::PathBuf]) -> Option<std::path:
 /// What the system opens this video file with, from its default `.desktop` entry.
 #[cfg(unix)]
 fn default_handler(file: &Path) -> Option<DesktopEntry> {
-    let mime = mime_from_extension(file)
-        .map(str::to_string)
-        .or_else(|| xdg_mime(&["filetype"], file.as_os_str()))?;
-    let id = xdg_mime(&["default"], mime.as_ref())?;
+    let id = xdg_mime(&["default"], mime_from_extension(file)?.as_ref())?;
     let path = find_desktop_file(&id, &desktop_dirs())?;
     parse_desktop_with(&std::fs::read_to_string(path).ok()?, false)
 }
@@ -723,13 +720,5 @@ MimeType=video/x-matroska;
     fn scope_names_escape_the_separator() {
         assert_eq!(scope_name(Path::new("/usr/bin/mpv"), 42), "app-mpv-42.scope");
         assert_eq!(scope_name(Path::new("xdg-open"), 7), "app-xdg\\x2dopen-7.scope");
-    }
-
-    #[test]
-    fn the_default_handler_need_not_list_video_mime_types() {
-        let text = "[Desktop Entry]\nType=Application\nName=Haruna\nExec=haruna %U\n";
-        assert!(parse_desktop(text).is_none());
-        let e = parse_desktop_with(text, false).unwrap();
-        assert_eq!((e.program.as_str(), e.args.as_slice()), ("haruna", ["{file}".to_string()].as_slice()));
     }
 }

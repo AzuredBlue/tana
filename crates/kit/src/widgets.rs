@@ -1,96 +1,14 @@
-//! Minimal immediate-mode widgets: hit list, text field, scroll state, tooltip.
+//! Minimal immediate-mode widgets: text field, scroll state.
 
-use std::time::Duration;
 
 use unicode_segmentation::UnicodeSegmentation;
+use crate::app::{ImeEvent, Key, KeyEvent};
 
-use crate::app::{Cx, ImeEvent, Key, KeyEvent};
 use crate::clipboard;
 use crate::paint::{Color, Painter, Rect};
 use crate::text::{Text, TextStyle};
 
 pub type Id = u32;
-
-// ---- hits ----------------------------------------------------------------------------------
-
-/// Rectangles registered while painting (later ones are on top), resolved on mouse events.
-#[derive(Default)]
-pub struct Hits {
-    items: Vec<(Rect, Id)>,
-    pos: (f32, f32),
-    hover: Option<Id>,
-    pressed: Option<Id>,
-}
-
-impl Hits {
-    pub fn new() -> Hits {
-        Hits { pos: (-1.0, -1.0), ..Default::default() }
-    }
-    /// Call at the start of every paint.
-    pub fn begin(&mut self) {
-        self.items.clear();
-    }
-    pub fn add(&mut self, r: Rect, id: Id) {
-        self.items.push((r, id));
-    }
-    /// Registers `r` limited to the visible part `clip` (e.g. a scroll viewport).
-    pub fn add_clipped(&mut self, r: Rect, clip: Rect, id: Id) {
-        let v = r.intersect(&clip);
-        if !v.is_empty() {
-            self.items.push((v, id));
-        }
-    }
-    pub fn at(&self, x: f32, y: f32) -> Option<Id> {
-        self.items.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, i)| *i)
-    }
-    /// Returns true when the hovered id changed (request a redraw).
-    pub fn mouse_move(&mut self, x: f32, y: f32) -> bool {
-        self.pos = (x, y);
-        let h = self.at(x, y);
-        let ch = h != self.hover;
-        self.hover = h;
-        ch
-    }
-    pub fn leave(&mut self) -> bool {
-        self.pos = (-1.0, -1.0);
-        let ch = self.hover.is_some();
-        self.hover = None;
-        ch
-    }
-    /// Re-resolves hover against the freshly painted list (call at the end of paint). Returns
-    /// true if it changed, in which case the app should request another redraw.
-    pub fn refresh(&mut self) -> bool {
-        let (x, y) = self.pos;
-        let h = self.at(x, y);
-        let ch = h != self.hover;
-        self.hover = h;
-        ch
-    }
-    pub fn down(&mut self, x: f32, y: f32) -> Option<Id> {
-        self.pos = (x, y);
-        self.pressed = self.at(x, y);
-        self.hover = self.pressed.or(self.hover);
-        self.pressed
-    }
-    /// The id that was clicked (pressed and released on the same id), if any.
-    pub fn up(&mut self, x: f32, y: f32) -> Option<Id> {
-        let p = self.pressed.take();
-        let u = self.at(x, y);
-        if p.is_some() && p == u { u } else { None }
-    }
-    pub fn hover(&self) -> Option<Id> {
-        self.hover
-    }
-    pub fn pressed(&self) -> Option<Id> {
-        self.pressed
-    }
-    pub fn is_hover(&self, id: Id) -> bool {
-        self.hover == Some(id)
-    }
-    pub fn is_pressed(&self, id: Id) -> bool {
-        self.pressed == Some(id) && self.hover == Some(id)
-    }
-}
 
 // ---- text field ----------------------------------------------------------------------------
 
@@ -494,80 +412,6 @@ impl Scroll {
     }
     pub fn is_dragging(&self) -> bool {
         self.drag.is_some()
-    }
-}
-
-// ---- tooltip -------------------------------------------------------------------------------
-
-/// Shows a label after the pointer rests on one target for 600 ms. Timer tokens are
-/// `(base << 32) | generation`, so keep your own tokens below 2^32.
-pub struct Tooltip {
-    base: u64,
-    epoch: u64,
-    target: Option<Id>,
-    shown: bool,
-}
-
-pub struct TooltipStyle {
-    pub text: TextStyle,
-    pub color: Color,
-    pub bg: Color,
-    pub border: Color,
-}
-
-impl Tooltip {
-    pub fn new(token_base: u32) -> Tooltip {
-        Tooltip { base: token_base as u64, epoch: 0, target: None, shown: false }
-    }
-    /// Call whenever the hovered id changes. Returns true if a visible tooltip was hidden.
-    pub fn hover<M: Send + 'static>(&mut self, cx: &mut Cx<M>, id: Option<Id>) -> bool {
-        if id == self.target {
-            return false;
-        }
-        let was = self.shown;
-        self.target = id;
-        self.shown = false;
-        self.epoch += 1;
-        if id.is_some() {
-            cx.after(Duration::from_millis(600), (self.base << 32) | (self.epoch & 0xFFFF_FFFF));
-        }
-        was
-    }
-    /// Call on `Event::Timer`; returns true if the tooltip became visible (redraw).
-    pub fn on_timer(&mut self, token: u64) -> bool {
-        if token == (self.base << 32) | (self.epoch & 0xFFFF_FFFF) && self.target.is_some() && !self.shown {
-            self.shown = true;
-            return true;
-        }
-        false
-    }
-    pub fn hide(&mut self) -> bool {
-        let was = self.shown;
-        self.shown = false;
-        self.target = None;
-        self.epoch += 1;
-        was
-    }
-    /// The id the tooltip is shown for, if visible.
-    pub fn visible(&self) -> Option<Id> {
-        if self.shown { self.target } else { None }
-    }
-    /// Draws `label` under `anchor`, flipped above / clamped to the window when needed.
-    pub fn draw(&self, p: &mut Painter, tx: &mut Text, anchor: Rect, label: &str, st: &TooltipStyle) {
-        let (ww, wh) = p.size();
-        let w = tx.measure(label, &st.text) + 16.0;
-        let h = st.text.size * 1.3 + 12.0;
-        let mut x = anchor.x + (anchor.w - w) / 2.0;
-        let mut y = anchor.bottom() + 6.0;
-        if y + h > wh {
-            y = anchor.y - h - 6.0;
-        }
-        x = x.clamp(4.0, (ww - w - 4.0).max(4.0));
-        let r = Rect::new(x, y, w, h);
-        p.fill_rounded_rect(r, 6.0, st.bg);
-        p.stroke_rounded_rect(r, 6.0, st.border);
-        let b = tx.baseline_in(r.y, r.h, &st.text);
-        tx.draw(p, label, r.x + 8.0, b, &st.text, st.color);
     }
 }
 

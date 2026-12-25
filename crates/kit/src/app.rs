@@ -175,7 +175,6 @@ pub enum Cursor {
     Pointer,
     Text,
     Grab,
-    NotAllowed,
 }
 
 pub enum Event<M> {
@@ -358,10 +357,6 @@ impl<M: Send + 'static> Cx<M> {
     pub fn mods(&self) -> Mods {
         self.mods
     }
-    /// Last known mouse position (logical px).
-    pub fn mouse(&self) -> (f32, f32) {
-        self.mouse
-    }
     pub fn request_redraw(&mut self) {
         self.redraw = true;
     }
@@ -416,11 +411,6 @@ impl<M: Send + 'static> Cx<M> {
     pub fn toggle_maximize(&self) {
         if let Some(w) = &self.window {
             w.set_maximized(!w.is_maximized());
-        }
-    }
-    pub fn set_title(&self, t: &str) {
-        if let Some(w) = &self.window {
-            w.set_title(t);
         }
     }
     pub fn exit(&mut self) {
@@ -533,15 +523,10 @@ struct State<M: Send + 'static> {
 /// allows (about 1000 frames a second at 1280x800). So frames are spaced one refresh apart. On
 /// Wayland the gap is 3/4 of that, so that a compositor which does pace with its buffer releases
 /// still picks the exact moment and no refresh is missed.
-#[cfg(any(windows, target_os = "linux"))]
 fn frame_gap(monitor: Option<&winit::monitor::MonitorHandle>, wayland: bool) -> Duration {
     let mhz = monitor.and_then(|m| m.refresh_rate_millihertz()).filter(|&m| m >= 24_000).unwrap_or(60_000);
     let refresh = Duration::from_nanos(1_000_000_000_000 / mhz as u64);
     if wayland { refresh * 3 / 4 } else { refresh }
-}
-#[cfg(not(any(windows, target_os = "linux")))]
-fn frame_gap(_: Option<&winit::monitor::MonitorHandle>, _: bool) -> Duration {
-    Duration::ZERO
 }
 
 /// Reads `frame_gap` again if the window is on another monitor than last time.
@@ -612,8 +597,6 @@ fn release_pages((ptr, len): (usize, usize)) {
         }
     }
 }
-#[cfg(not(any(target_os = "linux", windows)))]
-fn release_pages(_: (usize, usize)) {}
 
 /// Asks for huge pages behind `len` bytes at the start of a frame buffer: mapping one in
 /// then takes a few faults instead of one per 4 KB. It works for shared memory where
@@ -727,7 +710,6 @@ fn cursor_icon(c: Cursor) -> CursorIcon {
         Cursor::Pointer => CursorIcon::Pointer,
         Cursor::Text => CursorIcon::Text,
         Cursor::Grab => CursorIcon::Grabbing,
-        Cursor::NotAllowed => CursorIcon::NotAllowed,
     }
 }
 
@@ -966,7 +948,6 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
             return;
         }
         let o = &self.opts;
-        #[cfg_attr(not(any(target_os = "linux", windows)), allow(unused_mut))]
         let mut attrs = Window::default_attributes()
             .with_title(o.title.clone())
             .with_inner_size(LogicalSize::new(o.size.0, o.size.1))

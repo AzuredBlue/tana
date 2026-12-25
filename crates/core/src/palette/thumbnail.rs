@@ -47,9 +47,6 @@ impl Raster {
                 }),
             )
         };
-        if (self.width, self.height) == (width, height) {
-            return self;
-        }
         self.resized(width, height)
     }
 

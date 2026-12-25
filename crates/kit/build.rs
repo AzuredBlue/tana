@@ -32,7 +32,6 @@ fn main() {
 
     let mut bin: Vec<u8> = Vec::new();
     let mut variants = String::new();
-    let mut names = String::new();
     let mut table = String::new();
     for (i, f) in files.iter().enumerate() {
         let stem = f.file_stem().unwrap().to_string_lossy().into_owned();
@@ -40,7 +39,6 @@ fn main() {
         let tree = resvg::usvg::Tree::from_data(&data, &resvg::usvg::Options::default()).unwrap();
         let sz = tree.size();
         let _ = writeln!(variants, "    {},", pascal(&stem));
-        let _ = writeln!(names, "        Icon::{} => \"{}\",", pascal(&stem), stem);
         let _ = write!(table, "    [");
         for &s in &SIZES {
             for &sc in &SCALES {
@@ -58,7 +56,6 @@ fn main() {
     let n = files.len();
     let src = format!(
         "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\n#[repr(u8)]\npub enum Icon {{\n{variants}}}\n\
-         impl Icon {{\n    pub fn name(self) -> &'static str {{\n        match self {{\n{names}        }}\n    }}\n}}\n\
          /// Per icon: for each of SIZES x SCALES, (byte offset into icons.bin, side in physical px).\n\
          pub(crate) static TABLE: [[(u32, u32); 6]; {n}] = [\n{table}];\n"
     );

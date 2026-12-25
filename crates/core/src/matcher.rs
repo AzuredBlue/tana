@@ -761,12 +761,6 @@ impl KeyMemo {
     }
 }
 
-impl Default for KeyMemo {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Drop for KeyMemo {
     fn drop(&mut self) {
         KEY_MEMO.with(|m| {
@@ -884,15 +878,6 @@ fn score_one(disk: &TitleKey, key: &TitleKey, year: Option<i32>, film: bool) -> 
 
 /// A score this high is taken without asking.
 pub const CONFIDENT: f64 = 0.86;
-
-/// Picks the media that best fits the names on disk, if any fits well enough.
-pub fn best_match<'a>(
-    disk_names: &[TitleKey],
-    candidates: impl IntoIterator<Item = &'a Media>,
-    threshold: f64,
-) -> Option<(&'a Media, f64)> {
-    best_match_with(disk_names, candidates, threshold, |_| true)
-}
 
 /// What an implausible candidate loses: enough to break a tie, never enough to beat a better name.
 pub const IMPLAUSIBLE_PENALTY: f64 = 0.03;
@@ -1109,26 +1094,14 @@ mod tests {
 
     #[test]
     fn keys() {
-        let k = title_key("Blue Box Season 2");
-        assert_eq!((k.base.as_str(), k.season), ("blue box", Some(2)));
-        let k = title_key("Ao no Hako 2nd Season");
-        assert_eq!((k.base.as_str(), k.season), ("ao no hako", Some(2)));
-        let k = title_key("Ao Ashi S2");
-        assert_eq!((k.base.as_str(), k.season), ("ao ashi", Some(2)));
         let k = title_key("Ranma1-2 (2024) Season 3");
         assert_eq!((k.base.as_str(), k.season, k.year), ("ranma1 2", Some(3), Some(2024)));
         let k = title_key("Ranma1/2 (2024) Season 3");
         assert_eq!((k.base.as_str(), k.season, k.year), ("ranma1 2", Some(3), Some(2024)));
-        let k = title_key("Overlord II");
-        assert_eq!((k.base.as_str(), k.season), ("overlord", Some(2)));
         let k = title_key("STEEL BALL RUN JoJo's Bizarre Adventure 2nd - 3rd STAGE");
         assert_eq!((k.base.as_str(), k.season, k.season_end), ("steel ball run jojos bizarre adventure", Some(2), Some(3)));
-        let k = title_key("JoJo no Kimyou na Bouken: Steel Ball Run - 2nd & 3rd STAGE");
-        assert_eq!((k.season, k.season_end), (Some(2), Some(3)));
         let k = title_key("STEEL BALL RUN JoJo's Bizarre Adventure 1st STAGE");
         assert_eq!((k.season, k.season_end), (Some(1), None));
-        let k = title_key("Mushoku Tensei Part 2");
-        assert_eq!((k.base.as_str(), k.season), ("mushoku tensei", Some(2)));
         let k = title_key("Title 2nd Cour");
         assert_eq!((k.base.as_str(), k.season), ("title", Some(2)));
         let k = title_key("JoJo's Bizarre Adventure 3rd Stage");

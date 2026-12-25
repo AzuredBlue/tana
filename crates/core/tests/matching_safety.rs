@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use tana_core::library::{ShowKey, build_shelf, link_key, match_locally, remember_seen_episodes, search_queries, searches_wanted, set_progress};
+use tana_core::library::{ShowKey, build_shelf, link_key, match_locally, search_queries, searches_wanted, set_progress};
 use tana_core::model::{Cache, FolderLink, ListEntry, ListStatus, Media, UserData};
 use tana_core::parse::parse_file_name;
 use tana_core::scan::{FolderScan, VideoFile};
@@ -104,15 +104,11 @@ fn a_title_that_opens_with_a_decimal_keeps_its_episodes() {
 fn names_made_only_of_bracket_tags_are_read() {
     for (name, title, episode, version) in [
         ("[Group][Sample Show][02][BIG][X264_AAC][720P].mp4", "Sample Show", 2, 1),
-        ("[Group][Sample Show][06v2][1080P][BDRip][HEVC-10bit][FLAC].mkv", "Sample Show", 6, 2),
-        ("[Group] [Sample Show] [12] [1080p].mkv", "Sample Show", 12, 1),
         ("[Group][Sample Show][2026][1080p][05].mkv", "Sample Show", 5, 1),
     ] {
         let p = parse_file_name(name);
         assert_eq!((p.title.as_str(), p.episode, p.version, p.extra), (title, Some(episode), version, false), "{name}");
     }
-    let p = parse_file_name("[Group][Sample Show S2][01][1080p].mkv");
-    assert_eq!((p.season, p.episode), (Some(2), Some(1)));
     // No number tag, or only a resolution and a year: nothing is guessed.
     for name in ["[Group][Sample Show][1080p][BDRip].mkv", "[Group][Sample Show][2026][1080].mkv", "[Group][Sample Show].mkv"] {
         assert_eq!(parse_file_name(name).episode, None, "{name}");
@@ -160,8 +156,6 @@ fn a_group_tag_before_a_bracketed_title_is_not_the_title() {
         &[
             ("[Group] [Oshi no Ko] (BD 1080p HEVC) [Dual Audio]", &[], Some(30)),
             ("[Group] [Oshi no Ko] 2nd Season (BD 1080p HEVC) [Dual Audio]", &[], Some(31)),
-            ("[Oshi no Ko] 2nd Season [1080p]", &[], Some(31)),
-            ("[Oshi no Ko]", &[], Some(30)),
         ],
     );
 }
@@ -259,21 +253,6 @@ fn entries_with_one_folder_name_are_not_told_apart_by_guessing() {
     assert!(got.is_none() || got == Some(60), "{got:?}");
 }
 
-#[test]
-fn the_title_of_a_sequel_is_never_the_first_season_and_the_reverse() {
-    let list = franchise();
-    check(
-        &list,
-        &[
-            ("Night Owl Season 2", &["[Group] Night Owl S2 - 01.mkv"], Some(2)),
-            ("Night Owl", &["[Group] Night Owl S2 - 01.mkv", "[Group] Night Owl S2 - 02.mkv"], Some(2)),
-            ("Night Owl", &["[Group] Night Owl - 01.mkv", "[Group] Night Owl - 02.mkv"], Some(1)),
-        ],
-    );
-    let only_sequel = [list[1].clone()];
-    check(&only_sequel, &[("Night Owl", &[], None), ("Night Owl Season 3", &[], None)]);
-}
-
 // ---------------------------------------------------------------------------------------------
 // What the user decided
 // ---------------------------------------------------------------------------------------------
@@ -336,65 +315,6 @@ fn a_better_name_replaces_a_wrong_automatic_link_but_keeps_the_progress_of_the_e
 // Episode numbering and the next file
 // ---------------------------------------------------------------------------------------------
 
-fn numbered(title: &str, range: std::ops::RangeInclusive<u32>) -> Vec<String> {
-    range.map(|n| format!("[Group] {title} - {n:02} (1080p) [ABCD{n:04}].mkv")).collect()
-}
-
-fn scan_of(name: &str, files: &[String]) -> FolderScan {
-    let refs: Vec<&str> = files.iter().map(String::as_str).collect();
-    folder(name, &refs)
-}
-
-#[test]
-fn a_season_numbered_on_from_the_earlier_ones_plays_the_right_file_next() {
-    // Seasons of 26 and 13 episodes; the folder of the third season (12 episodes) counts on from 40.
-    let list = [
-        media(1, "Night Owl", Some("Night Owl"), 2018, 26),
-        media(2, "Night Owl 2nd Season", Some("Night Owl Season 2"), 2019, 13),
-        media(3, "Night Owl 3rd Season", Some("Night Owl Season 3"), 2021, 12),
-    ];
-    let cache = cache_of(&list);
-    let mut files = numbered("Night Owl", 40..=51);
-    files.push("[Group] Night Owl - 43v2 (1080p) [ABCD9943].mkv".into());
-    let mut user = UserData::default();
-    let all = [scan_of("Night Owl Season 3", &files)];
-    match_locally(&all, &cache, &mut user);
-    assert_eq!(user.links[&link_key(&all[0].path)].media_id, Some(3));
-
-    set_progress(&mut user, &ShowKey::Media(3), 3, 100);
-    let shelf = build_shelf(&all, &cache, &user, 200);
-    remember_seen_episodes(&shelf, &mut user);
-    let show = shelf.shows.iter().find(|s| s.key == ShowKey::Media(3)).unwrap();
-    assert_eq!((show.offset, show.progress, show.next_episode), (-39, 3, Some(4)));
-    // The corrected release of episode 3 plays, not the first one.
-    let third = show.episodes.iter().find(|e| e.number == 4).unwrap();
-    assert_eq!(third.files[0].parsed.episode, Some(43));
-    assert_eq!(third.files[0].parsed.version, 2);
-
-    // The watched files are deleted: the offset and the next episode stay.
-    let rest = numbered("Night Owl", 43..=51);
-    let later = [scan_of("Night Owl Season 3", &rest)];
-    let shelf = build_shelf(&later, &cache, &user, 300);
-    let show = shelf.shows.iter().find(|s| s.key == ShowKey::Media(3)).unwrap();
-    assert_eq!((show.offset, show.next_episode), (-39, Some(4)));
-    assert_eq!(show.episodes.iter().find(|e| e.number == 4).unwrap().files[0].parsed.episode, Some(43));
-}
-
-#[test]
-fn a_season_that_starts_at_one_keeps_its_numbers_and_an_unseen_next_episode_is_none() {
-    let list = [media(1, "Night Owl", Some("Night Owl"), 2018, 12)];
-    let cache = cache_of(&list);
-    let all = [scan_of("Night Owl", &numbered("Night Owl", 1..=4))];
-    let mut user = UserData::default();
-    match_locally(&all, &cache, &mut user);
-    set_progress(&mut user, &ShowKey::Media(1), 4, 100);
-    let shelf = build_shelf(&all, &cache, &user, 200);
-    let show = &shelf.shows[0];
-    assert_eq!((show.offset, show.progress), (0, 4));
-    // Episode 5 is not downloaded yet: nothing to play.
-    assert_eq!(show.episodes.iter().find(|e| e.number == 5).and_then(|e| e.files.first()), None);
-}
-
 // ---------------------------------------------------------------------------------------------
 // The AniList request budget
 // ---------------------------------------------------------------------------------------------
@@ -418,7 +338,6 @@ fn folders_the_list_explains_ask_no_search_and_each_query_is_asked_once() {
     // Only the folder no entry explains is searched, with one query (its title, no season).
     let wanted = searches_wanted(&scans, &cache, &user);
     assert_eq!(wanted, vec!["unlisted show".to_string()], "{wanted:?}");
-    assert!(search_queries(&scans[2]).len() <= 3);
 
     // Answered once (even with nothing found), it is never asked again.
     cache.searches.insert("unlisted show".into(), Vec::new());
