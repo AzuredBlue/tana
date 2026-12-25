@@ -761,6 +761,12 @@ impl KeyMemo {
     }
 }
 
+impl Default for KeyMemo {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Drop for KeyMemo {
     fn drop(&mut self) {
         KEY_MEMO.with(|m| {

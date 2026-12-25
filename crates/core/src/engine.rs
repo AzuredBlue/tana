@@ -12,7 +12,8 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self,Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -34,6 +35,8 @@ const EMIT_GAP: Duration = Duration::from_millis(250);
 const STARTUP_GAP: Duration = Duration::from_millis(60);
 /// Wait after a change before saving.
 const SAVE_DELAY: Duration = Duration::from_secs(1);
+/// Wait before saving `user.json` again after it failed.
+const SAVE_RETRY: Duration = Duration::from_secs(10);
 const FULL_SYNC_EVERY: i64 = 24 * 3600;
 const MEDIA_REFRESH_EVERY: i64 = 3600;
 /// How long a walk of the search roots is reused: a download makes the watcher rescan every
@@ -117,22 +120,28 @@ pub enum Event {
 pub struct EngineHandle {
     tx: Sender<Msg>,
     thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
+    /// Set when the engine should stop: it starts no further background request.
+    stopping: Arc<AtomicBool>,
 }
 
 impl EngineHandle {
     /// Sends `Shutdown` and waits up to `timeout` for the engine thread to finish (it saves
-    /// its state on the way out). Returns false when it did not finish in time.
+    /// its state on the way out). Returns false when it did not finish in time (a request to
+    /// AniList is under way); it can then be called again to go on waiting.
     pub fn shutdown_and_join(&self, timeout: Duration) -> bool {
+        self.stopping.store(true, Ordering::Relaxed);
         self.send(Command::Shutdown);
-        let Some(thread) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() else { return true };
+        let mut slot = self.thread.lock().unwrap_or_else(|e| e.into_inner());
         let end = Instant::now() + timeout;
-        while !thread.is_finished() {
+        while slot.as_ref().is_some_and(|t| !t.is_finished()) {
             if Instant::now() >= end {
                 return false;
             }
             std::thread::sleep(Duration::from_millis(2));
         }
-        let _ = thread.join();
+        if let Some(thread) = slot.take() {
+            let _ = thread.join();
+        }
         true
     }
 
@@ -269,13 +278,14 @@ pub fn load_boot(dirs: &Dirs) -> Option<boot::Boot> {
 /// Same with injected folders, AniList backend, player launcher and image download.
 pub fn spawn_with(config: Config, on_event: impl Fn(Event) + Send + 'static) -> EngineHandle {
     let (tx, rx) = mpsc::channel();
-    let handle = EngineHandle { tx: tx.clone(), thread: Arc::default() };
+    let handle = EngineHandle { tx: tx.clone(), thread: Arc::default(), stopping: Arc::default() };
+    let stopping = Arc::clone(&handle.stopping);
     let result = std::thread::Builder::new()
         .name("tana-engine".into())
         .stack_size(memory::THREAD_STACK)
         .spawn(move || {
             let mut engine = memory::burst(|| {
-                let mut engine = Engine::new(config, Box::new(on_event), tx);
+                let mut engine = Engine::new(config, Box::new(on_event), tx, stopping);
                 engine.first_shelf();
                 engine
             });
@@ -297,7 +307,7 @@ enum Msg {
     Cmd(Command),
     /// `read` is `Some` when the image file was read for its colours (inside, `None` when it has
     /// none).
-    ImageDone { media_id: i32, kind: ImageKind, path: Option<PathBuf>, read: Option<Option<Hues>> },
+    ImageDone { media_id: i32, kind: ImageKind, path: Option<PathBuf>, read: Option<Option<Hues>>, failed: bool },
 }
 
 struct ImageJob {
@@ -372,11 +382,13 @@ impl ImagePool {
                 ImageKind::Poster => posters,
                 ImageKind::Banner => banners,
             };
+            let mut failed = false;
             let (path, on_disk) = if job.fetch {
                 match fetch(&job.media, job.kind, dir, job.width) {
                     Ok(p) => (p.clone(), p),
                     Err(e) => {
                         log::warn!("image for {} failed: {e:#}", job.media.id);
+                        failed = true;
                         (None, None)
                     }
                 }
@@ -388,7 +400,7 @@ impl ImagePool {
                 let (read, hues) = images::file_hues(&p, job.kind == ImageKind::Poster);
                 read.then_some(hues)
             });
-            let done = Msg::ImageDone { media_id: job.media.id, kind: job.kind, path, read };
+            let done = Msg::ImageDone { media_id: job.media.id, kind: job.kind, path, read, failed };
             if tx.send(done).is_err() {
                 break;
             }
@@ -462,8 +474,14 @@ struct Engine {
     startup_at: Option<Instant>,
 
     // Work flags.
+    /// See [`EngineHandle::stopping`].
+    stopping: Arc<AtomicBool>,
     shelf_dirty: bool,
     user_dirty: bool,
+    /// `user.json` is there but could not be read: it is moved aside before it is replaced.
+    user_unread: bool,
+    /// The last save of `user.json` failed, and the user was told.
+    save_failed: bool,
     /// The shelf changed since `boot.json` was written.
     boot_dirty: bool,
     /// Hash of the bytes last written to `boot.json`: an unchanged shelf is not rewritten.
@@ -476,6 +494,8 @@ struct Engine {
     // Images.
     image_pool: ImagePool,
     image_tried: HashSet<(i32, ImageKind)>,
+    /// Downloads that failed, for the next good sync to try again.
+    image_failed: Vec<(i32, ImageKind)>,
     poster_width: u32,
     /// Posters whose file was checked against `poster_width` (the check reads the JPEG header).
     poster_ok: HashSet<i32>,
@@ -484,12 +504,18 @@ struct Engine {
 }
 
 impl Engine {
-    fn new(config: Config, on_event: Box<dyn Fn(Event) + Send>, tx: Sender<Msg>) -> Self {
+    fn new(config: Config, on_event: Box<dyn Fn(Event) + Send>, tx: Sender<Msg>, stopping: Arc<AtomicBool>) -> Self {
         let Config { dirs, api, launcher, fetch_image, poster_width, watch } = config;
         for dir in [&dirs.posters_dir, &dirs.banners_dir] {
             let _ = std::fs::create_dir_all(dir);
         }
-        let user = store::load_user_from(&dirs.user_file);
+        let (user, user_unread) = match store::try_load_user_from(&dirs.user_file) {
+            Ok(user) => (user, false),
+            Err(e) => {
+                log::error!("cannot read {}: {e}", dirs.user_file.display());
+                (UserData::default(), true)
+            }
+        };
         let mut parked = store::ParkedCache::load(&dirs.cache_file);
         if parked.get().list_user != user.settings.anilist_user.trim() {
             let cache = parked.edit();
@@ -541,8 +567,11 @@ impl Engine {
             save_at: None,
             last_emit: None,
             startup_at: None,
+            stopping,
             shelf_dirty: false,
             user_dirty: false,
+            user_unread,
+            save_failed: false,
             boot_dirty: false,
             boot_hash: 0,
             scan_missed_dirs: false,
@@ -550,6 +579,7 @@ impl Engine {
             missing_tried: HashSet::new(),
             image_pool,
             image_tried: HashSet::new(),
+            image_failed: Vec::new(),
             poster_width,
             poster_ok: HashSet::new(),
             images_swept: false,
@@ -579,6 +609,9 @@ impl Engine {
         self.emit_status();
         self.emit(Event::Settings(self.user.settings.clone()));
         self.emit_shelf();
+        if self.user_unread {
+            self.toast("tana could not read your settings file. It is kept, not overwritten.");
+        }
         self.reschedule_sync();
         // The UI paints the shelf now, and that paint is the memory peak: the watcher, a due
         // sync (TLS) and the code they touch wait until it is done.
@@ -660,18 +693,18 @@ impl Engine {
         }
         let now_s = now();
         self.sweep_images();
-        if self.sync_due.is_some_and(|t| t <= now_s) {
+        if self.sync_due.is_some_and(|t| t <= now_s) && !self.stopping() {
             self.do_sync();
             // The TLS and JSON code the sync ran should not stay resident while idle.
             memory::release_code();
         }
-        if self.refresh_due().is_some_and(|t| t <= now_s) {
+        if self.refresh_due().is_some_and(|t| t <= now_s) && !self.stopping() {
             self.do_refresh();
         }
-        if self.wants_missing() && now() >= self.missing_retry_at {
+        if self.wants_missing() && now() >= self.missing_retry_at && !self.stopping() {
             self.step_missing();
         }
-        if self.wants_searches() && now() >= self.search_retry_at {
+        if self.wants_searches() && now() >= self.search_retry_at && !self.stopping() {
             self.step_searches();
         }
         if self.shelf_dirty && self.last_emit.is_none_or(|t| t.elapsed() >= EMIT_GAP) {
@@ -684,6 +717,17 @@ impl Engine {
             // Nothing else is due soon: what this run of work touched can go too.
             memory::release_code();
         }
+    }
+
+    fn stopping(&self) -> bool {
+        self.stopping.load(Ordering::Relaxed)
+    }
+
+    /// AniList, for one request. The request can block this thread for many seconds, so what the
+    /// user changed is saved first.
+    fn api(&mut self) -> &dyn AniListApi {
+        self.save_user();
+        &*self.api
     }
 
     /// Without a username tana asks AniList nothing in the background.
@@ -705,7 +749,10 @@ impl Engine {
     /// Returns true to stop the loop.
     fn handle(&mut self, msg: Msg) -> bool {
         match msg {
-            Msg::ImageDone { media_id, kind, path, read } => {
+            Msg::ImageDone { media_id, kind, path, read, failed } => {
+                if failed {
+                    self.image_failed.push((media_id, kind));
+                }
                 if let Some(hues) = read
                     && self.cache.get().media.contains_key(&media_id)
                     && let Some(media) = self.cache.edit().media.get_mut(&media_id)
@@ -763,7 +810,7 @@ impl Engine {
             },
             Command::LinkMedia { folder, media_id } => {
                 if !self.cache.get().media.contains_key(&media_id) {
-                    match self.api.fetch_media(&[media_id]) {
+                    match self.api().fetch_media(&[media_id]) {
                         Ok(found) => self.store_media(found),
                         Err(e) => {
                             self.toast(e.to_string());
@@ -1129,9 +1176,9 @@ impl Engine {
             || cache.list_full_at == 0
             || now_s - cache.list_full_at > FULL_SYNC_EVERY;
         let result = if full {
-            self.api.fetch_list_full(&user)
+            self.api().fetch_list_full(&user)
         } else {
-            self.api.fetch_list_light(&user).map(|e| (e, Vec::new()))
+            self.api().fetch_list_light(&user).map(|e| (e, Vec::new()))
         };
         self.last_attempt = Some(now_s);
         match result {
@@ -1152,6 +1199,7 @@ impl Engine {
                 self.status.last_synced = Some(now_s);
                 self.on_ok(true);
                 self.emit_status();
+                self.retry_images();
                 if changed || full {
                     self.search_dirs_cache = None;
                     self.fetch_missing();
@@ -1191,7 +1239,7 @@ impl Engine {
             self.search_pending = false;
             return;
         }
-        match self.api.search_batch(&batch) {
+        match self.api().search_batch(&batch) {
             Ok(answers) if answers.len() == batch.len() => {
                 for (query, found) in batch.into_iter().zip(answers) {
                     self.store_search(query, &found);
@@ -1221,10 +1269,10 @@ impl Engine {
             .collect();
         ids.sort_unstable();
         ids.dedup();
-        if ids.is_empty() {
+        if ids.is_empty() || self.stopping() {
             return false;
         }
-        match self.api.fetch_media(&ids) {
+        match self.api().fetch_media(&ids) {
             Ok(found) => {
                 self.missing_tried.extend(ids);
                 let fetched = !found.is_empty();
@@ -1276,7 +1324,7 @@ impl Engine {
         if ids.is_empty() {
             return;
         }
-        match self.api.fetch_media(&ids) {
+        match self.api().fetch_media(&ids) {
             Ok(found) => {
                 self.store_media(found);
                 self.on_ok(false);
@@ -1327,7 +1375,7 @@ impl Engine {
         }
         let results = match self.cached_search(&key) {
             Some(found) => found,
-            None => match self.api.search_by_hand(&trimmed) {
+            None => match self.api().search_by_hand(&trimmed) {
                 Ok(found) => {
                     self.store_search(key, &found);
                     found
@@ -1382,6 +1430,16 @@ impl Engine {
                 ..Media::default()
             };
             self.image_pool.push(ImageJob { media: slim, kind, width: self.poster_width, fetch: !done });
+        }
+    }
+
+    /// Queues the downloads that failed again.
+    fn retry_images(&mut self) {
+        for (id, kind) in std::mem::take(&mut self.image_failed) {
+            self.image_tried.remove(&(id, kind));
+            if let Some(media) = self.cache.get().media.get(&id).cloned() {
+                self.queue_image(&media, kind);
+            }
         }
     }
 
@@ -1452,18 +1510,31 @@ impl Engine {
         }
     }
 
-    fn save(&mut self, _final: bool) {
-        self.save_at = None;
-        if self.user_dirty {
-            match store::save_user_to(&self.dirs.user_file, &self.user) {
-                Ok(()) => self.user_dirty = false,
-                Err(e) => {
-                    log::error!("saving user.json: {e:#}");
-                    self.toast("tana could not save your settings.");
-                    self.user_dirty = false;
+    /// Writes `user.json` if it changed. When that fails it is tried again later, and at exit.
+    fn save_user(&mut self) {
+        if !self.user_dirty {
+            return;
+        }
+        let file = &self.dirs.user_file;
+        let aside = if self.user_unread { store::move_unread_aside(file) } else { Ok(()) };
+        match aside.map_err(Into::into).and_then(|()| {
+            self.user_unread = false;
+            store::save_user_to(file, &self.user)
+        }) {
+            Ok(()) => (self.user_dirty, self.save_failed) = (false, false),
+            Err(e) => {
+                log::error!("saving user.json: {e:#}");
+                self.save_at.get_or_insert(Instant::now() + SAVE_RETRY);
+                if !std::mem::replace(&mut self.save_failed, true) {
+                    self.toast("tana could not save your settings. It will try again.");
                 }
             }
         }
+    }
+
+    fn save(&mut self, _final: bool) {
+        self.save_at = None;
+        self.save_user();
         if let Err(e) = self.cache.save() {
             log::error!("saving cache.json: {e:#}");
         }
@@ -1490,7 +1561,6 @@ mod tests {
     use crate::model::{Cache, FolderLink, ListStatus};
     use crate::store::testutil::TempDir;
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[derive(Default)]
     struct FakeState {
@@ -2459,5 +2529,102 @@ mod tests {
         let shelf = h.wait_shelf(|s| s.shows.iter().any(|show| show.key == ShowKey::Media(10)));
         let show = shelf.shows.iter().find(|s| s.key == ShowKey::Media(10)).unwrap();
         assert_eq!(show.progress, 2);
+    }
+
+    /// Polls until `ok`, for what the engine does without an event.
+    fn eventually(what: &str, mut ok: impl FnMut() -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !ok() {
+            assert!(Instant::now() < end, "timed out: {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn saved_progress(dirs: &Dirs) -> Option<u32> {
+        store::load_user_from(&dirs.user_file).progress.values().next().map(|p| p.episode)
+    }
+
+    #[test]
+    fn an_unreadable_settings_file_is_kept_when_new_settings_are_saved() {
+        let tmp = TempDir::new();
+        let dirs = Dirs::under(&tmp.0);
+        // A folder in the file's place: it is there, and reading it fails.
+        std::fs::create_dir_all(dirs.user_file.join("old")).unwrap();
+        let (handle, rx) = start_on(&dirs, &Fake::default());
+        let told = std::iter::from_fn(|| rx.recv_timeout(Duration::from_secs(10)).ok())
+            .any(|e| matches!(e, Event::Toast(t) if t.contains("could not read")));
+        assert!(told);
+        assert!(dirs.user_file.join("old").exists(), "nothing changed: left alone");
+        handle.send(Command::UpdateSettings(Settings { anilist_user: "me".into(), ..Settings::default() }));
+        stop(handle, rx);
+        assert_eq!(store::load_user_from(&dirs.user_file).settings.anilist_user, "me");
+        assert!(dirs.user_file.with_file_name("user.json.unreadable").join("old").exists());
+    }
+
+    #[test]
+    fn a_failed_save_is_tried_again() {
+        let h = Harness::start("", &[FRIEREN], Fake::default());
+        let shelf = h.wait_shelf(|s| !s.shows.is_empty());
+        let dirs = Dirs::under(&h._tmp.0);
+        // A folder where the temporary file goes makes every save fail.
+        let block = dirs.user_file.with_file_name("user.json.tmp");
+        std::fs::create_dir(&block).unwrap();
+        h.handle.send(Command::SetProgress { key: shelf.shows[0].key.clone(), episode: 3 });
+        h.wait(|e| matches!(e, Event::Toast(t) if t.contains("could not save")).then_some(()));
+        assert_eq!(saved_progress(&dirs), None);
+        std::fs::remove_dir(&block).unwrap();
+        assert!(h.handle.shutdown_and_join(Duration::from_secs(10)));
+        assert_eq!(saved_progress(&dirs), Some(3));
+    }
+
+    #[test]
+    fn a_slow_request_does_not_hold_back_what_the_user_changed() {
+        let fake = frieren_fake();
+        fake.hold.store(true, Ordering::SeqCst);
+        let h = Harness::start("me", &[UNKNOWN], fake);
+        let key = h.wait_shelf(|s| !s.shows.is_empty()).shows[0].key.clone();
+        let dirs = Dirs::under(&h._tmp.0);
+        h.handle.send(Command::SetProgress { key: key.clone(), episode: 2 });
+        eventually("saved while the sync hangs", || saved_progress(&dirs) == Some(2));
+
+        // Changed during the request: leaving waits for it, and may go on waiting.
+        h.wait(|e| matches!(e, Event::Status(s) if s.syncing).then_some(()));
+        std::thread::sleep(Duration::from_millis(100));
+        h.handle.send(Command::SetProgress { key, episode: 4 });
+        assert!(!h.handle.shutdown_and_join(Duration::from_millis(100)));
+        h.fake.hold.store(false, Ordering::SeqCst);
+        assert!(h.handle.shutdown_and_join(Duration::from_secs(10)));
+        assert_eq!(saved_progress(&dirs), Some(4));
+    }
+
+    #[test]
+    fn a_failed_image_download_is_tried_again_after_the_next_sync() {
+        let tmp = TempDir::new();
+        let lib = tmp.0.join("lib").join("Frieren");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(lib.join(FRIEREN.1), b"abc").unwrap();
+        let dirs = Dirs::under(&tmp.0);
+        let mut data = UserData::default();
+        data.settings.library_dirs = vec![tmp.0.join("lib")];
+        data.settings.anilist_user = "me".into();
+        store::save_user_to(&dirs.user_file, &data).unwrap();
+        let fake = frieren_fake();
+        fake.state.lock().unwrap().media.get_mut(&10).unwrap().cover_url = Some("https://example.invalid/c.jpg".into());
+        let tries = Arc::new(Mutex::new(0u32));
+        let (tx, rx) = mpsc::channel();
+        let mut config = Config::new(dirs, Box::new(fake.clone()));
+        config.watch = false;
+        let counted = Arc::clone(&tries);
+        config.fetch_image = Arc::new(move |_, _, _, _| {
+            *counted.lock().unwrap() += 1;
+            anyhow::bail!("no network")
+        });
+        let handle = spawn_with(config, move |e| drop(tx.send(e)));
+        eventually("the first download", || *tries.lock().unwrap() == 1);
+        settle(&rx, &fake);
+        assert_eq!(*tries.lock().unwrap(), 1, "not again by itself");
+        handle.send(Command::SyncNow);
+        eventually("the second download", || *tries.lock().unwrap() == 2);
+        stop(handle, rx);
     }
 }

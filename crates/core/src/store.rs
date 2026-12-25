@@ -21,27 +21,39 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// Reads a JSON file. Missing: the default. Unreadable or corrupt: a warning, the file moved
-/// aside to `<file>.corrupt`, and the default.
-pub fn load_json<T: DeserializeOwned + Default>(path: &Path) -> T {
-    let bytes = match std::fs::read(path) {
+/// Reads a JSON file. Missing: the default. Corrupt: a warning, the file moved aside to
+/// `<file>.corrupt`, and the default. An error means the file is still there and may be good:
+/// it must not be overwritten (see [`move_unread_aside`]).
+fn try_load_json<T: DeserializeOwned + Default>(path: &Path) -> std::io::Result<T> {
+    let bytes = match retry_transient(|| std::fs::read(path)) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return T::default(),
-        Err(e) => {
-            log::warn!("cannot read {}: {e}", path.display());
-            return T::default();
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(e) => return Err(e),
     };
     match serde_json::from_slice(&bytes) {
-        Ok(v) => v,
+        Ok(v) => Ok(v),
         Err(e) => {
             let aside = with_suffix(path, ".corrupt");
             log::warn!("{} is corrupt ({e}); moving it to {}", path.display(), aside.display());
-            if let Err(e) = std::fs::rename(path, &aside) {
-                log::warn!("cannot move {} aside: {e}", path.display());
-            }
-            T::default()
+            replace_file(path, &aside)?;
+            Ok(T::default())
         }
+    }
+}
+
+/// [`try_load_json`], with the default for a file that cannot be read.
+pub fn load_json<T: DeserializeOwned + Default>(path: &Path) -> T {
+    try_load_json(path).unwrap_or_else(|e| {
+        log::warn!("cannot read {}: {e}", path.display());
+        T::default()
+    })
+}
+
+/// Moves a file that could not be read to `<file>.unreadable`, before a new one takes its place.
+pub fn move_unread_aside(path: &Path) -> std::io::Result<()> {
+    match replace_file(path, &with_suffix(path, ".unreadable")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
     }
 }
 
@@ -60,13 +72,18 @@ pub fn save_json<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `rename` that replaces an existing target. On Windows (MoveFileEx with replace) it fails with
-/// "access denied" or "sharing violation" while an antivirus scanner, the search indexer or a
-/// backup tool has the target open for a moment, so it is retried a few times.
+/// `rename` that replaces an existing target (on Windows, MoveFileEx with replace).
 pub fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    retry_transient(|| std::fs::rename(from, to))
+}
+
+/// On Windows a file fails with "access denied" or "sharing violation" while an antivirus
+/// scanner, the search indexer or a backup tool has it open for a moment, so `f` is retried a few
+/// times.
+fn retry_transient<T>(mut f: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     let mut tries = 0;
     loop {
-        match std::fs::rename(from, to) {
+        match f() {
             Err(e) if cfg!(windows) && tries < 8 && is_transient(&e) => {
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(15 * tries));
@@ -81,8 +98,14 @@ fn is_transient(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::PermissionDenied || matches!(e.raw_os_error(), Some(5 | 32 | 33))
 }
 
-pub fn load_user_from(path: &Path) -> UserData {
+#[cfg(test)]
+pub(crate) fn load_user_from(path: &Path) -> UserData {
     load_json(path)
+}
+
+/// `user.json`, or why the file that is there cannot be read.
+pub fn try_load_user_from(path: &Path) -> std::io::Result<UserData> {
+    try_load_json(path)
 }
 
 pub fn save_user_to(path: &Path, user: &UserData) -> anyhow::Result<()> {
@@ -293,6 +316,20 @@ mod tests {
         assert_eq!(load_user_from(&path), UserData::default());
         assert!(!path.exists());
         assert_eq!(std::fs::read_to_string(dir.0.join("user.json.corrupt")).unwrap(), "{ not json");
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_an_error_and_is_kept() {
+        let dir = TempDir::new();
+        let path = dir.0.join("user.json");
+        assert_eq!(try_load_user_from(&path).unwrap(), UserData::default(), "missing is no error");
+        move_unread_aside(&path).unwrap();
+        // A folder in its place: reading fails with something other than "not found".
+        std::fs::create_dir(&path).unwrap();
+        assert!(try_load_user_from(&path).is_err());
+        assert!(path.exists());
+        move_unread_aside(&path).unwrap();
+        assert!(!path.exists() && dir.0.join("user.json.unreadable").exists());
     }
 
     #[test]

@@ -316,4 +316,5 @@ fn main() {
         app,
         WindowOpts { icon_rgba: Some((tana_core::menu::WINDOW_ICON_RGBA, 32)), ..WindowOpts::default() },
     );
+    engine_link::finish();
 }

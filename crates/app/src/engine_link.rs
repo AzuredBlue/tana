@@ -2,7 +2,8 @@
 //! kit user messages; commands sent before it exists are queued and flushed on start.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tana_core::anilist::{AniListError, Result as AniResult};
 use tana_core::engine::{self, AniListApi, Command, Dirs, EngineHandle, Event};
@@ -56,8 +57,24 @@ fn fake_player(program: String) -> engine::Launcher {
     })
 }
 
-/// The longest exit waits for the engine to save.
-const SHUTDOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// The longest the window stays open while the engine saves.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
+/// The longest the process then goes on without a window: a request to AniList that hangs gives
+/// up after 20 s.
+const EXIT_WAIT: Duration = Duration::from_secs(30);
+
+/// An engine still busy with a request when the window closed, for [`finish`].
+static BUSY: Mutex<Option<EngineHandle>> = Mutex::new(None);
+
+/// After the window closed: waits for an engine that had not saved yet.
+pub fn finish() {
+    let busy = BUSY.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(h) = busy
+        && !h.shutdown_and_join(EXIT_WAIT)
+    {
+        eprintln!("tana: the engine did not stop in time; leaving without waiting");
+    }
+}
 
 #[derive(Default)]
 pub struct Link {
@@ -74,12 +91,13 @@ impl Link {
     }
 
     /// Stops the engine and waits (bounded) until it has saved. Call it on every exit path,
-    /// before the process ends: the save is otherwise delayed and never runs.
+    /// before the process ends: the save is otherwise delayed and never runs. An engine that
+    /// needs longer is left to [`finish`].
     pub fn shutdown(&mut self) {
         if let Some(h) = self.handle.take()
             && !h.shutdown_and_join(SHUTDOWN_WAIT)
         {
-            eprintln!("tana: the engine did not stop in time; leaving without waiting");
+            *BUSY.lock().unwrap_or_else(|e| e.into_inner()) = Some(h);
         }
     }
 
