@@ -7,6 +7,8 @@ on:
 env:
   # The slow engine tests wait instead of computing, so run more of them than there are cores.
   RUST_TEST_THREADS: 16
+  # Panics still name their file and line; only backtraces lose them.
+  CARGO_PROFILE_DEV_DEBUG: 0
 
 jobs:
   linux:
