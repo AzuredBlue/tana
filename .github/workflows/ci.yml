@@ -4,6 +4,10 @@ name: ci
 on:
   workflow_dispatch:
 
+env:
+  # The slow engine tests wait instead of computing, so run more of them than there are cores.
+  RUST_TEST_THREADS: 16
+
 jobs:
   linux:
     runs-on: ubuntu-latest
