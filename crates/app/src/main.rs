@@ -1,7 +1,5 @@
 //! tana: the shelf of downloaded anime. Thin entry point: load the boot shelf, run the kit.
 
-// The state, actions and theme carry what the screens still to be written will use.
-#![allow(dead_code)]
 // Release builds on Windows are GUI programs: no console window opens next to the app.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -27,7 +25,7 @@ use state::AppState;
 
 /// Timer token: a toast may have expired.
 const TOK_TOAST: u64 = 1;
-/// Timer token: a text that counts time ("Synced 5 min ago") may read differently now.
+/// Timer token: a text that counts time ("Ep 4 airs in 3 h") may read differently now.
 const TOK_CLOCK: u64 = 2;
 
 struct Tana {
@@ -119,7 +117,7 @@ impl App for Tana {
                     self.arm_clock(cx);
                 }
             }
-            Event::Resized { .. } => {
+            Event::Resized => {
                 self.st.maximized = cx.is_maximized();
                 cx.request_redraw();
             }
@@ -196,8 +194,9 @@ impl App for Tana {
 
 impl Tana {
     /// `expect <key> <text>` in TANA_SCRIPT runs. Keys: route, sheet, show (the open show's
-    /// title), focus, toast, libs, shows, count:<library>, progress:<title>, filter, user,
-    /// players, engine, provisional, status, settings, scroll (home), rowscroll:<row key>, picker.
+    /// title), focus, toast, libs, tabs, reduce_motion, sort:<library>, shows, count:<library>,
+    /// progress:<title>, next:<title>, filter, user, provisional, status, settings, scroll (home),
+    /// rowscroll:<row key>, opened.
     fn query(&self, key: &str) -> Option<String> {
         let st = &self.st;
         let title = |k: &tana_core::library::ShowKey| st.show(k).map(|s| s.title.clone()).unwrap_or_else(|| format!("{k:?}"));
@@ -251,15 +250,12 @@ impl Tana {
             }
             "filter" => st.filter.text().to_string(),
             "user" => st.settings.anilist_user.clone(),
-            "players" => st.players.len().to_string(),
-            "engine" => if st.link.started() { "on" } else { "off" }.into(),
             "provisional" => st.shelf.provisional.to_string(),
             "status" => format!("{:?}", st.status),
             "settings" => format!("{:?}", st.settings),
             "scroll" => format!("{:.0}", st.home.scroll.offset),
             "rowscroll" => format!("{:.0}", arg.parse().ok().and_then(|k: u32| st.home.rows.get(&k)).map_or(0.0, |s| s.offset)),
             "opened" => st.opened.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(","),
-            "picker" => format!("busy={:?} manual={:?}", st.picker.busy, st.picker.manual),
             _ => return None,
         })
     }

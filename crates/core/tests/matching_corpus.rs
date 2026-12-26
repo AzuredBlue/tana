@@ -5,13 +5,13 @@
 //! The candidates mimic AniList's habits: romaji, English and native titles, synonyms, sequels with
 //! no season marker, and a release year. Nothing here touches the network.
 
-use std::path::PathBuf;
-
 use tana_core::library::{folder_name_keys, link_key, match_locally};
 use tana_core::matcher::{CONFIDENT, score_media};
-use tana_core::model::{Cache, ListEntry, ListStatus, Media, UserData};
-use tana_core::parse::parse_file_name;
-use tana_core::scan::{FolderScan, VideoFile};
+use tana_core::model::{Cache, ListStatus, Media, UserData};
+use tana_core::scan::FolderScan;
+
+mod common;
+use common::folder;
 
 fn media(id: i32, romaji: &str, english: Option<&str>, native: Option<&str>, year: i32, episodes: u32) -> Media {
     Media {
@@ -37,30 +37,8 @@ fn with_synonyms(mut m: Media, synonyms: &[&str]) -> Media {
     m
 }
 
-fn video(dir: &str, name: &str) -> VideoFile {
-    VideoFile {
-        path: PathBuf::from("/lib").join(dir).join(name),
-        file_name: name.into(),
-        size: 1,
-        modified: 1,
-        parsed: parse_file_name(name),
-        in_subfolder: false,
-    }
-}
-
-fn folder(name: &str, files: &[&str]) -> FolderScan {
-    let mut files: Vec<std::sync::Arc<VideoFile>> = files.iter().map(|n| video(name, n).into()).collect();
-    files.sort_by_key(|f| (f.parsed.episode, f.parsed.version));
-    FolderScan { path: PathBuf::from("/lib").join(name), name: name.into(), files, modified: 1, category: String::new() }
-}
-
 fn cache(list: &[Media]) -> Cache {
-    let mut cache = Cache::default();
-    for m in list {
-        cache.media.insert(m.id, m.clone().into());
-        cache.list.push(ListEntry { media_id: m.id, status: ListStatus::Planning, progress: 0, updated_at: 0 });
-    }
-    cache
+    common::cache_of(list, ListStatus::Planning)
 }
 
 /// The media id the folder links to when it is matched against `list`.
@@ -283,7 +261,7 @@ fn shelf_of(scan: &FolderScan, entry: &Media) -> (Vec<(u32, usize)>, usize, i32)
     let cache = cache(std::slice::from_ref(entry));
     let mut user = UserData::default();
     match_locally(std::slice::from_ref(scan), &cache, &mut user);
-    let shelf = tana_core::library::build_shelf(std::slice::from_ref(scan), &cache, &user, 1);
+    let shelf = tana_core::library::build_shelf(std::slice::from_ref(scan), &cache, &user);
     let show = &shelf.shows[0];
     let numbers = show.episodes.iter().filter(|e| !e.files.is_empty()).map(|e| (e.number, e.files.len())).collect();
     (numbers, show.extras.len(), show.offset)
@@ -446,7 +424,7 @@ fn absolute_numbers_keep_the_next_file_after_an_offline_rescan() {
         if files.len() == 3 {
             set_progress(&mut user, &ShowKey::Media(602), 1, 100);
         }
-        let shelf = build_shelf(&scans, &cache, &user, 101);
+        let shelf = build_shelf(&scans, &cache, &user);
         remember_seen_episodes(&shelf, &mut user);
         let show = shelf.shows.iter().find(|s| s.key == ShowKey::Media(602)).unwrap();
         assert_eq!((show.progress, show.offset, show.next_episode), (1, -12, Some(3)));
@@ -468,12 +446,12 @@ fn uneven_seasons_use_the_complete_list_before_guessing_a_multiple() {
     let mut user = UserData::default();
     match_locally(&scans, &list, &mut user);
     let resolve = |scans: &[FolderScan], list: &Cache, user: &UserData| {
-        let shelf = build_shelf(scans, list, user, 101);
+        let shelf = build_shelf(scans, list, user);
         let show = shelf.shows.iter().find(|s| s.key == ShowKey::Media(903)).unwrap();
         (show.offset, show.next_episode)
     };
     assert_eq!(resolve(&scans, &list, &user), (-39, Some(1)));
-    remember_seen_episodes(&build_shelf(&scans, &list, &user, 101), &mut user);
+    remember_seen_episodes(&build_shelf(&scans, &list, &user), &mut user);
     let tail = [folder("Cloud Atlas Season 3", &["Cloud Atlas - 45.mkv"])];
     assert_eq!(resolve(&tail, &list, &user), (-39, Some(6)));
     let key = link_key(&tail[0].path);

@@ -6,13 +6,14 @@ use std::path::Path;
 use tana_core::library::Shelf;
 use tana_core::model::{ListStatus, Settings};
 
+use crate::screens::card::is_movie;
+
 const MAX_PER_ROW: usize = 20;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Library {
     pub name: String,
     pub count: usize,
-    pub movies: bool,
     /// Kept off the tab bar and the home rows (app settings).
     pub hidden: bool,
 }
@@ -56,7 +57,7 @@ pub fn libraries(shelf: &Shelf, settings: &Settings) -> (Vec<Library>, Vec<Optio
         let l = &mut libs[li];
         l.1 = l.1.min(root.unwrap_or(usize::MAX));
         l.2 += 1;
-        if show.media.as_ref().is_some_and(|m| m.format.as_deref() == Some("MOVIE")) {
+        if is_movie(show) {
             l.3 += 1;
         }
         assign[si] = Some(li);
@@ -76,8 +77,8 @@ pub fn libraries(shelf: &Shelf, settings: &Settings) -> (Vec<Library>, Vec<Optio
         .enumerate()
         .map(|(pos, &i)| {
             new_index[i] = pos;
-            let (n, _, count, movies) = &libs[i];
-            Library { name: n.clone(), count: *count, movies: is_movie_name(n) || (*count > 0 && count == movies), hidden: hidden(n) }
+            let (n, _, count, _) = &libs[i];
+            Library { name: n.clone(), count: *count, hidden: hidden(n) }
         })
         .collect();
     for a in assign.iter_mut().flatten() {
@@ -201,39 +202,18 @@ pub fn home_rows(shelf: &Shelf, libs: &[Library], assign: &[Option<usize>]) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tana_core::library::{ProgressSource, Show, ShowKey};
+    use crate::state::tests::blank_show;
+    use tana_core::library::{Show, ShowKey};
     use tana_core::model::Media;
-    use tana_core::scan::FolderScan;
 
     fn show(root: &str, category: &str, name: &str, movie: bool) -> Show {
+        let path = format!("{root}/{category}/{name}");
         Show {
-            key: ShowKey::Folder(format!("{root}/{category}/{name}").into()),
             title: name.into(),
             media: movie.then(|| Media { format: Some("MOVIE".into()), ..Default::default() }.into()),
-            folder: Some(FolderScan {
-                path: format!("{root}/{category}/{name}").into(),
-                name: name.into(),
-                files: Vec::new(),
-                modified: 0,
-                category: category.into(),
-            }),
-            list_status: None,
-            episodes: Vec::new(),
-            extras: Vec::new(),
-            offset: 0,
-            offset_manual: false,
-            progress: 0,
-            progress_source: ProgressSource::None,
             next_episode: Some(1),
             unwatched_downloaded: 1,
-            total_episodes: None,
-            last_file_at: 0,
-            last_watched_at: 0,
-            poster: None,
-            banner: None,
-            category: category.into(),
-            more_folders: Vec::new(),
-            shares_folder: false,
+            ..blank_show(ShowKey::Folder(path.clone().into()), &path, category)
         }
     }
 
@@ -255,7 +235,6 @@ mod tests {
         assert_eq!(names, ["Anime (a)", "Seasonal", "Anime (b)", "movies"]);
         assert_eq!(libs[3].count, 2);
         assert_eq!(assign, [Some(3), Some(1), Some(3), Some(0), Some(2)]);
-        assert!(libs[3].movies && !libs[0].movies);
         let rows = home_rows(&shelf, &libs, &assign);
         assert_eq!(rows[0].title, "Ready to start");
         assert_eq!(rows.len(), 1 + 4);

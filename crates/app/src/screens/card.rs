@@ -1,10 +1,12 @@
 //! The poster card, the grid and the card menu.
 
+use std::sync::Arc;
+
 use tana_core::engine::Command;
 use tana_core::library::{Shelf, Show};
 use crate::clock::now;
 use tana_kit::ui::id;
-use tana_kit::{Align, Button, ButtonSize, ButtonVariant, Color, Cursor, Grid, Icon, Key, MenuItem, MenuResult, Motion, Rect, Source, TextStyle, Ui, Weight};
+use tana_kit::{Align, Button, ButtonSize, ButtonVariant, Color, Cursor, Grid, Icon, Image, ImageCache, Key, MenuItem, MenuResult, Motion, Rect, Source, TextStyle, Ui, Weight};
 
 use crate::action::Action;
 use crate::state::{AppState, CardMenu, Route, Sheet};
@@ -136,12 +138,6 @@ pub fn title_tint(show: &Show) -> Color {
     NO_TINT
 }
 
-/// The colour a show's own accents are generated from, `0xRRGGBB`: read from its images, else
-/// AniList's cover colour.
-pub fn show_seed(show: &Show) -> Option<u32> {
-    show.accent_seed().map(rgb_u32)
-}
-
 /// No colour of the show's own: transparent, drawn as the scheme's `primary`.
 pub const NO_TINT: Color = Color(0);
 
@@ -209,7 +205,6 @@ pub fn card_id(scope: u32, idx: usize) -> tana_kit::widgets::Id {
 /// Where an arrow key sends the focus: `focused` is `(row, column)` in rows of `lens` cards.
 /// Left and right stay in the row, up and down keep the column (or the row's last card).
 pub fn arrow_move(ui: &mut Ui, focused: (usize, usize), lens: &[usize]) -> Option<(usize, usize)> {
-    use tana_kit::Key;
     let (row, col) = focused;
     let mut to = None;
     if ui.key(Key::Right, false, false) && col + 1 < lens[row] {
@@ -224,22 +219,30 @@ pub fn arrow_move(ui: &mut Ui, focused: (usize, usize), lens: &[usize]) -> Optio
     to
 }
 
+/// The show's poster from the cache, asking for its decode when it is not there yet.
+pub fn poster_image(images: &mut Option<ImageCache>, show: &Show, (w, h): (u32, u32)) -> Option<Arc<Image>> {
+    let (k, path, cache) = (poster_key(show)?, show.poster.as_ref()?, images.as_mut()?);
+    if !cache.knows(k) {
+        cache.request(k, Source::Thumbed(path.clone()), w, h);
+    }
+    cache.get(k)
+}
+
+/// A show with no poster has its name at the bottom left of `poster`.
+pub fn poster_name(ui: &mut Ui, poster: Rect, title: &str) {
+    let w = CARD_W - 28.0;
+    let lines = ui.tx.wrap(title, w, 6, &POSTER_NAME.s).len();
+    let top = poster.bottom() - 14.0 - lines as f32 * POSTER_NAME.lh;
+    ui.text_wrapped(Rect::new(poster.x + 14.0, top, w, 0.0), 6, POSTER_NAME.lh, title, &POSTER_NAME.s, on_surface());
+}
+
 /// One card at `(x, y)`; `idx` indexes `shelf.shows`, `scope` tells rows apart for ids.
 pub fn card(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shelf, idx: usize, scope: u32, (x, y): (f32, f32)) {
     let show = &shelf.shows[idx];
     let rect = Rect::new(x, y, CARD_W, CARD_TOTAL_H);
     let poster = Rect::new(x, y, CARD_W, CARD_H);
-    let (pw, ph) = st.poster_px();
-    let image = match (poster_key(show), &show.poster, st.images.as_mut()) {
-        (Some(k), Some(path), Some(cache)) if near(ui, poster, PREFETCH, PREFETCH) => {
-            let image = cache.get(k);
-            if image.is_none() && !cache.knows(k) {
-                cache.request(k, Source::Thumbed(path.clone()), pw, ph);
-            }
-            image
-        }
-        _ => None,
-    };
+    let px = st.poster_px();
+    let image = if near(ui, poster, PREFETCH, PREFETCH) { poster_image(&mut st.images, show, px) } else { None };
     if !ui.visible(rect) {
         return;
     }
@@ -289,19 +292,13 @@ pub fn card(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shelf
         None => {
             ui.p.fill_rounded_rect(poster, POSTER_RADIUS, surface_container_low());
             if show.media.is_none() {
-                let name = &show.title;
-                let lines = ui.tx.wrap(name, CARD_W - 28.0, 6, &POSTER_NAME.s);
-                let top = poster.bottom() - 14.0 - lines.len() as f32 * POSTER_NAME.lh;
-                for (i, line) in lines.iter().enumerate() {
-                    let b = ui.tx.baseline_in(top + i as f32 * POSTER_NAME.lh, POSTER_NAME.lh, &POSTER_NAME.s);
-                    ui.tx.draw(ui.p, line, x + 14.0, b, &POSTER_NAME.s, on_surface());
-                }
+                poster_name(ui, poster, &show.title);
             }
         }
     }
+    let tint = st.tints.get(idx).copied().filter(|c| c.alpha() > 0).unwrap_or_else(primary);
     if !flying {
         if let Some(v) = watch_fraction(show) {
-            let tint = st.tints.get(idx).copied().filter(|c| c.alpha() > 0).unwrap_or_else(primary);
             progress_band(ui, poster, v, caught_up, tint);
         }
         ui.p.stroke_rounded_rect(poster, POSTER_RADIUS, edge());
@@ -345,7 +342,6 @@ pub fn card(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shelf
     let rw = if right.is_empty() { 0.0 } else { ui.text(line, &right, &CARD_META.s, meta_c, Align::Right) + 8.0 };
     meta_line(ui, Rect::new(line.x, line.y, line.w - rw, line.h), &meta_left(show, now()), &CARD_META.s, meta_c, on_surface());
     let rest = if greyed { on_surface_variant() } else { on_surface() };
-    let tint = st.tints.get(idx).copied().filter(|c| c.alpha() > 0).unwrap_or_else(primary);
     ui.text_wrapped(Rect::new(tx, y + CARD_H + 32.0, tw, 0.0), 2, CARD_TITLE.lh, &show.title, &CARD_TITLE.s, rest.lerp(tint, fade));
 }
 
@@ -568,39 +564,24 @@ pub fn menu_overlay(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tana_core::library::{ProgressSource, ShowKey};
+    use crate::state::tests::blank_show;
+    use tana_core::library::ShowKey;
     use tana_core::model::Media;
 
     fn show(cover: Option<&str>) -> Show {
         Show {
-            key: ShowKey::Media(1),
-            title: "T".into(),
             media: Some(Media { id: 1, cover_color: cover.map(String::from), episodes: Some(12), ..Default::default() }.into()),
-            folder: None,
-            list_status: None,
-            episodes: Vec::new(),
-            extras: Vec::new(),
-            offset: 0,
-            offset_manual: false,
             progress: 5,
-            progress_source: ProgressSource::Local,
             next_episode: Some(6),
             unwatched_downloaded: 2,
             total_episodes: Some(12),
-            last_file_at: 0,
-            last_watched_at: 0,
-            poster: None,
-            banner: None,
-            category: String::new(),
-            more_folders: Vec::new(),
-            shares_folder: false,
+            ..blank_show(ShowKey::Media(1), "/x", "")
         }
     }
 
     #[test]
     fn captions() {
         let mut s = show(None);
-        s.folder = Some(tana_core::scan::FolderScan { path: "/x".into(), name: "x".into(), files: vec![], modified: 0, category: String::new() });
         assert_eq!(meta_left(&s, 0), "Ep 6 next, 2 ready");
         assert_eq!(&meta_left(&s, 0)[..episode_prefix(&meta_left(&s, 0))], "Ep 6");
         assert_eq!(episode_prefix("Up to date"), 0);

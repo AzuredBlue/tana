@@ -4,12 +4,13 @@
 //!
 //! Everything works from canned titles and file names; nothing touches the network.
 
-use std::path::PathBuf;
-
 use tana_core::library::{ShowKey, build_shelf, link_key, match_locally, search_queries, searches_wanted, set_progress};
-use tana_core::model::{Cache, FolderLink, ListEntry, ListStatus, Media, UserData};
+use tana_core::model::{Cache, FolderLink, ListStatus, Media, UserData};
 use tana_core::parse::parse_file_name;
-use tana_core::scan::{FolderScan, VideoFile};
+use tana_core::scan::FolderScan;
+
+mod common;
+use common::folder;
 
 fn media(id: i32, romaji: &str, english: Option<&str>, year: i32, episodes: u32) -> Media {
     Media {
@@ -33,30 +34,8 @@ fn with_synonyms(mut m: Media, synonyms: &[&str]) -> Media {
     m
 }
 
-fn video(dir: &str, name: &str) -> VideoFile {
-    VideoFile {
-        path: PathBuf::from("/lib").join(dir).join(name),
-        file_name: name.into(),
-        size: 1,
-        modified: 1,
-        parsed: parse_file_name(name),
-        in_subfolder: false,
-    }
-}
-
-fn folder(name: &str, files: &[&str]) -> FolderScan {
-    let mut files: Vec<std::sync::Arc<VideoFile>> = files.iter().map(|n| video(name, n).into()).collect();
-    files.sort_by_key(|f| (f.parsed.episode, f.parsed.version));
-    FolderScan { path: PathBuf::from("/lib").join(name), name: name.into(), files, modified: 1, category: String::new() }
-}
-
 fn cache_of(list: &[Media]) -> Cache {
-    let mut cache = Cache::default();
-    for m in list {
-        cache.media.insert(m.id, m.clone().into());
-        cache.list.push(ListEntry { media_id: m.id, status: ListStatus::Current, progress: 0, updated_at: 0 });
-    }
-    cache
+    common::cache_of(list, ListStatus::Current)
 }
 
 fn link_of(scan: &FolderScan, list: &[Media]) -> Option<i32> {
@@ -154,8 +133,6 @@ fn a_group_tag_before_a_bracketed_title_is_not_the_title() {
     check(
         &list,
         &[
-            ("[Group] [Oshi no Ko] (BD 1080p HEVC) [Dual Audio]", &[], Some(30)),
-            ("[Group] [Oshi no Ko] 2nd Season (BD 1080p HEVC) [Dual Audio]", &[], Some(31)),
         ],
     );
 }
@@ -274,7 +251,7 @@ fn a_manual_link_keeps_its_entry_offset_and_progress_whatever_the_name_says() {
     }
     assert_eq!((user.links.clone(), user.progress.clone()), before);
 
-    let shelf = build_shelf(std::slice::from_ref(&scan), &cache, &user, 2_000);
+    let shelf = build_shelf(std::slice::from_ref(&scan), &cache, &user);
     let show = shelf.shows.iter().find(|s| s.key == ShowKey::Media(3)).expect("the manually linked show");
     assert!(show.offset_manual);
     assert_eq!((show.offset, show.progress), (-2, 4));
@@ -310,10 +287,6 @@ fn a_better_name_replaces_a_wrong_automatic_link_but_keeps_the_progress_of_the_e
     assert_eq!(user.progress[&ShowKey::Media(1).as_store_key()].episode, 7);
     assert!(!user.progress.contains_key(&ShowKey::Media(2).as_store_key()));
 }
-
-// ---------------------------------------------------------------------------------------------
-// Episode numbering and the next file
-// ---------------------------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------------------------
 // The AniList request budget

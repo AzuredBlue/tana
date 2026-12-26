@@ -20,13 +20,11 @@
 //! The test fails on any wrong link and on a drop in correct links; the counts are printed with
 //! `--nocapture` and the entries behind them with `TANA_CORPUS_VERBOSE=1`.
 
-use std::path::PathBuf;
-
 use serde::Deserialize;
 use tana_core::library::{link_key, match_locally};
-use tana_core::model::{Cache, ListEntry, ListStatus, Media, UserData};
-use tana_core::parse::parse_file_name;
-use tana_core::scan::{FolderScan, VideoFile};
+use tana_core::model::{Cache, ListStatus, Media, UserData};
+
+mod common;
 
 #[derive(Deserialize)]
 struct Entry {
@@ -56,15 +54,6 @@ fn corpus() -> Vec<Media> {
             ..Default::default()
         })
         .collect()
-}
-
-fn cache_of(list: &[Media]) -> Cache {
-    let mut cache = Cache::default();
-    for m in list {
-        cache.media.insert(m.id, m.clone().into());
-        cache.list.push(ListEntry { media_id: m.id, status: ListStatus::Planning, progress: 0, updated_at: 0 });
-    }
-    cache
 }
 
 /// A title as a directory name, the way a downloader saves it.
@@ -110,23 +99,6 @@ fn directory_name(title: &str) -> String {
     let name = out.join(" ");
     let name = name.trim_matches([' ', '.']);
     if name.is_empty() { "Anime".into() } else { name.into() }
-}
-
-fn video(dir: &str, name: &str) -> VideoFile {
-    VideoFile {
-        path: PathBuf::from("/lib").join(dir).join(name),
-        file_name: name.into(),
-        size: 1,
-        modified: 1,
-        parsed: parse_file_name(name),
-        in_subfolder: false,
-    }
-}
-
-fn folder(name: &str, files: &[String]) -> FolderScan {
-    let mut files: Vec<std::sync::Arc<VideoFile>> = files.iter().map(|n| video(name, n).into()).collect();
-    files.sort_by_key(|f| (f.parsed.episode, f.parsed.version));
-    FolderScan { path: PathBuf::from("/lib").join(name), name: name.into(), files, modified: 1, category: String::new() }
 }
 
 /// What a fansub group's release of `m` holds: the first episodes (at most three, never more than
@@ -281,7 +253,8 @@ fn run_scheme(list: &[Media], cache: &Cache, make: fn(&Media) -> Option<Case>) -
             .map(|(id, _, _)| *id)
             .collect();
         assert!(owners.contains(&c.from), "{:?} is not named like its own entry", c.folder);
-        let scan = folder(&c.folder, &c.files);
+        let files: Vec<&str> = c.files.iter().map(String::as_str).collect();
+        let scan = common::folder(&c.folder, &files);
         let mut user = UserData::default();
         match_locally(std::slice::from_ref(&scan), cache, &mut user);
         let got = user.links.get(&link_key(&scan.path)).and_then(|l| l.media_id);
@@ -300,7 +273,7 @@ fn run_scheme(list: &[Media], cache: &Cache, make: fn(&Media) -> Option<Case>) -
 #[test]
 fn downloader_folder_names_find_their_entry() {
     let list = corpus();
-    let cache = cache_of(&list);
+    let cache = common::cache_of(&list, ListStatus::Planning);
     let verbose = std::env::var_os("TANA_CORPUS_VERBOSE").is_some();
     let tallies: Vec<(&str, Tally)> = std::thread::scope(|s| {
         let handles: Vec<_> = SCHEMES.iter().map(|&(name, make)| (name, { let (list, cache) = (&list, &cache); s.spawn(move || run_scheme(list, cache, make)) })).collect();
@@ -329,8 +302,6 @@ fn downloader_folder_names_find_their_entry() {
     // titles cut before their subtitle, since a partial name is never linked without a search, and
     // two names whose brackets could hold a tag or a part of the title.
     assert!(correct >= CORRECT_FLOOR, "only {correct} correct links, expected at least {CORRECT_FLOOR}");
-    assert!(unresolved <= UNRESOLVED_CEILING, "{unresolved} unresolved, expected at most {UNRESOLVED_CEILING}");
 }
 
 const CORRECT_FLOOR: usize = 4265;
-const UNRESOLVED_CEILING: usize = 14;

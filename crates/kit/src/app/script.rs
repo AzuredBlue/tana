@@ -11,14 +11,13 @@
 //! ```text
 //! size 1280x800            window size (logical)          scale 1.5       display scale
 //! engine on|off            allow the app to start its engine thread (real scan/link/progress)
-//! move X Y                 click X Y [left|right|back]    dclick X Y
+//! move X Y                 click X Y [left|right|back]
 //! tap NAME [N]             click the middle of the widget `id(NAME, N)` (N defaults to 0)
-//! rtap NAME [N]            the same with the right button
 //! down X Y                press the left button      up X Y      release it (a click if it hardly moved)
 //!                          `move` while pressed drags
 //! wheel LINES              smooth wheel, + scrolls down   wheelpx DY      raw pixel scroll
 //! key NAME [ctrl] [shift] [alt]    Enter Escape Backspace Delete Tab Left Right Up Down Home
-//!                          End PageUp PageDown F1..F12 Space or one character
+//!                          End Menu Space or one character
 //! type TEXT...             one key press per character (rest of the line, verbatim)
 //! wait MS                  advance the virtual clock (16 ms frames), pumping messages
 //! wait_idle                until no redraw/timer/animation/message is pending (3 s real cap;
@@ -28,7 +27,7 @@
 //! expect_diff NAME [X Y W H]   the frame differs from snap NAME (in the region)
 //! expect_same NAME [X Y W H]   the frame equals snap NAME
 //! expect_pixel X Y RRGGBB [TOL]
-//! expect_gt KEY N          app state KEY is a number above N      expect_lt KEY N   below N
+//! expect_gt KEY N          app state KEY is a number above N
 //! wait_for KEY TEXT [MS]   real-time poll until app state KEY contains TEXT (default 5000 ms)
 //! expect KEY TEXT          app state KEY (see App::script_query) contains TEXT
 //! expect_eq KEY TEXT       ... equals TEXT           expect_not KEY TEXT   does not contain
@@ -36,8 +35,7 @@
 //! expect_file PATH TEXT    file contains TEXT        expect_no_file PATH
 //! expect_idle              nothing pending (clock ticks, `Cx::after_tick`, do not count)
 //! mark / expect_frames MAX  at most MAX frames painted since `mark`
-//! expect_resize | expect_no_resize   the last left press landed on a resize edge (or not)
-//! expect_exit              the app asked to exit      print KEY | rss | expect_rss MAX_MB | echo ...
+//! expect_exit              the app asked to exit
 //! ```
 //! Failures print `FAIL file:line: ...` on stderr and the process exits 1 at the end.
 
@@ -57,24 +55,7 @@ pub(super) fn run<A: App>(mut app: A, opts: WindowOpts, path: String) {
     VIRTUAL_NS.store(0, std::sync::atomic::Ordering::Relaxed);
     let queue = Arc::new(Mutex::new(Vec::new()));
     let size = (opts.size.0 as f32, opts.size.1 as f32);
-    let mut cx = Cx {
-        window: None,
-        proxy: Proxy { inner: ProxyInner::Queue(queue.clone()) },
-        text: Text::new(1.0),
-        scale: 1.0,
-        size,
-        redraw: true,
-        stop_wheel: false,
-        cursor: Cursor::Default,
-        mods: Mods::default(),
-        mouse: (-1.0, -1.0),
-        exit: false,
-        timer: None,
-        script: true,
-        vtimers: Vec::new(),
-        vticks: Vec::new(),
-        engine_on: false,
-    };
+    let mut cx = Cx::new(None, Proxy { inner: ProxyInner::Queue(queue.clone()) }, 1.0, size, true);
     app.init(&mut cx);
     let mut s = Script {
         app,
@@ -87,7 +68,6 @@ pub(super) fn run<A: App>(mut app: A, opts: WindowOpts, path: String) {
         last_click: None,
         press: None,
         edge: None,
-        edge_press: false,
         pass: 0,
         fail: 0,
         frames: 0,
@@ -148,7 +128,6 @@ struct Script<A: App> {
     /// Where `down` pressed the left button, until `up`.
     press: Option<(f32, f32)>,
     edge: Option<ResizeDirection>,
-    edge_press: bool,
     pass: u32,
     fail: u32,
     frames: u64,
@@ -174,13 +153,8 @@ fn parse_key(name: &str, shift: bool) -> Option<(Key, Option<String>)> {
         "down" => Some(Key::Down),
         "home" => Some(Key::Home),
         "end" => Some(Key::End),
-        "pageup" => Some(Key::PageUp),
-        "pagedown" => Some(Key::PageDown),
         "menu" => Some(Key::Menu),
         "space" => return Some((Key::Char(' '), Some(" ".into()))),
-        n if n.len() >= 2 && n.starts_with('f') && n[1..].parse::<u8>().is_ok_and(|v| (1..=12).contains(&v)) => {
-            Some(Key::F(n[1..].parse().unwrap()))
-        }
         _ => None,
     };
     if let Some(k) = named {
@@ -229,11 +203,7 @@ impl<A: App> Script<A> {
         let evs: Vec<UserEvent<A::Msg>> = std::mem::take(&mut *self.queue.lock().unwrap());
         let any = !evs.is_empty();
         for e in evs {
-            self.dispatch(match e {
-                UserEvent::Msg(m) => Event::User(m),
-                UserEvent::Timer(t) => Event::Timer(t),
-                UserEvent::Wake => Event::Wake,
-            });
+            self.dispatch(e.into());
         }
         any
     }
@@ -278,11 +248,9 @@ impl<A: App> Script<A> {
         let mut p = Painter::new(&mut self.buf, pw, ph, self.cx.scale);
         self.app.paint(&mut self.cx, &mut p);
         self.wheel.finish_frame(&mut self.cx);
+        self.frames += 1;
         if let Some(start) = start {
-            self.frames += 1;
             trace_frame(self.frames, Duration::ZERO, start.elapsed(), Duration::ZERO, 0, (pw, ph));
-        } else {
-            self.frames += 1;
         }
         true
     }
@@ -366,7 +334,7 @@ impl<A: App> Script<A> {
     fn mouse_move(&mut self, x: f32, y: f32) {
         self.cx.mouse = (x, y);
         let (w, h) = self.cx.size;
-        let b = if self.opts.decorations { 0.0 } else { self.opts.resize_border };
+        let b = self.opts.resize_border;
         let edge = if b > 0.0 { edge_at(x, y, w, h, b) } else { None };
         let was = self.edge.is_some();
         self.edge = edge;
@@ -382,11 +350,8 @@ impl<A: App> Script<A> {
 
     fn click(&mut self, x: f32, y: f32, button: MouseButton) {
         self.mouse_move(x, y);
-        if button == MouseButton::Left {
-            self.edge_press = self.edge.is_some();
-            if self.edge_press {
-                return; // the real runner starts a window resize here
-            }
+        if button == MouseButton::Left && self.edge.is_some() {
+            return; // the real runner starts a window resize here
         }
         let now = clock();
         let count = match self.last_click {
@@ -409,10 +374,8 @@ impl<A: App> Script<A> {
 
     fn key(&mut self, key: Key, text: Option<String>, mods: Mods) {
         self.cx.mods = mods;
-        let ke = KeyEvent { key, text, mods, repeat: false };
-        self.dispatch(Event::KeyDown(ke.clone()));
+        self.dispatch(Event::KeyDown(KeyEvent { key, text, mods }));
         self.settle(2);
-        self.dispatch(Event::KeyUp(ke));
         self.cx.mods = Mods::default();
         self.settle(1);
     }
@@ -466,7 +429,7 @@ impl<A: App> Script<A> {
             "size" => match rest.split_once('x').and_then(|(w, h)| Some((w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?))) {
                 Some(sz) => {
                     self.cx.size = sz;
-                    self.dispatch(Event::Resized { w: sz.0, h: sz.1 });
+                    self.dispatch(Event::Resized);
                     self.cx.redraw = true;
                     self.settle(3);
                 }
@@ -491,7 +454,7 @@ impl<A: App> Script<A> {
                 (Some(x), Some(y)) => self.mouse_move(x, y),
                 _ => self.fail(cmd, "usage: move X Y".into()),
             },
-            "click" | "dclick" => match (num(0), num(1)) {
+            "click" => match (num(0), num(1)) {
                 (Some(x), Some(y)) => {
                     let b = match args.get(2).copied() {
                         None | Some("left") => MouseButton::Left,
@@ -504,13 +467,10 @@ impl<A: App> Script<A> {
                         }
                     };
                     self.click(x, y, b);
-                    if cmd == "dclick" {
-                        self.click(x, y, b);
-                    }
                 }
                 _ => self.fail(cmd, "usage: click X Y [left|right|back]".into()),
             },
-            "tap" | "rtap" => {
+            "tap" => {
                 let n = match args.get(1) {
                     Some(a) => a.parse::<u32>().ok(),
                     None => Some(0),
@@ -521,10 +481,7 @@ impl<A: App> Script<A> {
                 };
                 self.settle(3);
                 match self.app.script_hit(crate::ui::id(name, n)) {
-                    Some(r) => {
-                        let button = if cmd == "tap" { MouseButton::Left } else { MouseButton::Right };
-                        self.click(r.x + r.w / 2.0, r.y + r.h / 2.0, button);
-                    }
+                    Some(r) => self.click(r.x + r.w / 2.0, r.y + r.h / 2.0, MouseButton::Left),
                     None => self.fail(cmd, format!("no widget {name} {n} in the frame")),
                 }
             }
@@ -677,12 +634,10 @@ impl<A: App> Script<A> {
                 };
                 self.check(cmd, good, || format!("{key} is {got:?}, wanted {}{needle:?}", if cmd == "expect_eq" { "exactly " } else if cmd == "expect_not" { "not containing " } else { "containing " }));
             }
-            "expect_gt" | "expect_lt" => match (args.first(), num(1)) {
+            "expect_gt" => match (args.first(), num(1)) {
                 (Some(key), Some(n)) => {
                     let got = self.query(key);
-                    let v = got.trim().parse::<f32>();
-                    let good = v.as_ref().is_ok_and(|v| if cmd == "expect_gt" { *v > n } else { *v < n });
-                    self.check(cmd, good, || format!("{key} is {got:?}, wanted {}{n}", if cmd == "expect_gt" { "> " } else { "< " }));
+                    self.check(cmd, got.trim().parse::<f32>().is_ok_and(|v| v > n), || format!("{key} is {got:?}, wanted > {n}"));
                 }
                 _ => self.fail(cmd, "usage: expect_gt KEY NUMBER".into()),
             },
@@ -750,33 +705,11 @@ impl<A: App> Script<A> {
                 let n = self.frames - self.mark;
                 self.check(cmd, n <= max, || format!("{n} frames since mark, at most {max}"));
             }
-            "expect_resize" | "expect_no_resize" => {
-                let want = cmd == "expect_resize";
-                let got = self.edge_press;
-                self.check(cmd, got == want, || format!("last left press edge={got}"));
-            }
             "expect_exit" => {
                 self.settle(3);
                 let e = self.cx.exit;
                 self.check(cmd, e, || "the app did not ask to exit".into());
             }
-            "print" => {
-                let k = args.first().copied().unwrap_or("route");
-                let v = self.query(k);
-                println!("{k} = {v}");
-            }
-            "rss" | "expect_rss" => {
-                let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-                let field = |name: &str| status.lines().find(|l| l.starts_with(name)).and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok()).unwrap_or(0);
-                let kb = field("VmRSS:");
-                if cmd == "rss" {
-                    println!("rss = {:.1} MB (peak {:.1} MB)", kb as f64 / 1024.0, field("VmHWM:") as f64 / 1024.0);
-                } else {
-                    let max = num(0).unwrap_or(0.0) as f64;
-                    self.check(cmd, (kb as f64 / 1024.0) <= max, || format!("rss {:.1} MB above {max}", kb as f64 / 1024.0));
-                }
-            }
-            "echo" => println!("{rest}"),
             other => self.fail(other, "unknown command".into()),
         }
     }

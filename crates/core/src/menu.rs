@@ -82,9 +82,9 @@ fn stamp_path() -> std::path::PathBuf {
 
 /// Writes `tana.desktop` into `user` (an `applications` folder) for the program at `exe`, unless
 /// a `system` folder already has one (a package) or the user's file is not ours. An entry of ours
-/// only gets its `Exec=` line updated (and the old generic `Icon=` replaced), so the user's own
-/// edits stay. Once `stamp` exists, a missing entry is not made again. Returns whether the user
-/// folder holds an entry of ours afterwards.
+/// only gets its `Exec=` line updated, so the user's own edits stay. Once `stamp` exists,
+/// a missing entry is not made again. Returns whether the user folder holds an entry of ours
+/// afterwards.
 #[cfg(not(windows))]
 fn write_entry(
     user: &std::path::Path,
@@ -136,14 +136,8 @@ fn write_entry(
         }
         Err(e) => return Err(e),
     };
-    std::fs::create_dir_all(user)?;
-    let tmp = user.join(format!("{file}.tmp"));
-    std::fs::write(&tmp, text)?;
-    crate::store::replace_file(&tmp, &path)?;
-    if let Some(dir) = stamp.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(stamp, b"")?;
+    crate::store::write_atomic(&path, text.as_bytes())?;
+    crate::store::write_atomic(stamp, b"")?;
     Ok(true)
 }
 

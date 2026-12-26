@@ -46,10 +46,10 @@ fn main() {
 
     if std::env::var_os("TANA_MEM_BOOT").is_some() {
         let t = Instant::now();
-        let boot = tana_core::engine::load_boot_shelf(&dirs);
+        let boot = tana_core::engine::load_boot(&dirs);
         println!(
             "boot shelf: {} shows in {:.2} ms",
-            boot.as_ref().map_or(0, |s| s.shows.len()),
+            boot.as_ref().map_or(0, |b| b.shelf.shows.len()),
             t.elapsed().as_secs_f64() * 1000.0
         );
         report("after boot shelf");

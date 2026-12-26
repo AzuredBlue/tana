@@ -99,11 +99,8 @@ pub fn folder_name_keys(folder: &FolderScan) -> Vec<TitleKey> {
     for file in from_files {
         let mut key = title_key(&file.parsed.title);
         // "Title.S02E05": the file says the season even when its title does not.
-        if key.season.is_none()
-            && season.is_none()
-            && let Some(file_season) = file.parsed.season
-        {
-            key = key.with_season(file_season);
+        if key.season.is_none() && season.is_none() {
+            key.season = file.parsed.season.filter(|&s| s >= 1);
         }
         if key.season.is_none() {
             key.season = season;
@@ -414,14 +411,14 @@ pub fn match_by_search(scans: &[FolderScan], cache: &Cache, user: &mut UserData)
             won.insert(key, id);
         }
     }
-    for (key, _) in candidates {
+    for (key, scan) in candidates {
         match won.get(&key) {
             Some(&id) => {
                 let link = user.links.entry(key.clone()).or_default();
                 let same = link.media_id == Some(id);
                 link.set_media(Some(id));
                 link.found = true;
-                if !same && let Some(scan) = scans.iter().find(|s| link_key(&s.path) == key) {
+                if !same {
                     migrate_folder_progress(user, &scan.path, id);
                 }
             }
@@ -818,7 +815,6 @@ pub struct Episode {
     pub number: u32,
     /// Best first: highest version, then newest. Empty for an aired episode not downloaded.
     pub files: Vec<Arc<VideoFile>>,
-    pub aired: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -849,8 +845,7 @@ pub struct Show {
     pub total_episodes: Option<u32>,
     pub last_file_at: i64,
     /// When the user last moved on in this show, epoch seconds: the newer of AniList's list entry
-    /// and tana's own progress (0 when neither exists). goanime sorted its list by this, so the
-    /// show being watched sat on top.
+    /// and tana's own progress (0 when neither exists).
     pub last_watched_at: i64,
     /// `<posters_dir>/<id>.jpg` when downloaded. Filled by the engine.
     pub poster: Option<PathBuf>,
@@ -866,11 +861,6 @@ impl Show {
     /// else AniList's `cover_color`, else `None` (use the app seed).
     pub fn accent_seed(&self) -> Option<[u8; 3]> {
         self.media.as_ref()?.accent_seed()
-    }
-
-    /// RGB tint for the banner fade, from the extracted colours; `None` until they are read.
-    pub fn tint_seed(&self) -> Option<[u8; 3]> {
-        self.media.as_ref()?.tint_seed()
     }
 
     /// The show as saved for the boot shelf: what a card draws, without the file lists and the
@@ -926,8 +916,8 @@ impl Show {
         self.folder.is_none() && self.list_status.is_some_and(ListStatus::is_watching)
     }
 
-    /// Something is left to watch, like goanime's `!CaughtUp()`: an aired episode past the
-    /// progress (whether downloaded or not), or a downloaded one when AniList's count is unknown.
+    /// Something is left to watch: an aired episode past the progress (whether downloaded or
+    /// not), or a downloaded one when AniList's count is unknown.
     pub fn is_behind(&self) -> bool {
         let aired = self.media.as_deref().and_then(Media::aired_episodes);
         aired.is_some_and(|aired| self.progress < aired) || self.next_episode.is_some()
@@ -954,11 +944,10 @@ pub struct Shelf {
     /// Library folders that are not there (an unmounted drive): their shows are missing from the
     /// shelf, and the engine looks again when the window regains focus. Filled by the engine.
     pub missing_dirs: Vec<PathBuf>,
-    pub built_at: i64,
     /// What building it showed about the numbers of each folder's files, for
     /// `remember_seen_episodes`. The engine drops it after that.
     pub learned: Vec<Learned>,
-    /// Loaded from the boot file (`engine::load_boot_shelf`), not built from a scan yet: cards
+    /// Loaded from the boot file (`engine::load_boot`), not built from a scan yet: cards
     /// are complete, but `episodes`, `extras`, `folder.files` and the long texts are empty, so
     /// do not offer play or the show page until a snapshot with `provisional == false` arrives.
     pub provisional: bool,
@@ -1224,11 +1213,6 @@ fn guessed_offset(
     }
 }
 
-/// The progress, or `None` when neither the user nor the list has any for the show.
-fn known_progress(progress: u32, source: ProgressSource) -> Option<u32> {
-    (source != ProgressSource::None).then_some(progress)
-}
-
 /// Stores what building the shelf from `user` showed about the episode numbers of each folder in
 /// its link, so later scans keep the evidence after files are deleted or renamed. Returns whether
 /// anything changed (nothing to save otherwise).
@@ -1445,7 +1429,7 @@ fn parts_of<'a>(scan: &'a FolderScan, link: Option<&'a FolderLink>, cache: &'a C
 /// One show per linked media (every folder linked to it merged, one part of a folder that holds
 /// several entries), one per folder with no media, and one per Watching list entry with no folder
 /// (greyed).
-pub fn build_shelf(scans: &[FolderScan], cache: &Cache, user: &UserData, now: i64) -> Shelf {
+pub fn build_shelf(scans: &[FolderScan], cache: &Cache, user: &UserData) -> Shelf {
     let entries: HashMap<i32, &ListEntry> = cache.list.iter().map(|e| (e.media_id, e)).collect();
     let lang = user.settings.title_language;
 
@@ -1503,7 +1487,7 @@ pub fn build_shelf(scans: &[FolderScan], cache: &Cache, user: &UserData, now: i6
         }
     }
 
-    Shelf { shows, unlinked_folders, missing_dirs: Vec::new(), built_at: now, learned, provisional: false }
+    Shelf { shows, unlinked_folders, missing_dirs: Vec::new(), learned, provisional: false }
 }
 
 fn make_show(
@@ -1517,7 +1501,8 @@ fn make_show(
     let shared = media;
     let media = media.map(Arc::as_ref);
     let (progress, progress_source) = merge_progress(&key, entry, user);
-    let known = known_progress(progress, progress_source);
+    // `None` when neither the user nor the list has any progress for the show.
+    let known = (progress_source != ProgressSource::None).then_some(progress);
     // Each folder has its own offsets: arcs of one series may count on from each other or restart.
     let earlier = OnceCell::new();
     let earlier = || earlier.get_or_init(|| media.map_or_else(Vec::new, |m| earlier_entries(m, cache))).as_slice();
@@ -1580,7 +1565,7 @@ fn make_show(
                     .then(b.modified.cmp(&a.modified))
                     .then_with(|| a.file_name.cmp(&b.file_name))
             });
-            Episode { number, files, aired: true }
+            Episode { number, files }
         })
         .collect();
 
@@ -1711,19 +1696,16 @@ mod tests {
 
     // ---- folders the list does not explain: cached searches ----
 
-    /// The cache of a user whose list holds one show (id 1), plus what a search answered.
+    /// The cache of a user with this list, plus what searches answered.
     fn searched(list: Vec<Media>, answers: &[(&str, Vec<Media>)]) -> (Cache, UserData) {
-        let mut cache = all_listed(list);
-        cache.list_user = "someone".into();
+        let mut cache = list_cache(list, "someone");
         for (query, found) in answers {
             cache.searches.insert((*query).into(), found.iter().map(|m| m.id).collect());
             for m in found {
                 cache.media.insert(m.id, m.clone().into());
             }
         }
-        let mut user = UserData::default();
-        user.settings.anilist_user = "someone".into();
-        (cache, user)
+        (cache, user_with_list("someone"))
     }
 
     fn shimoneta_files() -> Vec<(&'static str, i64)> {
@@ -1746,7 +1728,7 @@ mod tests {
         match_locally(&[f.clone()], &cache, &mut user);
         match_by_search(&[f.clone()], &cache, &mut user);
         assert_eq!(user.links, before);
-        let shelf = build_shelf(&[f.clone()], &cache, &user, 0);
+        let shelf = build_shelf(&[f.clone()], &cache, &user);
         assert!(shelf.shows[0].media.as_ref().is_some_and(|m| m.id == 10) && shelf.shows[0].list_status.is_none());
     }
 
@@ -2017,10 +1999,10 @@ mod tests {
         let mut user = UserData::default();
         user.links.insert(link_key(&f.path), FolderLink { media_id: Some(2), ..Default::default() });
         let cache = all_listed(vec![m.clone()]);
-        assert_eq!(build_shelf(&[f.clone()], &cache, &user, 0).shows[0].offset, 0);
+        assert_eq!(build_shelf(&[f.clone()], &cache, &user).shows[0].offset, 0);
         m.episodes = Some(12);
         let cache = all_listed(vec![m]);
-        assert_eq!(build_shelf(&[f], &cache, &user, 0).shows[0].offset, 0);
+        assert_eq!(build_shelf(&[f], &cache, &user).shows[0].offset, 0);
     }
 
     #[test]
@@ -2029,14 +2011,13 @@ mod tests {
             let names: Vec<(String, i64)> = numbers
                 .map(|n| (format!("[Group] Show - {n:02} [1080p].mkv"), n as i64))
                 .collect();
-            let refs: Vec<(&str, i64)> = names.iter().map(|(n, at)| (n.as_str(), *at)).collect();
-            let f = folder("Show", &refs);
+            let f = scan_of("Show", &names);
             let mut m = media(7, "Show", None);
             m.episodes = Some(total);
             let cache = all_listed(vec![m]);
             let mut user = UserData::default();
             user.links.insert(link_key(&f.path), FolderLink { media_id: Some(7), ..Default::default() });
-            build_shelf(&[f], &cache, &user, 0).shows.remove(0)
+            build_shelf(&[f], &cache, &user).shows.remove(0)
         };
         let numbers = |show: &Show| -> Vec<u32> {
             show.episodes.iter().filter(|e| !e.files.is_empty()).map(|e| e.number).collect()
@@ -2084,7 +2065,7 @@ mod tests {
     #[test]
     fn show_has_numbered_episodes_extras_and_missing_aired_ones() {
         let (f, cache, user) = simple_show_setup();
-        let shelf = build_shelf(&[f], &cache, &user, 42);
+        let shelf = build_shelf(&[f], &cache, &user);
         assert_eq!(shelf.shows.len(), 1);
         let show = &shelf.shows[0];
         assert_eq!(show.key, ShowKey::Media(2));
@@ -2117,7 +2098,7 @@ mod tests {
     #[test]
     fn a_film_file_with_no_number_is_its_episode_one() {
         let (f, cache, user) = heron_setup("MOVIE");
-        let shelf = build_shelf(&[f], &cache, &user, 1);
+        let shelf = build_shelf(&[f], &cache, &user);
         let show = &shelf.shows[0];
         assert_eq!(show.episodes.len(), 1);
         assert_eq!(show.next_episode, Some(1));
@@ -2135,7 +2116,7 @@ mod tests {
         let cache = cache_with(vec![m], vec![entry(11, ListStatus::Current, 0, 10)]);
         let mut user = UserData::default();
         user.links.insert(link_key(&f.path), FolderLink { media_id: Some(11), ..Default::default() });
-        let show = &build_shelf(&[f], &cache, &user, 1).shows[0];
+        let show = &build_shelf(&[f], &cache, &user).shows[0];
         assert_eq!(show.next_episode, Some(1));
     }
 
@@ -2143,7 +2124,7 @@ mod tests {
     fn an_unnumbered_file_of_a_series_stays_an_extra() {
         let (f, mut cache, user) = heron_setup("TV");
         Arc::make_mut(cache.media.get_mut(&9).unwrap()).episodes = Some(12);
-        let show = &build_shelf(&[f], &cache, &user, 1).shows[0];
+        let show = &build_shelf(&[f], &cache, &user).shows[0];
         assert!(show.episodes.iter().all(|e| e.files.is_empty()));
         assert_eq!(show.extras.len(), 1);
         assert_eq!(show.next_episode, None);
@@ -2162,7 +2143,7 @@ mod tests {
         let cache = cache_with(vec![m_ova], vec![]);
         let mut user = UserData::default();
         user.links.insert(link_key(&ova_series.path), FolderLink { media_id: Some(100), ..Default::default() });
-        let show = &build_shelf(&[ova_series], &cache, &user, 1).shows[0];
+        let show = &build_shelf(&[ova_series], &cache, &user).shows[0];
         assert_eq!(show.episodes.len(), 2);
         assert_eq!(show.next_episode, Some(1));
         assert!(show.extras.is_empty());
@@ -2183,7 +2164,7 @@ mod tests {
         let mut user2 = UserData::default();
         user2.links.insert(link_key(&memory_snow.path), FolderLink { media_id: Some(101), ..Default::default() });
         user2.links.insert(link_key(&happy.path), FolderLink { media_id: Some(102), ..Default::default() });
-        let shelf2 = build_shelf(&[memory_snow, happy], &cache2, &user2, 1);
+        let shelf2 = build_shelf(&[memory_snow, happy], &cache2, &user2);
         for show in &shelf2.shows {
             assert_eq!(show.next_episode, Some(1), "{}", show.title);
             assert_eq!(show.extras.len(), 1, "{}", show.title);
@@ -2192,7 +2173,7 @@ mod tests {
         // 3. Unmatched movie folder with no list entry and no episode number plays its feature.
         let unmatched_movie = folder("Your Name (2016)", &[("Your Name (2016).mkv", 1)]);
         let unmatched_promo_only = folder("Trailer Only", &[("Trailer Only - NCOP1.mkv", 1)]);
-        let shelf3 = build_shelf(&[unmatched_movie, unmatched_promo_only], &Cache::default(), &UserData::default(), 1);
+        let shelf3 = build_shelf(&[unmatched_movie, unmatched_promo_only], &Cache::default(), &UserData::default());
         let movie_show = shelf3.shows.iter().find(|s| s.title == "Your Name (2016)").unwrap();
         assert_eq!(movie_show.next_episode, Some(1));
         assert!(movie_show.extras.is_empty());
@@ -2223,7 +2204,7 @@ mod tests {
         let cache = cache_with(vec![m], vec![]);
         let mut user = UserData::default();
         user.links.insert(link_key(&f.path), FolderLink { media_id: Some(9), ..Default::default() });
-        build_shelf(&[f], &cache, &user, 0).shows[0].total_episodes
+        build_shelf(&[f], &cache, &user).shows[0].total_episodes
     }
 
     const RANMA: [(&str, i64); 2] = [
@@ -2250,7 +2231,7 @@ mod tests {
     fn title_language_is_respected() {
         let (f, cache, mut user) = simple_show_setup();
         user.settings.title_language = crate::model::TitleLanguage::Romaji;
-        let shelf = build_shelf(&[f], &cache, &user, 0);
+        let shelf = build_shelf(&[f], &cache, &user);
         assert_eq!(shelf.shows[0].title, "Ao Ashi Season 2");
     }
 
@@ -2258,7 +2239,7 @@ mod tests {
     fn anilist_progress_wins_when_newer_and_local_when_newer() {
         let (f, cache, mut user) = simple_show_setup();
         // AniList: progress 1 at t=1000. No local progress yet.
-        let show = build_shelf(&[f.clone()], &cache, &user, 0).shows.remove(0);
+        let show = build_shelf(&[f.clone()], &cache, &user).shows.remove(0);
         assert_eq!((show.progress, show.progress_source), (1, ProgressSource::AniList));
         assert_eq!(show.next_episode, Some(2));
         assert_eq!(show.unwatched_downloaded, 2);
@@ -2267,20 +2248,20 @@ mod tests {
 
         // Local progress older than AniList's loses.
         set_progress(&mut user, &ShowKey::Media(2), 3, 500);
-        let show = build_shelf(&[f.clone()], &cache, &user, 0).shows.remove(0);
+        let show = build_shelf(&[f.clone()], &cache, &user).shows.remove(0);
         assert_eq!((show.progress, show.progress_source), (1, ProgressSource::AniList));
         assert_eq!(show.last_watched_at, 1000);
 
         // Newer local wins, even when lower (a reset in tana).
         set_progress(&mut user, &ShowKey::Media(2), 0, 2000);
-        let show = build_shelf(&[f.clone()], &cache, &user, 0).shows.remove(0);
+        let show = build_shelf(&[f.clone()], &cache, &user).shows.remove(0);
         assert_eq!((show.progress, show.progress_source), (0, ProgressSource::Local));
         assert_eq!(show.last_watched_at, 2000);
         assert_eq!(show.next_episode, Some(1));
 
         // Watched everything downloaded; episode 4 is missing: nothing to play next.
         set_progress(&mut user, &ShowKey::Media(2), 3, 3000);
-        let show = build_shelf(&[f], &cache, &user, 0).shows.remove(0);
+        let show = build_shelf(&[f], &cache, &user).shows.remove(0);
         assert_eq!((show.next_episode, show.unwatched_downloaded), (None, 0));
     }
 
@@ -2290,7 +2271,7 @@ mod tests {
         let (mut f, cache, mut user) = simple_show_setup();
         f.files.retain(|v| v.parsed.episode != Some(1));
         set_progress(&mut user, &ShowKey::Media(2), 0, 2000);
-        let show = build_shelf(&[f], &cache, &user, 0).shows.remove(0);
+        let show = build_shelf(&[f], &cache, &user).shows.remove(0);
         assert_eq!(show.next_episode, Some(2));
     }
 
@@ -2310,7 +2291,7 @@ mod tests {
         cache.media.insert(8, media(8, "Planned Show", None).into());
         cache.list.push(entry(8, ListStatus::Planning, 0, 10));
 
-        let shelf = build_shelf(&[f, stray.clone()], &cache, &user, 0);
+        let shelf = build_shelf(&[f, stray.clone()], &cache, &user);
         assert_eq!(shelf.unlinked_folders, vec![stray.path.clone()]);
         let mystery = shelf.shows.iter().find(|s| s.key == ShowKey::Folder(stray.path.clone())).unwrap();
         assert_eq!(mystery.title, "Mystery");
@@ -2480,8 +2461,7 @@ mod tests {
     fn scan_step(user: &mut UserData, pattern: &str, id: i32, total: u32, numbers: &[u32], progress: u32) -> Show {
         let names: Vec<(String, i64)> =
             numbers.iter().map(|n| (pattern.replace("{n}", &format!("{n:02}")), *n as i64)).collect();
-        let refs: Vec<(&str, i64)> = names.iter().map(|(n, m)| (n.as_str(), *m)).collect();
-        let scan = folder("Show", &refs);
+        let scan = scan_of("Show", &names);
         let mut m = media(id, "Show", None);
         m.episodes = Some(total);
         let mut cache = all_listed(vec![m]);
@@ -2492,7 +2472,7 @@ mod tests {
         if progress > 0 {
             set_progress(user, &ShowKey::Media(id), progress, 1);
         }
-        let shelf = build_shelf(std::slice::from_ref(&scan), &cache, user, 0);
+        let shelf = build_shelf(std::slice::from_ref(&scan), &cache, user);
         remember_seen_episodes(&shelf, user);
         shelf.shows.into_iter().next().unwrap()
     }
@@ -2618,7 +2598,7 @@ mod tests {
                 let name = naming.replace("{n}", &format!("{number:02}"));
                 scan.files.push(Arc::new(VideoFile { size: *size, ..file(&name, 1) }));
             }
-            let shelf = build_shelf(&[scan], &self.cache, &self.user, 0);
+            let shelf = build_shelf(&[scan], &self.cache, &self.user);
             remember_seen_episodes(&shelf, &mut self.user);
             shelf.shows.into_iter().find(|s| s.key == ShowKey::Media(self.id)).unwrap()
         }
@@ -2853,13 +2833,12 @@ mod tests {
         // Same files again: nothing new to save.
         let names: Vec<(String, i64)> =
             run.iter().map(|n| (SBR_PATTERN.replace("{n}", &format!("{n:02}")), *n as i64)).collect();
-        let refs: Vec<(&str, i64)> = names.iter().map(|(n, m)| (n.as_str(), *m)).collect();
-        let scan = folder("Show", &refs);
+        let scan = scan_of("Show", &names);
         let mut m = media(1, "Show", None);
         m.episodes = Some(11);
         let mut cache = all_listed(vec![m]);
         cache.list.clear();
-        let shelf = build_shelf(std::slice::from_ref(&scan), &cache, &user, 0);
+        let shelf = build_shelf(std::slice::from_ref(&scan), &cache, &user);
         assert!(!remember_seen_episodes(&shelf, &mut user));
         // Fewer files do not shrink it, more widen it (and are reported).
         scan_step(&mut user, SBR_PATTERN, 1, 11, &[8, 9], 0);
@@ -2867,8 +2846,7 @@ mod tests {
         let wider = [3u32, 4];
         let more: Vec<(String, i64)> =
             wider.iter().map(|n| (SBR_PATTERN.replace("{n}", &format!("{n:02}")), *n as i64)).collect();
-        let refs: Vec<(&str, i64)> = more.iter().map(|(n, m)| (n.as_str(), *m)).collect();
-        let shelf = build_shelf(&[folder("Show", &refs)], &cache, &user, 0);
+        let shelf = build_shelf(&[scan_of("Show", &more)], &cache, &user);
         assert!(remember_seen_episodes(&shelf, &mut user));
         assert_eq!(user.links[&key].namings[0].seen, (3, 12));
         // A manual offset wins, and relinking clears the range.
@@ -2882,15 +2860,14 @@ mod tests {
     fn plain_numbering_with_the_first_files_deleted_keeps_offset_zero() {
         let names: Vec<(String, i64)> =
             (4..=12).map(|n| (format!("[Group] Show - {n:02} [1080p].mkv"), n as i64)).collect();
-        let refs: Vec<(&str, i64)> = names.iter().map(|(n, m)| (n.as_str(), *m)).collect();
-        let f = folder("Show", &refs);
+        let f = scan_of("Show", &names);
         let mut m = media(7, "Show", None);
         m.episodes = Some(12);
         let cache = all_listed(vec![m]);
         let mut user = UserData::default();
         user.links.insert(link_key(&f.path), FolderLink { media_id: Some(7), ..Default::default() });
         set_progress(&mut user, &ShowKey::Media(7), 3, 1);
-        assert_eq!(build_shelf(&[f], &cache, &user, 0).shows[0].offset, 0);
+        assert_eq!(build_shelf(&[f], &cache, &user).shows[0].offset, 0);
     }
 
     #[test]
@@ -2988,7 +2965,7 @@ mod tests {
             cache.list.push(e);
             cache.media.insert(m.id, m.into());
         }
-        build_shelf(&scans, &cache, &user, 0)
+        build_shelf(&scans, &cache, &user)
     }
 
     #[test]
@@ -3014,60 +2991,6 @@ mod tests {
         assert_eq!(seitokai.next_episode, None);
         assert_eq!(seitokai.next_missing(), Some(3));
         assert_eq!(shelf.shows[1].next_missing(), None);
-    }
-
-    /// Prints what the scan and the list-only matcher make of a real library, one line per
-    /// folder, with no network: `TANA_TEST_LIBRARY=<dir> TANA_TEST_CACHE=<cache.json>
-    /// TANA_TEST_USER=<list owner> cargo test -p tana-core -- --ignored --nocapture
-    /// library_dump`. (Not named `real_`, so the `real_` runs do not need these variables.)
-    #[test]
-    #[ignore]
-    fn library_dump() {
-        let var = |name: &str| std::env::var_os(name).unwrap_or_else(|| panic!("set {name}"));
-        let root = PathBuf::from(var("TANA_TEST_LIBRARY"));
-        let cache = crate::store::load_cache_from(Path::new(&var("TANA_TEST_CACHE")));
-        let mut user = user_with_list(var("TANA_TEST_USER").to_str().unwrap());
-        let scans = crate::scan::scan_library(&[root.clone()]);
-        match_locally(&scans, &cache, &mut user);
-        let shelf = build_shelf(&scans, &cache, &user, 0);
-        for show in shelf.shows.iter().filter(|s| s.folder.is_some()) {
-            let folder = show.folder.as_ref().unwrap();
-            let mut rel = folder.path.strip_prefix(&root).unwrap_or(&folder.path).display().to_string();
-            for more in &show.more_folders {
-                rel += &format!(" + {}", more.path.strip_prefix(&root).unwrap_or(&more.path).display());
-            }
-            let id = match &show.key {
-                ShowKey::Media(id) => id.to_string(),
-                ShowKey::Folder(_) => "-".into(),
-            };
-            let have: Vec<u32> =
-                show.episodes.iter().filter(|e| !e.files.is_empty()).map(|e| e.number).collect();
-            println!(
-                "{rel}\t{id}\t{}\toffset {}\tfiles {}\textras {}\teps {:?}..{:?} ({} on disk)\ttotal {:?}",
-                show.title,
-                show.offset,
-                folder.files.len(),
-                show.extras.len(),
-                have.first(),
-                have.last(),
-                have.len(),
-                show.total_episodes,
-            );
-            if id == "-" {
-                // What the folder came closest to, to see why it was not taken.
-                let names = folder_name_keys(folder);
-                let mut near: Vec<(f64, &Media)> = cache
-                    .list
-                    .iter()
-                    .filter_map(|e| cache.media.get(&e.media_id))
-                    .map(|m| (score_media(&names, m), &**m))
-                    .collect();
-                near.sort_by(|a, b| b.0.total_cmp(&a.0));
-                for (score, m) in near.iter().take(3) {
-                    println!("    near {score:.2} {} {} ({:?} eps)", m.id, m.title_romaji, m.episodes);
-                }
-            }
-        }
     }
 
     #[test]
@@ -3130,7 +3053,7 @@ mod tests {
         let mut user = user_with_list("me");
         user.settings.library_dirs = vec![seasonal.clone()];
 
-        let mut scans = crate::scan::scan_library(&user.settings.library_dirs);
+        let mut scans = crate::scan::scan_library(&user.settings.library_dirs, &[]);
         match_locally(&scans, &cache, &mut user);
 
         let missing = missing_watching_media(&scans, &cache, &user);
@@ -3152,7 +3075,7 @@ mod tests {
             }
         }
 
-        let shelf = build_shelf(&scans, &cache, &user, 0);
+        let shelf = build_shelf(&scans, &cache, &user);
         assert!(shelf.unlinked_folders.is_empty());
 
         let found_nichijou = shelf.shows.iter().find(|s| s.key == ShowKey::Media(20)).unwrap();
@@ -3225,7 +3148,7 @@ mod tests {
         assert_eq!(user.progress[&ShowKey::Media(2).as_store_key()], LocalProgress { episode: 4, at: 2000 });
         assert_eq!(user.progress[&ShowKey::Media(10).as_store_key()], LocalProgress { episode: 5, at: 3000 });
 
-        let shelf = build_shelf(&[f1, f2], &cache, &user, 0);
+        let shelf = build_shelf(&[f1, f2], &cache, &user);
         let ao = shelf.shows.iter().find(|s| s.key == ShowKey::Media(2)).unwrap();
         let fr = shelf.shows.iter().find(|s| s.key == ShowKey::Media(10)).unwrap();
         assert_eq!(ao.progress, 4);
@@ -3288,7 +3211,7 @@ mod tests {
         let mut user = user_with_list("me");
         match_locally(&scans, &cache, &mut user);
         assert!(scans.iter().all(|s| linked(&user, s) == Some(17074)));
-        let shelf = build_shelf(&scans, &cache, &user, 0);
+        let shelf = build_shelf(&scans, &cache, &user);
         let shows: Vec<_> = shelf.shows.iter().filter(|s| s.key == ShowKey::Media(17074)).collect();
         assert_eq!(shows.len(), 1);
         let show = shows[0];
@@ -3298,7 +3221,7 @@ mod tests {
         // Progress and the next episode run across the folders.
         assert_eq!(show.next_episode, Some(1));
         set_progress(&mut user, &ShowKey::Media(17074), 5, 10);
-        let show = &build_shelf(&scans, &cache, &user, 0).shows[0];
+        let show = &build_shelf(&scans, &cache, &user).shows[0];
         assert_eq!(show.next_episode, Some(6));
         assert!(show.best_file(6).unwrap().file_name.contains("Second Season - 06 "));
     }
@@ -3343,7 +3266,7 @@ mod tests {
         let link = &user.links[&link_key(&scan.path)];
         assert_eq!((link.media_id, link.also.clone()), (Some(10087), vec![11741]));
         set_progress(&mut user, &ShowKey::Media(10087), 13, 5);
-        let shelf = build_shelf(&[scan], &cache, &user, 0);
+        let shelf = build_shelf(&[scan], &cache, &user);
         let (first, second) = (&shelf.shows[0], &shelf.shows[1]);
         assert_eq!((first.key.clone(), second.key.clone()), (ShowKey::Media(10087), ShowKey::Media(11741)));
         assert!(first.shares_folder && second.shares_folder);
@@ -3372,7 +3295,7 @@ mod tests {
         let mut user = user_with_list("me");
         match_locally(std::slice::from_ref(&long), &cache, &mut user);
         assert!(user.links[&link_key(&long.path)].also.is_empty());
-        let shelf = build_shelf(&[long], &cache, &user, 0);
+        let shelf = build_shelf(&[long], &cache, &user);
         assert_eq!(shelf.shows.len(), 1);
         assert!(!shelf.shows[0].shares_folder);
     }
@@ -3400,7 +3323,7 @@ mod tests {
         match_locally(std::slice::from_ref(&scan), &cache, &mut user);
         let link = &user.links[&link_key(&scan.path)];
         assert_eq!((link.media_id, link.also.is_empty()), (Some(179062), true));
-        let shelf = build_shelf(&[scan], &cache, &user, 0);
+        let shelf = build_shelf(&[scan], &cache, &user);
         assert_eq!((shelf.shows.len(), shelf.shows[0].offset), (1, -12));
     }
 
@@ -3418,7 +3341,7 @@ mod tests {
         let scan = scan_of("[MiniMTBB] Fate Stay Night Heaven's Feel (BD 1080p)", &numbered("[MiniMTBB] Fate Stay Night Heaven's Feel", 1..=3));
         let mut user = user_with_list("me");
         match_locally(std::slice::from_ref(&scan), &cache, &mut user);
-        let shelf = build_shelf(&[scan], &cache, &user, 0);
+        let shelf = build_shelf(&[scan], &cache, &user);
         let keys: Vec<_> = shelf.shows.iter().map(|s| s.key.clone()).collect();
         assert_eq!(keys, [ShowKey::Media(20791), ShowKey::Media(21718), ShowKey::Media(21719)]);
         for (show, n) in shelf.shows.iter().zip(1..) {
@@ -3473,7 +3396,7 @@ mod tests {
         match_locally(&[one.clone(), two.clone()], &cache, &mut user);
         assert_eq!(linked(&user, &one), Some(116674));
         assert_eq!(linked(&user, &two), Some(159322));
-        let shelf = build_shelf(&[one, two], &cache, &user, 0);
+        let shelf = build_shelf(&[one, two], &cache, &user);
         assert_eq!(shelf.shows.iter().find(|s| s.key == ShowKey::Media(159322)).unwrap().offset, -13);
     }
 

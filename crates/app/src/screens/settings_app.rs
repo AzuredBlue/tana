@@ -20,8 +20,7 @@ pub struct State {
 
 /// The trimmed text of the username field when it holds a new, non-empty name.
 fn pending_user(st: &AppState) -> Option<String> {
-    let typed = st.settings_app.user.as_ref()?.text().trim().to_string();
-    (!typed.is_empty() && typed != st.settings.anilist_user).then_some(typed)
+    pending_user_from(st.settings_app.user.as_ref()?, &st.settings)
 }
 
 /// Saves a name typed but not entered (leaving the page must not lose it). The name is required:
@@ -220,15 +219,6 @@ fn appearance_section(ui: &mut Ui, out: &mut Vec<Action>, settings: &Settings, x
     y + ROW_H + ROW_GAP
 }
 
-/// The library names after moving `from` to `to` (the order the tabs show).
-pub fn moved(names: &[String], from: usize, to: usize) -> Vec<String> {
-    let mut v = names.to_vec();
-    if from < v.len() && to < v.len() {
-        v.swap(from, to);
-    }
-    v
-}
-
 /// One row per library: name and count, move up and down, and whether it is shown. Returns the
 /// y below.
 #[allow(clippy::too_many_arguments)]
@@ -245,7 +235,9 @@ fn libraries_section(ui: &mut Ui, st: &AppState, out: &mut Vec<Action>, settings
         let down = ui.icon_button(id("sa-lib-down", i as u32), Rect::new(switch.x - 48.0, y + 16.0, 40.0, 40.0), Icon::ChevronDown, false, i + 1 < names.len());
         for (clicked, to) in [(up.clicked, i.wrapping_sub(1)), (down.clicked, i + 1)] {
             if clicked {
-                save(out, settings, |s| s.library_order = moved(&names, i, to));
+                let mut order = names.clone();
+                order.swap(i, to);
+                save(out, settings, |s| s.library_order = order);
             }
         }
         if ui.switch(id("sa-lib-hide", i as u32), switch, !lib.hidden).clicked {

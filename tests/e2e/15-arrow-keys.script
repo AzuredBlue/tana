@@ -35,5 +35,3 @@ key Tab shift
 snap a
 key Up
 expect_diff a 0 60 1280 700
-key Down
-key Right

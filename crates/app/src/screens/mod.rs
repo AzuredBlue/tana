@@ -174,7 +174,6 @@ fn toasts(ui: &mut Ui, st: &AppState) {
     for t in &st.toasts {
         let tone = match t.kind {
             ToastKind::Info => SnackTone::Normal,
-            ToastKind::Warn => SnackTone::Warn,
             ToastKind::Error => SnackTone::Error,
         };
         let key = id(&t.text, 0x544F_4153);
@@ -188,7 +187,7 @@ fn toasts(ui: &mut Ui, st: &AppState) {
 /// closes it.
 pub fn sheet_frame(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, title: &str) -> Rect {
     let open = st.sheet.is_some();
-    let f = ui.side_sheet_state(0, st.content, 420.0, title, open);
+    let f = ui.side_sheet(0, st.content, 420.0, title, open);
     if f.close {
         out.push(Action::CloseSheet);
     }

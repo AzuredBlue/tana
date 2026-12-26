@@ -1,4 +1,4 @@
-//! The wall clock for texts that count time ("Synced 5 min ago", "Episode 4 airs in 3 h"), and
+//! The wall clock for texts that count time ("Ep 4 airs in 3 h"), and
 //! when the next of them drawn in a frame will read differently.
 //!
 //! Nothing animates while the window is idle, so such a text would go stale. Each frame, the

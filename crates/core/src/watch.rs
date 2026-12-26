@@ -9,10 +9,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
-/// Quiet time before the callback fires, and the longest it waits during a steady stream.
+/// How long after a file appears, goes or is renamed the callback fires. Changes meanwhile are
+/// folded in.
 const DEBOUNCE: Duration = Duration::from_millis(1500);
 
-/// Watches folders recursively and calls `on_change` after changes settle. Dropping it stops
+/// Watches folders recursively and calls `on_change` a moment after a change. Dropping it stops
 /// the watching and the debounce thread.
 pub struct LibraryWatcher {
     // Held for its Drop: dropping the watcher drops the channel sender, which ends the thread.
@@ -21,7 +22,7 @@ pub struct LibraryWatcher {
 
 impl LibraryWatcher {
     /// Watches each root that exists (others are skipped with a warning). `on_change` runs on
-    /// the debounce thread, once after 1.5 s of quiet and at most every 1.5 s during a long copy.
+    /// the debounce thread, at most every 1.5 s.
     pub fn new(roots: &[PathBuf], on_change: impl Fn() + Send + 'static) -> Result<Self> {
         let (tx, rx) = mpsc::channel::<Change>();
         // Set while a content change waits for its callback. A download writes hundreds of times a
@@ -126,8 +127,8 @@ mod tests {
 
     #[test]
     fn fires_after_a_file_appears_and_stops_on_drop() {
-        let dir = std::env::temp_dir().join(format!("tana-watch-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = crate::store::testutil::TempDir::new();
+        let dir = &tmp.0;
         let count = Arc::new(AtomicUsize::new(0));
         let c = count.clone();
         let missing = dir.join("does-not-exist");
@@ -150,6 +151,5 @@ mod tests {
         std::fs::write(dir.join("Show - 02.mkv"), b"x").unwrap();
         std::thread::sleep(Duration::from_millis(2200));
         assert_eq!(count.load(Ordering::SeqCst), after, "fired after drop");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -14,5 +14,5 @@ wait_for status last_synced: Some 8000
 wait_for status error: None 8000
 expect sheet none
 wait 500
-expect_pixel 5 5 0D1017 40
+expect_pixel 5 5 1B1F2E
 shot $SHOTS/home.png

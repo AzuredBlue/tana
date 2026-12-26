@@ -74,15 +74,8 @@ pub enum ListStatus {
 
 impl ListStatus {
     pub fn parse(s: &str) -> Option<Self> {
-        Some(match s {
-            "CURRENT" => Self::Current,
-            "REPEATING" => Self::Repeating,
-            "PLANNING" => Self::Planning,
-            "COMPLETED" => Self::Completed,
-            "PAUSED" => Self::Paused,
-            "DROPPED" => Self::Dropped,
-            _ => return None,
-        })
+        use serde::de::{IntoDeserializer, value::Error};
+        Self::deserialize(IntoDeserializer::<Error>::into_deserializer(s)).ok()
     }
 
     pub fn label(self) -> &'static str {

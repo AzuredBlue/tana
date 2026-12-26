@@ -13,11 +13,11 @@ memmap2 = "0.9.5"
 softbuffer = { version = "0.4.8", default-features = false, features = ["wayland", "wayland-dlopen", "x11", "x11-dlopen"] }
 unicode-segmentation = "1.12"
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland"] }
-zune-core = "0.5.4"
-zune-jpeg = "0.5.15"
+zune-core.workspace = true
+zune-jpeg.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-libc = "0.2.191"
+libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 clipboard-win = "5.4"

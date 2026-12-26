@@ -72,7 +72,6 @@ fn launch_default(file: &Path) -> Result<()> {
 /// when that fails, `xdg-open` runs.
 #[cfg(not(windows))]
 fn launch_default(file: &Path) -> Result<()> {
-    #[cfg(unix)]
     if let Some(entry) = default_handler(file) {
         let launched = build_command(&entry.name, &entry.program, &entry.args, file).and_then(spawn_detached);
         match launched {
@@ -83,42 +82,33 @@ fn launch_default(file: &Path) -> Result<()> {
     open_with_default(file)
 }
 
-/// Opens `file` with whatever the system uses for it: `xdg-open` on Linux, the shell's `open`
-/// verb on Windows. (The UI may use GPUI's `open_with_system` instead.)
+/// Opens `file` with whatever the system uses for it.
 pub fn open_with_default(file: &Path) -> Result<()> {
+    open(file.as_os_str()).context("Could not open the file with the system's default program")
+}
+
+/// Opens a web address in the default browser. Returns once the opener has started.
+pub fn open_url(url: &str) -> Result<()> {
+    open(url.as_ref()).context("Could not open the browser")
+}
+
+/// Opens a file or web address: `xdg-open` on Linux, the shell's handler on Windows.
+fn open(target: &std::ffi::OsStr) -> Result<()> {
     #[cfg(windows)]
     let cmd = {
         // `rundll32 url.dll,FileProtocolHandler <path>` takes the path as one argument with no
         // cmd.exe quoting rules, and opens it with the file's default program.
         let mut cmd = Command::new("rundll32");
-        cmd.arg("url.dll,FileProtocolHandler").arg(file);
+        cmd.arg("url.dll,FileProtocolHandler").arg(target);
         cmd
     };
     #[cfg(not(windows))]
     let cmd = {
-        let mut cmd = Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" });
-        cmd.arg(file);
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg(target);
         cmd
     };
-    spawn_detached(cmd).context("Could not open the file with the system's default program")
-}
-
-/// Opens a web address in the default browser (`xdg-open` on Linux, the shell's URL handler on
-/// Windows). Returns once the opener has started.
-pub fn open_url(url: &str) -> Result<()> {
-    #[cfg(windows)]
-    let cmd = {
-        let mut cmd = Command::new("rundll32");
-        cmd.arg("url.dll,FileProtocolHandler").arg(url);
-        cmd
-    };
-    #[cfg(not(windows))]
-    let cmd = {
-        let mut cmd = Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" });
-        cmd.arg(url);
-        cmd
-    };
-    spawn_detached(cmd).context("Could not open the browser")
+    spawn_detached(cmd)
 }
 
 /// Starts the command with no console or input, independent of tana: it keeps running when
@@ -278,49 +268,24 @@ fn dedupe_players(players: Vec<DetectedPlayer>) -> Vec<DetectedPlayer> {
 fn tokenize_exec(exec: &str) -> Vec<String> {
     let mut words: Vec<String> = Vec::new();
     let mut cur = String::new();
-    let mut started = false;
     let mut quoted = false;
-    let mut chars = exec.chars().peekable();
-    let mut push = |cur: &mut String, started: &mut bool| {
-        if *started {
-            if !cur.is_empty() {
-                words.push(std::mem::take(cur));
-            }
-            *started = false;
-        }
-    };
+    let mut chars = exec.chars();
     while let Some(c) = chars.next() {
         match c {
-            '"' => {
-                quoted = !quoted;
-                started = true;
-            }
-            '\\' if quoted => {
-                if let Some(next) = chars.next() {
-                    cur.push(next);
-                }
-                started = true;
-            }
-            c if c.is_whitespace() && !quoted => push(&mut cur, &mut started),
+            '"' => quoted = !quoted,
+            '\\' if quoted => cur.extend(chars.next()),
+            c if c.is_whitespace() && !quoted => words.push(std::mem::take(&mut cur)),
             '%' => match chars.next() {
-                Some('%') => {
-                    cur.push('%');
-                    started = true;
-                }
-                Some('f' | 'F' | 'u' | 'U') => {
-                    cur.push_str("{file}");
-                    started = true;
-                }
+                Some('%') => cur.push('%'),
+                Some('f' | 'F' | 'u' | 'U') => cur.push_str("{file}"),
                 // Other codes (%i %c %k %d ...) have no value here.
                 _ => {}
             },
-            c => {
-                cur.push(c);
-                started = true;
-            }
+            c => cur.push(c),
         }
     }
-    push(&mut cur, &mut started);
+    words.push(cur);
+    words.retain(|word| !word.is_empty());
     words
 }
 
@@ -343,13 +308,11 @@ pub(crate) fn desktop_dirs() -> Vec<std::path::PathBuf> {
     dirs
 }
 
-/// `xdg-mime query <args>`: its trimmed output, when it succeeds with any.
+/// The id of the .desktop file that opens this MIME type, from `xdg-mime query default`.
 #[cfg(unix)]
-fn xdg_mime(args: &[&str], arg: &std::ffi::OsStr) -> Option<String> {
+fn default_id(mime: &str) -> Option<String> {
     Command::new("xdg-mime")
-        .arg("query")
-        .args(args)
-        .arg(arg)
+        .args(["query", "default", mime])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -398,14 +361,14 @@ fn find_desktop_file(id: &str, dirs: &[std::path::PathBuf]) -> Option<std::path:
 /// What the system opens this video file with, from its default `.desktop` entry.
 #[cfg(unix)]
 fn default_handler(file: &Path) -> Option<DesktopEntry> {
-    let id = xdg_mime(&["default"], mime_from_extension(file)?.as_ref())?;
+    let id = default_id(mime_from_extension(file)?)?;
     let path = find_desktop_file(&id, &desktop_dirs())?;
     parse_desktop_with(&std::fs::read_to_string(path).ok()?, false)
 }
 
 #[cfg(unix)]
 fn detect_platform() -> Vec<DetectedPlayer> {
-    let default_id = xdg_mime(&["default"], "video/x-matroska".as_ref());
+    let default_id = default_id("video/x-matroska");
 
     let mut seen = std::collections::HashSet::new();
     let mut players = Vec::new();
@@ -514,14 +477,11 @@ fn detect_platform() -> Vec<DetectedPlayer> {
     players
 }
 
-#[cfg(not(any(unix, windows)))]
-fn detect_platform() -> Vec<DetectedPlayer> {
-    Vec::new()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::store::testutil::TempDir;
 
     const MPV: &str = "[Desktop Entry]
 Type=Application
@@ -629,9 +589,9 @@ MimeType=video/x-matroska;
     #[cfg(unix)]
     #[test]
     fn user_entry_overrides_system_one_and_default_is_first() {
-        let base = std::env::temp_dir().join(format!("tana-players-test-{}", std::process::id()));
-        let user = base.join("user/applications");
-        let sys = base.join("sys/applications");
+        let tmp = TempDir::new();
+        let user = tmp.0.join("user/applications");
+        let sys = tmp.0.join("sys/applications");
         std::fs::create_dir_all(&user).unwrap();
         std::fs::create_dir_all(&sys).unwrap();
         std::fs::write(user.join("mpv.desktop"), MPV.replace("mpv Media Player", "Mine")).unwrap();
@@ -642,7 +602,6 @@ MimeType=video/x-matroska;
         for d in [&user, &sys] {
             scan_desktop_dir(d, d, &mut seen, &mut players, Some("vlc.desktop"));
         }
-        std::fs::remove_dir_all(&base).unwrap();
         assert_eq!(players.len(), 2);
         assert!(players.iter().any(|p| p.name == "Mine" && !p.is_default));
         assert!(players.iter().any(|p| p.name == "VLC" && p.is_default));
@@ -703,16 +662,15 @@ MimeType=video/x-matroska;
         );
         assert_eq!(mime_from_extension(Path::new("notes.txt")), None);
 
-        let base = std::env::temp_dir().join(format!("tana-default-test-{}", std::process::id()));
-        let apps = base.join("applications");
+        let tmp = TempDir::new();
+        let apps = tmp.0.join("applications");
         std::fs::create_dir_all(apps.join("kde")).unwrap();
         std::fs::write(apps.join("mpv.desktop"), MPV).unwrap();
         std::fs::write(apps.join("kde/haruna.desktop"), MPV).unwrap();
-        let dirs = [base.join("missing"), apps.clone()];
+        let dirs = [tmp.0.join("missing"), apps.clone()];
         assert_eq!(find_desktop_file("mpv.desktop", &dirs), Some(apps.join("mpv.desktop")));
         assert_eq!(find_desktop_file("kde-haruna.desktop", &dirs), Some(apps.join("kde/haruna.desktop")));
         assert_eq!(find_desktop_file("vlc.desktop", &dirs), None);
-        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[cfg(target_os = "linux")]

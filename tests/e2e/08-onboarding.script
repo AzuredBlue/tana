@@ -17,8 +17,7 @@ tap ob-continue
 wait_for route onboarding:1
 wait 800
 shot $SHOTS/onboarding-2.png
-# The username field is not focused by itself (a gap: see 13-onboarding-autofocus), click it.
-tap ob-user
+# The username field has the focus, so the user can type at once.
 expect focus:ob-user true
 type some-user
 shot $SHOTS/onboarding-typed.png

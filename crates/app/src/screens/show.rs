@@ -17,7 +17,7 @@ use tana_kit::{
     Rect, Response, Scroll, Source, Ui, Weight, shape,
 };
 
-use super::card;
+use super::card::{self, is_movie};
 use crate::action::Action;
 use crate::state::{AppState, Route, Sheet, ToastKind};
 use crate::theme::*;
@@ -71,13 +71,7 @@ impl State {
         if let Some(c) = images {
             keys.into_iter().flatten().for_each(|k| c.remove(k));
         }
-        self.key = None;
-        self.poster_rect = None;
-        self.opened_early = false;
-        self.menu = None;
-        self.synopsis_open = false;
-        self.synopsis = None;
-        self.expanded.clear();
+        *self = State::default();
     }
 }
 
@@ -150,10 +144,6 @@ pub fn facts(show: &Show, now: i64) -> Vec<(String, String)> {
     f
 }
 
-fn is_movie(show: &Show) -> bool {
-    show.media.as_ref().is_some_and(|m| m.format.as_deref() == Some("MOVIE"))
-}
-
 /// The other-language title, when it differs from the one shown, and the season it aired in.
 fn subtitle(show: &Show) -> Option<String> {
     let m = show.media.as_ref()?;
@@ -189,12 +179,13 @@ pub enum Primary {
     Play(u32, bool),
     UpToDate(String),
     LinkFolder,
+    /// Nothing to offer until the first scan.
     None,
 }
 
 pub fn primary(show: &Show, now: i64) -> Primary {
     if show.folder.is_none() {
-        return if show.media.is_some() { Primary::LinkFolder } else { Primary::None };
+        return Primary::LinkFolder;
     }
     let movie = is_movie(show);
     if let Some(ep) = show.next_episode {
@@ -243,11 +234,6 @@ pub fn aired_label(show: &Show, n: u32, now: i64) -> Option<String> {
         1 => "Aired yesterday".to_string(),
         d => format!("Aired {d} days ago"),
     })
-}
-
-/// Episodes the list shows: those with files and the aired ones without.
-pub fn listed(show: &Show) -> impl Iterator<Item = &Episode> + Clone {
-    show.episodes.iter().filter(|e| e.aired || !e.files.is_empty())
 }
 
 /// The progress a click on episode `n`'s checkbox sets: marking `n` marks all up to `n`,
@@ -326,14 +312,8 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     if st.show.key.as_ref() != Some(&key) {
         st.show.leave(st.images.as_mut());
         st.show.key = Some(key.clone());
-        st.show.scroll = Scroll::default();
         st.show.opened_early = shelf.provisional;
-        if let Some(mid) = media_id
-            && show.banner.is_none()
-            && !st.banners.contains_key(&mid)
-        {
-            out.push(Action::Engine(Command::WantBanner { media_id: mid }));
-        }
+        card::want_banner(st, out, show);
     }
 
     // images: the poster is the card's; the banner is decoded at the next width step (and the
@@ -344,8 +324,8 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     let has_banner = banner_path.is_some() || show.media.as_ref().is_some_and(|m| m.banner_url.is_some());
     let step = (view.w / 160.0).ceil() * 160.0;
     let size = ((step * scale).round() as u32, (banner_height(step) * scale).round() as u32);
-    let poster_src = card::poster_key(show).zip(show.poster.as_ref());
-    let (mut banner, mut poster) = (None, None);
+    let poster = card::poster_image(&mut st.images, show, (pw, ph));
+    let mut banner = None;
     if let Some(cache) = st.images.as_mut() {
         if let (Some(mid), Some(path)) = (media_id, banner_path) {
             let k = BANNER_KEY | u64::from(size.0) << 44 | mid as u64;
@@ -367,12 +347,6 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
                     cache.request(k, Source::Thumbed(path.clone()), size.0, size.1);
                 }
                 banner = st.show.banner_old.and_then(|o| cache.get(o));
-            }
-        }
-        if let Some((k, path)) = poster_src {
-            poster = cache.get(k);
-            if poster.is_none() && !cache.knows(k) {
-                cache.request(k, Source::Thumbed(path.clone()), pw, ph);
             }
         }
         // the page needs the banner, its poster and a few for the way back
@@ -470,12 +444,7 @@ fn draw_poster(ui: &mut Ui, st: &mut AppState, pg: &Page, view: Rect, poster: Re
     }
     match &pg.poster {
         Some(img) => ui.p.draw_image(img, poster, COVER_RADIUS, if greyed { 0.45 } else { 1.0 }, greyed),
-        None if show.media.is_none() => {
-            // the folder name at the bottom left, as on its card
-            let lines = ui.tx.wrap(&show.title, CARD_W - 28.0, 6, &POSTER_NAME.s).len();
-            let top = poster.bottom() - 14.0 - lines as f32 * POSTER_NAME.lh;
-            ui.text_wrapped(Rect::new(poster.x + 14.0, top, CARD_W - 28.0, 0.0), 6, POSTER_NAME.lh, &show.title, &POSTER_NAME.s, on_surface());
-        }
+        None if show.media.is_none() => card::poster_name(ui, poster, &show.title),
         None => {}
     }
     ui.p.stroke_rounded_rect(poster, COVER_RADIUS, edge());
@@ -723,12 +692,9 @@ fn episodes(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, pg: &Page, vi
     let (show, key) = (pg.show, pg.key);
     let (x, w) = (col.x, col.w);
     let mut y = col.y;
-    if show.folder.is_none() && show.media.is_none() {
-        return y;
-    }
     // a film lists its files, not the parts AniList may count for it
     let movie = is_movie(show);
-    let rows = listed(show).filter(|e| !movie || !e.files.is_empty());
+    let rows = show.episodes.iter().filter(|e| !movie || !e.files.is_empty());
     let count = rows.clone().count();
     let tw = heading(ui, if movie { "Files" } else { "Episodes" }, x, y);
     if show.folder.is_some() && !pg.provisional && !movie {
@@ -959,7 +925,6 @@ pub fn demo_shelf(base: &Shelf) -> Shelf {
                 6 => vec![file(n, 1_300_000_000).into(), file(n, 700_000_000).into()],
                 _ => vec![file(n, 1_400_000_000).into()],
             },
-            aired: true,
         })
         .collect();
     show.extras = vec![file(0, 90_000_000).into()];
@@ -991,9 +956,8 @@ pub fn demo_shelf(base: &Shelf) -> Shelf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tana_core::library::ProgressSource;
+    use crate::state::tests::blank_show;
     use tana_core::model::{ListStatus, Media};
-    use tana_core::scan::FolderScan;
 
     fn ep(n: u32, files: usize) -> Episode {
         let f = VideoFile {
@@ -1004,12 +968,11 @@ mod tests {
             parsed: Default::default(),
             in_subfolder: false,
         };
-        Episode { number: n, files: vec![f.into(); files], aired: true }
+        Episode { number: n, files: vec![f.into(); files] }
     }
 
     fn show() -> Show {
         Show {
-            key: ShowKey::Media(1),
             title: "Blue Box".into(),
             media: Some(std::sync::Arc::new(Media {
                 id: 1,
@@ -1021,24 +984,13 @@ mod tests {
                 average_score: Some(82),
                 ..Default::default()
             })),
-            folder: Some(FolderScan { path: "/x".into(), name: "x".into(), files: vec![], modified: 0, category: String::new() }),
             list_status: Some(ListStatus::Current),
             episodes: vec![ep(4, 1), ep(5, 1), ep(6, 2), ep(7, 1), ep(8, 0)],
-            extras: vec![],
-            offset: 0,
-            offset_manual: false,
             progress: 5,
-            progress_source: ProgressSource::Local,
             next_episode: Some(6),
             unwatched_downloaded: 2,
             total_episodes: Some(12),
-            last_file_at: 0,
-            last_watched_at: 0,
-            poster: None,
-            banner: None,
-            category: String::new(),
-            more_folders: Vec::new(),
-            shares_folder: false,
+            ..blank_show(ShowKey::Media(1), "/x", "")
         }
     }
 
@@ -1047,7 +999,6 @@ mod tests {
         let s = show();
         let kinds: Vec<_> = s.episodes.iter().map(|e| row_kind(&s, e)).collect();
         assert_eq!(kinds, [RowKind::Watched, RowKind::Watched, RowKind::UpNext, RowKind::Normal, RowKind::Missing]);
-        assert_eq!(listed(&s).count(), 5);
     }
 
     #[test]

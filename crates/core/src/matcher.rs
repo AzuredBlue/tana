@@ -126,7 +126,7 @@ static SEASON_RANGE: Pattern = Pattern::new(
     r"(?i)\b(\d{1,2})(?:st|nd|rd|th)\s*(?:[-–&+]|and|to)\s*(\d{1,2})(?:st|nd|rd|th)\s+(?:season|stage|part|cour)s?\b",
 );
 
-fn roman(s: &str) -> Option<u32> {
+pub(crate) fn roman(s: &str) -> Option<u32> {
     Some(match s.to_ascii_lowercase().as_str() {
         "ii" | "second" => 2,
         "iii" | "third" => 3,
@@ -451,14 +451,6 @@ impl TitleKey {
             grams: Grams::of(head),
             ..self.clone()
         })
-    }
-
-    /// The same name for a file marked "S02E05": its season, when the name itself has none.
-    pub fn with_season(mut self, season: u32) -> TitleKey {
-        if self.season.is_none() && season >= 1 {
-            self.season = Some(season);
-        }
-        self
     }
 }
 

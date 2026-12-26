@@ -101,10 +101,6 @@ impl Link {
         }
     }
 
-    pub fn started(&self) -> bool {
-        self.handle.is_some()
-    }
-
     /// `offline`: no AniList and no image downloads at all (scripted tests, or `TANA_OFFLINE=1`). Only honoured with
     /// `TANA_ROOT`, so it can never touch the real folders.
     pub fn start(&mut self, proxy: Proxy<Msg>, poster_width: u32, offline: bool) {

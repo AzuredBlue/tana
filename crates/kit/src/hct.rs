@@ -70,13 +70,10 @@ impl View {
         let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
         let z = 0.01932141 * r + 0.11916382 * g + 0.95034478 * b;
         let cone = [0.401288 * x + 0.650173 * y - 0.051461 * z, -0.250268 * x + 1.204414 * y + 0.045854 * z, -0.002079 * x + 0.048952 * y + 0.953127 * z];
-        let a: Vec<f64> = (0..3)
-            .map(|i| {
-                let t = (self.fl * (self.rgb_d[i] * cone[i]).abs() / 100.0).powf(0.42);
-                (self.rgb_d[i] * cone[i]).signum() * 400.0 * t / (t + 27.13)
-            })
-            .collect();
-        let (ra, ga, ba) = (a[0], a[1], a[2]);
+        let [ra, ga, ba]: [f64; 3] = std::array::from_fn(|i| {
+            let t = (self.fl * (self.rgb_d[i] * cone[i]).abs() / 100.0).powf(0.42);
+            (self.rgb_d[i] * cone[i]).signum() * 400.0 * t / (t + 27.13)
+        });
         let aa = (11.0 * ra - 12.0 * ga + ba) / 11.0;
         let bb = (ra + ga - 2.0 * ba) / 9.0;
         let u = (20.0 * ra + 20.0 * ga + 21.0 * ba) / 20.0;

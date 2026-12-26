@@ -29,7 +29,7 @@ pub enum IconWidth {
     Wide,
 }
 
-/// An M3 icon button (token table of M3-TOKENS section 6); `toggle(selected)` makes it a toggle.
+/// An M3 icon button; `toggle(selected)` makes it a toggle.
 pub struct IconButton {
     id: Id,
     icon: Icon,
@@ -144,13 +144,6 @@ impl IconButton {
     }
 }
 
-impl Ui<'_, '_> {
-    /// A 40 px tonal icon button (kept for callers that predate `IconButton`).
-    pub fn tonal_icon_button(&mut self, id: Id, r: Rect, i: Icon, enabled: bool) -> Response {
-        IconButton::new(id, i).variant(IconVariant::Tonal).fit(r.h).enabled(enabled).show(self, r)
-    }
-}
-
 // ---- button groups -------------------------------------------------------------------------
 
 pub struct GroupItem<'a> {
@@ -171,8 +164,8 @@ impl<'a> GroupItem<'a> {
 impl Ui<'_, '_> {
     /// A row of toggle buttons at `(x, y)`; returns the clicked index. `connected` is the M3
     /// connected group (2 px apart, inner corners small); otherwise the standard group (12 px
-    /// apart) where the pressed item grows 15% and its neighbours give way. Returns the total
-    /// width through `width_out`.
+    /// apart) where the pressed item grows 15% and its neighbours give way. The second value is
+    /// the total width.
     pub fn button_group(&mut self, key: u32, x: f32, y: f32, size: ButtonSize, connected: bool, items: &[GroupItem], selected: Option<usize>) -> (Option<usize>, f32) {
         let pal = self.pal;
         let sp = size.spec();
@@ -216,8 +209,8 @@ impl Ui<'_, '_> {
             }
             let sel = selected == Some(i);
             let (bg, ink, _) = variant_colors(ButtonVariant::Tonal, Some(sel), &pal);
-            // corners: outer ones are the square shape, inner ones small (extra small while
-            // pressed); a selected item is square all round
+            // corners: outer ones are fully round, inner ones small (extra small while pressed);
+            // a selected item is round on all sides
             let outer = r.h / 2.0;
             let inner = if sel || !connected { outer } else if resp.held { shape::EXTRA_SMALL } else { shape::SMALL };
             let radii = if connected && !sel {
@@ -457,7 +450,7 @@ impl Ui<'_, '_> {
 impl Ui<'_, '_> {
     /// An M3 search bar filling `r` (56 high by the spec; 32 or 40 fit a top bar): container
     /// `surface-container-high` (`surface-container-highest` in a bar), leading search icon, `f.placeholder` as the hint, a clear button
-    /// once there is text. The shape is the large square (the spec's full shape is a pill).
+    /// once there is text. The shape is fully round.
     pub fn search_bar(&mut self, id: Id, r: Rect, f: &mut TextField) -> FieldAction {
         let pal = self.pal;
         let big = r.h >= 56.0;
@@ -475,10 +468,6 @@ impl Ui<'_, '_> {
             placeholder: pal.on_surface_variant,
             selection: pal.primary.fade(0.38),
             caret: pal.primary,
-            bg: Color::TRANSPARENT,
-            border: Color::TRANSPARENT,
-            border_focus: Color::TRANSPARENT,
-            radius: rad,
             pad,
         };
         let mut act = self.text_field(id, r, f, &style);
@@ -676,7 +665,6 @@ impl Ui<'_, '_> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SnackTone {
     Normal,
-    Warn,
     Error,
 }
 
@@ -688,7 +676,6 @@ impl Ui<'_, '_> {
         let pal = self.pal;
         let (bg, ink, act_c) = match tone {
             SnackTone::Normal => (pal.inverse_surface, pal.inverse_on_surface, pal.inverse_primary),
-            SnackTone::Warn => (pal.tertiary_container, pal.on_tertiary_container, pal.on_tertiary_container),
             SnackTone::Error => (pal.error_container, pal.on_error_container, pal.on_error_container),
         };
         let ts = ty::BODY_MEDIUM.s;
@@ -724,22 +711,16 @@ pub struct SheetFrame {
     pub body: Rect,
     /// The scrim or the close button was clicked.
     pub close: bool,
-    pub panel: Rect,
-    /// The exit animation finished: stop calling `side_sheet_state`.
+    /// The exit animation finished: stop calling `side_sheet`.
     pub closed: bool,
 }
 
 impl Ui<'_, '_> {
     /// A modal side sheet over `area`: scrim (32% black, faded in), a `surface-container-low`
     /// panel `width` wide with rounded leading corners that slides in with the default spatial
-    /// spring, a 64 px header with `title` and a close button.
-    pub fn side_sheet(&mut self, key: u32, area: Rect, width: f32, title: &str) -> SheetFrame {
-        self.side_sheet_state(key, area, width, title, true)
-    }
-
-    /// `side_sheet`, with `open = false` for the exit: the sheet slides and fades out, then
-    /// `closed` turns true. It takes no input meanwhile.
-    pub fn side_sheet_state(&mut self, key: u32, area: Rect, width: f32, title: &str, open: bool) -> SheetFrame {
+    /// spring, a 64 px header with `title` and a close button. With `open = false` (the exit) the
+    /// sheet slides and fades out, then `closed` turns true; it takes no input meanwhile.
+    pub fn side_sheet(&mut self, key: u32, area: Rect, width: f32, title: &str, open: bool) -> SheetFrame {
         let pal = self.pal;
         let goal = if open { 1.0 } else { 0.0 };
         let backdrop = if open { self.interact(crate::ui::id("sheet-scrim", key), area) } else { Response::default() };
@@ -764,7 +745,7 @@ impl Ui<'_, '_> {
         self.p.fill_rounded_rect4(panel, [shape::EXTRA_LARGE, 0.0, 0.0, shape::EXTRA_LARGE], pal.surface_container_low);
         self.text(Rect::new(panel.x + 24.0, panel.y, panel.w - 24.0 - 64.0, 64.0), title, &ty::HEADLINE_SMALL.s, pal.on_surface, Align::Left);
         let close = self.icon_button(crate::ui::id("sheet-close", key), Rect::new(panel.right() - 12.0 - 40.0, panel.y + 12.0, 40.0, 40.0), Icon::Close, false, open);
-        SheetFrame { body: Rect::new(panel.x, panel.y + 64.0, panel.w, (panel.h - 64.0).max(0.0)), close: backdrop.clicked || close.clicked, panel, closed }
+        SheetFrame { body: Rect::new(panel.x, panel.y + 64.0, panel.w, (panel.h - 64.0).max(0.0)), close: backdrop.clicked || close.clicked, closed }
     }
 }
 

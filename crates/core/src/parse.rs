@@ -77,7 +77,7 @@ fn starts_with_ignore_case(word: &[u8], prefix: &str) -> bool {
 /// How release tags start, in lower case.
 const TAG_PREFIXES: &[&str] = &[
     "aac", "ac3", "adn", "amzn", "av1", "avc", "batch", "bd", "blu", "complete", "cr", "dd", "dsnp", "dts",
-    "dual", "dvd", "eac3", "eng", "flac", "h26", "hdtv", "hevc", "hi10", "hidive", "jpn", "lpcm", "msubs",
+    "dual", "dvd", "eac3", "flac", "h26", "hdtv", "hevc", "hi10", "hidive", "jpn", "lpcm", "msubs",
     "multi", "nf", "opus", "proper", "remux", "repack", "truehd", "uhd", "uncensored", "uncut", "web", "x26",
 ];
 
@@ -103,7 +103,7 @@ fn starts_like_a_tag(word: &[u8]) -> bool {
 }
 
 /// Whether a release tag (a resolution, codec, source or the like) may be in `s`: what the noise
-/// patterns here and in the title keys need.
+/// patterns of the title keys need.
 pub(crate) fn may_have_release_tag(s: &str) -> bool {
     let mut after_number = false;
     words(s).any(|(word, rest)| {
@@ -182,8 +182,6 @@ pub(crate) fn without_brackets(s: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-static BRACKETS: Pattern = Pattern::new(r"\[[^\]]*\]|\{[^}]*\}");
-
 static PROMO_OR_MENU: Pattern = Pattern::new(
     r"(?i)(?:\b(?:nc(?:op|ed)\d*|pv\d*|preview\d*|trailer\d*|teaser\d*|menu\d*|cm\d*|op\d+|ed\d+|creditless)\b|(?:^|[\s._-])(?:op|ed)\b)",
 );
@@ -195,8 +193,7 @@ pub fn is_promo_or_menu(name: &str) -> bool {
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or(name);
-    let stripped = BRACKETS.replace_all(stem, " ");
-    PROMO_OR_MENU.is_match(&stripped)
+    PROMO_OR_MENU.is_match(&without_brackets(stem))
 }
 
 /// The season a show folder or file name names, on top of "S2" and "Season 2": "2nd - 3rd STAGE",
@@ -216,17 +213,6 @@ static OVA_BESIDE_SERIES: Pattern = Pattern::new(
     r"(?i)(?:\b(?:episode|episodio|ep|e)|\s-)[\s._]*#?\d{1,4}(?:v\d)?[\s._]+(?:ova|oad)\d?\b|\boad\b",
 );
 
-fn roman_num(s: &str) -> Option<u32> {
-    Some(match s.to_ascii_lowercase().as_str() {
-        "ii" | "second" => 2,
-        "iii" | "third" => 3,
-        "iv" | "fourth" => 4,
-        "v" | "fifth" => 5,
-        "vi" | "sixth" => 6,
-        _ => return None,
-    })
-}
-
 fn season_in(text: &str) -> Option<u32> {
     if !may_name_season(text) {
         return None;
@@ -234,7 +220,7 @@ fn season_in(text: &str) -> Option<u32> {
     let caps = SEASON_IN_TITLE.captures(text)?;
     (1..=5)
         .find_map(|i| caps.get(i).and_then(|m| m.as_str().parse().ok()))
-        .or_else(|| caps.get(6).and_then(|m| roman_num(m.as_str())))
+        .or_else(|| caps.get(6).and_then(|m| crate::matcher::roman(m.as_str())))
 }
 
 /// Parses a file name (with or without extension) into title, season and episode.
@@ -294,18 +280,14 @@ pub(crate) fn random_names() -> impl Iterator<Item = String> {
 mod tests {
     use super::*;
 
-
     #[test]
     fn a_gate_never_hides_a_match() {
-        type Gate = fn(&str) -> bool;
-        let gates: [(&Pattern, Gate); 1] = [(&SEASON_IN_TITLE, may_name_season)];
+        static BRACKETS: Pattern = Pattern::new(r"\[[^\]]*\]|\{[^}]*\}");
         let mut matched = 0;
         for name in random_names() {
-            for (pattern, gate) in gates {
-                if pattern.is_match(&name) {
-                    assert!(gate(&name), "{} in {name:?}", pattern.get().as_str());
-                    matched += 1;
-                }
+            if SEASON_IN_TITLE.is_match(&name) {
+                assert!(may_name_season(&name), "{name:?}");
+                matched += 1;
             }
             assert_eq!(without_brackets(&name), BRACKETS.replace_all(&name, " "), "{name:?}");
         }

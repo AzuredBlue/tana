@@ -95,7 +95,6 @@ const MEDIA_FRAGMENT: &str = "fragment MediaFields on Media {
 pub struct AniList {
     governor: Mutex<Governor>,
     start: Instant,
-    endpoint: String,
 }
 
 impl Default for AniList {
@@ -112,7 +111,6 @@ impl AniList {
         Self {
             governor: Mutex::new(Governor::default()),
             start: Instant::now(),
-            endpoint: ENDPOINT.to_string(),
         }
     }
 
@@ -196,8 +194,8 @@ impl AniList {
         Ok(out)
     }
 
-    /// A search the user typed: it may use the requests the governor keeps in reserve. tana
-    /// never searches by itself.
+    /// A search the user typed: it may use the requests the governor keeps in reserve. tana's own
+    /// searches go through [`Self::search_batch`].
     pub fn search_by_hand(&self, query: &str) -> Result<Vec<Media>> {
         let request = format!(
             "query($search: String) {{
@@ -311,7 +309,7 @@ impl AniList {
     fn send(&self, body: &str) -> std::result::Result<(u16, RateHeaders, String), String> {
         let agent = Self::make_agent();
         let response = agent
-            .post(&self.endpoint)
+            .post(ENDPOINT)
             .header("Content-Type", "application/json")
             .header("Accept", "application/json")
             .send(body.as_bytes())

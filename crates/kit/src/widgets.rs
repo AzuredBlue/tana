@@ -1,9 +1,8 @@
 //! Minimal immediate-mode widgets: text field, scroll state.
 
-
 use unicode_segmentation::UnicodeSegmentation;
-use crate::app::{ImeEvent, Key, KeyEvent};
 
+use crate::app::{ImeEvent, Key, KeyEvent};
 use crate::clipboard;
 use crate::paint::{Color, Painter, Rect};
 use crate::text::{Text, TextStyle};
@@ -18,10 +17,6 @@ pub struct FieldStyle {
     pub placeholder: Color,
     pub selection: Color,
     pub caret: Color,
-    pub bg: Color,
-    pub border: Color,
-    pub border_focus: Color,
-    pub radius: f32,
     pub pad: f32,
 }
 
@@ -52,42 +47,13 @@ fn prev_grapheme(s: &str, i: usize) -> usize {
 fn next_grapheme(s: &str, i: usize) -> usize {
     s[i..].graphemes(true).next().map(|g| i + g.len()).unwrap_or(s.len())
 }
-fn prev_word(s: &str, mut i: usize) -> usize {
-    let mut it = s[..i].char_indices().rev().peekable();
-    while let Some(&(b, c)) = it.peek() {
-        if c.is_whitespace() {
-            i = b;
-            it.next();
-        } else {
-            break;
-        }
-    }
-    for (b, c) in it {
-        if c.is_whitespace() {
-            break;
-        }
-        i = b;
-    }
-    i
+fn prev_word(s: &str, i: usize) -> usize {
+    let head = s[..i].trim_end();
+    head.char_indices().rev().find(|c| c.1.is_whitespace()).map_or(0, |(b, c)| b + c.len_utf8())
 }
-fn next_word(s: &str, mut i: usize) -> usize {
-    let mut it = s[i..].char_indices().peekable();
-    while let Some(&(_, c)) = it.peek() {
-        if c.is_whitespace() {
-            it.next();
-        } else {
-            break;
-        }
-    }
-    let mut end = None;
-    for (b, c) in it {
-        if c.is_whitespace() {
-            end = Some(b);
-            break;
-        }
-    }
-    i = end.map(|e| i + e).unwrap_or(s.len());
-    i
+fn next_word(s: &str, i: usize) -> usize {
+    let tail = s[i..].trim_start();
+    tail.find(char::is_whitespace).map_or(s.len(), |e| s.len() - tail.len() + e)
 }
 
 impl TextField {
@@ -230,10 +196,7 @@ impl TextField {
                 self.insert(s);
                 true
             }
-            ImeEvent::Enabled | ImeEvent::Disabled => {
-                let had = self.preedit.take().is_some();
-                had
-            }
+            ImeEvent::Enabled | ImeEvent::Disabled => self.preedit.take().is_some(),
         }
     }
 
@@ -272,8 +235,6 @@ impl TextField {
     }
 
     pub fn draw(&mut self, p: &mut Painter, tx: &mut Text, rect: Rect, st: &FieldStyle, focused: bool) {
-        p.fill_rounded_rect(rect, st.radius, st.bg);
-        p.stroke_rounded_rect(rect, st.radius, if focused { st.border_focus } else { st.border });
         let inner = Self::inner(rect, st);
         let baseline = tx.baseline_in(rect.y, rect.h, &st.text);
         let lh = st.text.size * 1.3;
@@ -421,10 +382,10 @@ mod tests {
     use crate::app::Mods;
 
     fn key(k: Key, mods: Mods) -> KeyEvent {
-        KeyEvent { key: k, text: None, mods, repeat: false }
+        KeyEvent { key: k, text: None, mods }
     }
     fn typed(s: &str) -> KeyEvent {
-        KeyEvent { key: Key::Char(s.chars().next().unwrap()), text: Some(s.into()), mods: Mods::default(), repeat: false }
+        KeyEvent { key: Key::Char(s.chars().next().unwrap()), text: Some(s.into()), mods: Mods::default() }
     }
     const NONE: Mods = Mods { shift: false, ctrl: false, alt: false, logo: false };
     const CTRL: Mods = Mods { shift: false, ctrl: true, alt: false, logo: false };
@@ -459,13 +420,13 @@ mod tests {
         // Windows reports AltGr as Ctrl+Alt: AltGr+2 on a Spanish layout types "@"; AltGr+V is no paste.
         const ALT_GR: Mods = Mods { shift: false, ctrl: true, alt: true, logo: false };
         let mut f = TextField::new("");
-        let at = KeyEvent { key: Key::Char('2'), text: Some("@".into()), mods: ALT_GR, repeat: false };
+        let at = KeyEvent { key: Key::Char('2'), text: Some("@".into()), mods: ALT_GR };
         assert_eq!(f.key(&at), FieldAction::Changed);
         assert_eq!(f.text(), "@");
-        let v = KeyEvent { key: Key::Char('v'), text: None, mods: ALT_GR, repeat: false };
+        let v = KeyEvent { key: Key::Char('v'), text: None, mods: ALT_GR };
         assert_eq!(f.key(&v), FieldAction::None);
         // Plain Ctrl+letter with a control character as text still types nothing.
-        let ctrl_b = KeyEvent { key: Key::Char('b'), text: Some("\u{2}".into()), mods: CTRL, repeat: false };
+        let ctrl_b = KeyEvent { key: Key::Char('b'), text: Some("\u{2}".into()), mods: CTRL };
         assert_eq!(f.key(&ctrl_b), FieldAction::None);
         assert_eq!(f.text(), "@");
     }

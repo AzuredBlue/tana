@@ -103,8 +103,9 @@ fn subdirs(dir: &Path) -> Vec<PathBuf> {
 
 type Previous<'a> = HashMap<&'a std::ffi::OsStr, &'a Arc<VideoFile>>;
 
-/// Videos in `dir`, and (when `deep`) in the folders below it, marked `in_subfolder`.
-fn collect_videos(dir: &Path, deep: bool, depth: usize, previous: &Previous, out: &mut Vec<Arc<VideoFile>>) {
+/// Videos in `dir`. At `depth` 0 that is all; deeper, those in the folders below it too, and all
+/// are marked `in_subfolder`.
+fn collect_videos(dir: &Path, depth: usize, previous: &Previous, out: &mut Vec<Arc<VideoFile>>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let file_name = entry.file_name().to_string_lossy().into_owned();
@@ -114,8 +115,8 @@ fn collect_videos(dir: &Path, deep: bool, depth: usize, previous: &Previous, out
         let path = entry.path();
         // The entry's own type comes with the listing; only a link needs a look at its target.
         if entry_is_dir(&entry) {
-            if deep && depth < MAX_DEPTH {
-                collect_videos(&path, true, depth + 1, previous, out);
+            if (1..MAX_DEPTH).contains(&depth) {
+                collect_videos(&path, depth + 1, previous, out);
             }
             continue;
         }
@@ -182,11 +183,9 @@ const MAX_NEST: usize = 4;
 ///   deep (`Series/Fire Force S01-S02/Fire Force S02/`).
 /// - A video that is no episode of anything, because it sits loose in a library folder or among
 ///   unrelated films (`Movies/`), is a show of its own: a film. The show's path is the file.
-pub fn scan_library(roots: &[PathBuf]) -> Vec<FolderScan> {
-    rescan_library(roots, &[])
-}
-
-pub(crate) fn rescan_library(roots: &[PathBuf], last: &[FolderScan]) -> Vec<FolderScan> {
+///
+/// What the `last` scan read of files that did not change is used again.
+pub fn scan_library(roots: &[PathBuf], last: &[FolderScan]) -> Vec<FolderScan> {
     // Season-zero files may have been promoted based on their old neighbours.
     let previous: Previous = last.iter().flat_map(|s| &s.files)
         .filter(|f| f.parsed.season != Some(0))
@@ -195,7 +194,7 @@ pub(crate) fn rescan_library(roots: &[PathBuf], last: &[FolderScan]) -> Vec<Fold
     for root in roots {
         let mut found = Vec::new();
         let mut loose = Vec::new();
-        collect_videos(root, false, 0, &previous, &mut loose);
+        collect_videos(root, 0, &previous, &mut loose);
         found.extend(group_loose(loose));
         for child in subdirs(root) {
             scan_dir(&child, name_of(&child), 1, &previous, &mut found);
@@ -318,7 +317,7 @@ fn dir_has_show_videos(dir: &Path, depth: usize) -> bool {
         return false;
     }
     let mut direct = Vec::new();
-    collect_videos(dir, false, 0, &Previous::new(), &mut direct);
+    collect_videos(dir, 0, &Previous::new(), &mut direct);
     if direct.iter().any(|f| !f.parsed.extra && !crate::parse::is_promo_or_menu(&f.file_name)) {
         return true;
     }
@@ -375,7 +374,7 @@ fn strip_ordinal(name: &str) -> Option<&str> {
 
 fn scan_dir(dir: &Path, name: String, depth: usize, previous: &Previous, out: &mut Vec<FolderScan>) {
     let mut files = Vec::new();
-    collect_videos(dir, false, 0, previous, &mut files);
+    collect_videos(dir, 0, previous, &mut files);
     if files.is_empty() {
         // A pack or a category: its subfolders are the shows.
         if depth < MAX_NEST {
@@ -418,7 +417,7 @@ fn scan_dir(dir: &Path, name: String, depth: usize, previous: &Previous, out: &m
     }
     // A show folder: what is in its subfolders is extra.
     for sub in subdirs(dir) {
-        collect_videos(&sub, true, 1, previous, &mut files);
+        collect_videos(&sub, 1, previous, &mut files);
     }
     out.push(make_scan(dir.to_path_buf(), name, files));
 }
@@ -565,7 +564,7 @@ mod tests {
         touch(&show.join("notes.txt"), 1);
         touch(&show.join("episode.mkv.part"), 1);
         touch(&show.join(".hidden.mkv"), 1);
-        let scans = scan_library(&[dir.0.clone()]);
+        let scans = scan_library(&[dir.0.clone()], &[]);
         assert_eq!(scans.len(), 1);
         let s = &scans[0];
         assert_eq!((s.name.as_str(), &s.path), ("Aoashi Season 2", &show));
@@ -584,7 +583,7 @@ mod tests {
         touch(&show.join("[G] Show - 03 [1080p].mkv"), 1);
         touch(&show.join("[G] Show - NCOP1 [1080p].mkv"), 1);
         touch(&show.join("[G] Show - 01 [1080p].mkv"), 1);
-        let s = &scan_library(&[dir.0.clone()])[0];
+        let s = &scan_library(&[dir.0.clone()], &[])[0];
         let order: Vec<_> = s.files.iter().map(|f| (f.parsed.episode, f.parsed.version)).collect();
         assert_eq!(order, [(Some(1), 1), (Some(3), 1), (Some(3), 2), (None, 0)]);
     }
@@ -595,7 +594,7 @@ mod tests {
         let show = dir.0.join("Show");
         touch(&show.join("Show - 01.mkv"), 1);
         touch(&show.join("Extras").join("Show - NCED.mkv"), 1);
-        let scans = scan_library(&[dir.0.clone()]);
+        let scans = scan_library(&[dir.0.clone()], &[]);
         assert_eq!(scans.len(), 1);
         let extras: Vec<_> = scans[0].files.iter().filter(|f| f.in_subfolder).collect();
         assert_eq!(extras.len(), 1);
@@ -609,7 +608,7 @@ mod tests {
         touch(&dir.0.join("Seasonal").join("Fall 2025").join("Kaiju No. 8").join("Kaiju No. 8 - 01.mkv"), 1);
         touch(&dir.0.join("Non seasonal").join("Cowboy Bebop").join("Cowboy Bebop - 01.mkv"), 1);
         touch(&dir.0.join("Seasonal").join("Frieren").join("Season 2").join("Frieren - 01.mkv"), 1);
-        let scans = scan_library(&[dir.0.clone()]);
+        let scans = scan_library(&[dir.0.clone()], &[]);
         let mut named: Vec<_> = scans.iter().map(|s| (s.name.as_str(), s.category.as_str())).collect();
         named.sort();
         assert_eq!(
@@ -632,7 +631,7 @@ mod tests {
         touch(&parent.join("Season 2").join("Extras").join("Some Show - NCOP.mkv"), 1);
         touch(&dir.0.join("Empty").join("readme.txt"), 1);
         touch(&dir.0.join(".hidden").join("x - 01.mkv"), 1);
-        let scans = scan_library(&[dir.0.clone()]);
+        let scans = scan_library(&[dir.0.clone()], &[]);
         let names: Vec<_> = scans.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["Some Show / Season 1", "Some Show / Season 2"]);
         assert_eq!(scans[1].path, parent.join("Season 2"));
@@ -649,7 +648,7 @@ mod tests {
         touch(&movies.join("Josee.the.Tiger.and.the.Fish.2020.1080p.BluRay.Opus2.0.H.265-LYS1TH3A").join(
             "Josee.the.Tiger.and.the.Fish.2020.1080p.BluRay.Opus5.1.H.265-LYS1TH3A.mkv",
         ), 7);
-        let scans = scan_library(&[dir.0.clone()]);
+        let scans = scan_library(&[dir.0.clone()], &[]);
         let names: Vec<_> = scans.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(
             names,
@@ -671,7 +670,7 @@ mod tests {
         let dir = TempDir::new();
         touch(&dir.0.join("The Lord of the Rings The Two Towers (2002) Theatrical Cut [1080p x265 10bit FS76 Joy].mkv"), 1);
         touch(&dir.0.join("Yomi no Tsugai").join("[SubsPlease] Yomi no Tsugai - 03 (1080p) [C212B7B5].mkv"), 1);
-        let scans = scan_library(&[dir.0.clone()]);
+        let scans = scan_library(&[dir.0.clone()], &[]);
         assert_eq!(scans.len(), 2);
         assert!(scans[0].path.is_file());
         assert_eq!(scans[0].containing_dir(), dir.0.as_path());
@@ -693,7 +692,7 @@ mod tests {
         touch(&root.join("Series").join("Frieren").join("Frieren - 01.mkv"), 1);
         touch(&root.join("Grand Blue Dreaming Season 3").join("Grand Blue - 01.mkv"), 1);
         touch(&root.join("Your Name (2016) [1080p].mkv"), 9);
-        let scans = scan_library(&[root.clone()]);
+        let scans = scan_library(&[root.clone()], &[]);
         let cat = |needle: &str| {
             let s = scans.iter().find(|s| s.name.contains(needle)).unwrap_or_else(|| panic!("no {needle}"));
             s.category.clone()
@@ -713,7 +712,7 @@ mod tests {
 
     #[test]
     fn missing_root_is_ignored() {
-        assert!(scan_library(&[PathBuf::from("/definitely/not/here")]).is_empty());
+        assert!(scan_library(&[PathBuf::from("/definitely/not/here")], &[]).is_empty());
     }
 
     #[test]
@@ -768,7 +767,7 @@ mod tests {
         let root = PathBuf::from(
             std::env::var_os("TANA_TEST_LIBRARY").expect("set TANA_TEST_LIBRARY to an anime folder"),
         );
-        let scans = scan_library(&[root]);
+        let scans = scan_library(&[root], &[]);
         assert!(!scans.is_empty());
         for s in &scans {
             // A film (with an extra or two) has no numbers; a series numbers its episodes, with at
@@ -792,7 +791,7 @@ mod tests {
         touch(&show.join("Extras").join("Some Show - PV 1.mkv"), 1);
         touch(&show.join("NCOP").join("Some Show - NCOP 1.mkv"), 1);
         touch(&show.join("Menu").join("Menu.mkv"), 1);
-        let scans = scan_library(&[dir.0.clone()]);
+        let scans = scan_library(&[dir.0.clone()], &[]);
         let names: Vec<_> = scans.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["Some Show / Season 1", "Some Show / Season 2"]);
         // The opening in the season folder is a file of that season, kept apart from its episodes.
@@ -811,7 +810,7 @@ mod tests {
         touch(&dir.0.join("[SubsPlease] Frieren - 07 (1080p) [ABCD1234].mkv"), 1);
         touch(&dir.0.join("Your Name (2016).mkv"), 1);
         touch(&dir.0.join("[Group] Dandadan - NCOP.mkv"), 1);
-        let scans = scan_library(std::slice::from_ref(&dir.0));
+        let scans = scan_library(std::slice::from_ref(&dir.0), &[]);
         let mut summary: Vec<_> = scans.iter().map(|s| (s.name.as_str(), s.files.len())).collect();
         summary.sort();
         assert_eq!(
@@ -841,7 +840,7 @@ mod tests {
             }
         }
         touch(&seasonal.join("Orv").join("Orv - 01.mkv"), 1);
-        let scans = scan_library(std::slice::from_ref(&dir.0));
+        let scans = scan_library(std::slice::from_ref(&dir.0), &[]);
         let mut names: Vec<_> = scans.iter().map(|s| (s.name.as_str(), s.files.len(), s.category.as_str())).collect();
         names.sort();
         assert_eq!(
@@ -856,7 +855,7 @@ mod tests {
         touch(&show.join("[SubsPlease] Frieren - 02 (1080p).mkv"), 1);
         touch(&show.join("Frieren - 03.mkv"), 1);
         touch(&show.join("Frieren Beyond Journeys End - 04.mkv"), 1);
-        assert_eq!(scan_library(std::slice::from_ref(&dir.0)).len(), 1);
+        assert_eq!(scan_library(std::slice::from_ref(&dir.0), &[]).len(), 1);
     }
 
     #[test]
@@ -867,7 +866,7 @@ mod tests {
         touch(&movies.join("Your Name (2016) [1080p].mkv"), 1);
         touch(&movies.join("Spirited Away").join("Spirited Away (2001).mkv"), 1);
         touch(&movies.join("Madoka Magica").join("Madoka Magica Movie 3.mkv"), 1);
-        let scans = scan_library(std::slice::from_ref(&dir.0));
+        let scans = scan_library(std::slice::from_ref(&dir.0), &[]);
         let names: Vec<_> = scans.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["Madoka Magica", "Spirited Away", "Your Name (2016) [1080p]"]);
         assert!(scans.iter().all(|s| s.category == "Movies"));
@@ -878,7 +877,7 @@ mod tests {
         touch(&movies2.join("Madoka Magica Movie 3.mkv"), 1);
         touch(&movies2.join("Evangelion 2.22 (DTS-HD MA 5.1).mkv"), 1);
         touch(&movies2.join("ReZero - Memory Snow OVA.mkv"), 1);
-        let scans2 = scan_library(std::slice::from_ref(&dir2.0));
+        let scans2 = scan_library(std::slice::from_ref(&dir2.0), &[]);
         assert_eq!(scans2.len(), 3);
 
         // Case 3: a single film folder with an Extras subfolder stays one show.
@@ -886,7 +885,7 @@ mod tests {
         let film_dir = dir3.0.join("Your Name (2016)");
         touch(&film_dir.join("Your Name (2016).mkv"), 1);
         touch(&film_dir.join("Extras").join("Trailer.mkv"), 1);
-        let scans3 = scan_library(std::slice::from_ref(&dir3.0));
+        let scans3 = scan_library(std::slice::from_ref(&dir3.0), &[]);
         assert_eq!(scans3.len(), 1);
         assert_eq!(scans3[0].path, film_dir);
         assert_eq!(scans3[0].files.len(), 2);
@@ -901,7 +900,7 @@ mod tests {
         touch(&pack.join("04 - Nekomonogatari (Black)/[MTBB] Nekomonogatari (Black) - 01v2 [9AD4CBD1].mkv"), 1);
         touch(&pack.join("13 - Owarimonogatari S1/[MTBB] Owarimonogatari S1 - 01 [03068297].mkv"), 1);
         touch(&pack.join("hueg5ujz8qc51.png"), 1);
-        let names: Vec<_> = scan_library(&[dir.0.clone()]).into_iter().map(|s| s.name).collect();
+        let names: Vec<_> = scan_library(&[dir.0.clone()], &[]).into_iter().map(|s| s.name).collect();
         assert_eq!(names, ["Nekomonogatari (Black)", "Owarimonogatari S1"]);
         assert_eq!(strip_ordinal("01 - Bakemonogatari"), Some("Bakemonogatari"));
         assert_eq!(strip_ordinal("86 - Eighty Six"), Some("Eighty Six"));
@@ -921,20 +920,20 @@ mod tests {
         let roots = std::slice::from_ref(&dir.0);
         let show = dir.0.join("Show");
         touch(&show.join("Show S00E01.mkv"), 1);
-        let first = scan_library(roots);
+        let first = scan_library(roots, &[]);
         assert_eq!(first[0].files[0].parsed.episode, Some(1));
         let regular = show.join("Show S01E01.mkv");
         touch(&regular, 2);
-        let second = rescan_library(roots, &first);
-        assert_eq!(second, scan_library(roots));
+        let second = scan_library(roots, &first);
+        assert_eq!(second, scan_library(roots, &[]));
         assert!(second[0].files[1].parsed.extra);
-        let third = rescan_library(roots, &second);
+        let third = scan_library(roots, &second);
         assert!(Arc::ptr_eq(&second[0].files[0], &third[0].files[0]));
         touch(&regular, 3);
-        let fourth = rescan_library(roots, &third);
+        let fourth = scan_library(roots, &third);
         assert_eq!(fourth[0].files[0].size, 3);
         std::fs::remove_file(regular).unwrap();
-        assert_eq!(rescan_library(roots, &fourth), first);
+        assert_eq!(scan_library(roots, &fourth), first);
     }
 
     #[test]
@@ -944,7 +943,7 @@ mod tests {
         for n in 1..=3 {
             touch(&ova.join(format!("[Okay-Subs] Uma Musume Pretty Derby - S00E0{n} (BD 1080p) [276A20D2].mkv")), 1);
         }
-        let scans = scan_library(&[dir.0.clone()]);
+        let scans = scan_library(&[dir.0.clone()], &[]);
         let eps: Vec<_> = scans[0].files.iter().map(|f| (f.parsed.episode, f.parsed.extra)).collect();
         assert_eq!(eps, [(Some(1), false), (Some(2), false), (Some(3), false)]);
 

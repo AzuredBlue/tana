@@ -77,47 +77,10 @@ impl Palette {
             scrim: m(self.scrim, o.scrim),
         }
     }
-
-    /// Every role the same colour (tests).
-    pub fn flat(c: Color) -> Palette {
-        Palette {
-            primary: c,
-            on_primary: c,
-            primary_container: c,
-            on_primary_container: c,
-            secondary: c,
-            on_secondary: c,
-            secondary_container: c,
-            on_secondary_container: c,
-            tertiary: c,
-            on_tertiary: c,
-            tertiary_container: c,
-            on_tertiary_container: c,
-            error: c,
-            on_error: c,
-            error_container: c,
-            on_error_container: c,
-            surface: c,
-            on_surface: c,
-            on_surface_variant: c,
-            surface_container_lowest: c,
-            surface_container_low: c,
-            surface_container: c,
-            surface_container_high: c,
-            surface_container_highest: c,
-            outline: c,
-            outline_variant: c,
-            inverse_surface: c,
-            inverse_on_surface: c,
-            inverse_primary: c,
-            scrim: c,
-        }
-    }
 }
 
 /// The M3 shape scale (corner radii in dp). "Full" is `height / 2`, computed where it is used.
-/// Menus use `EXTRA_LARGE` (28), containers and cards `LARGE_INCREASED` (20), posters and the
-/// outer corners of connected rows `LARGE` (16).
+/// Posters and the outer corners of connected rows use `LARGE` (16).
 pub mod shape {
     pub const NONE: f32 = 0.0;
     pub const EXTRA_SMALL: f32 = 4.0;

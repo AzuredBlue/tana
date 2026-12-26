@@ -19,33 +19,18 @@ const MIN_ACCENT_CHROMA: f64 = 0.08;
 /// A dark or grey image still has a colour to give when some of it is this vivid, such as neon
 /// lines on black.
 const VIVID_ACCENT_CHROMA: f64 = 0.3;
-const MIN_TINT_CHROMA: f64 = 0.04;
 const FAMILIES: usize = 12;
-const SECONDARY_MIN_DISTANCE: f64 = 60.0;
-const SECONDARY_MIN_SCORE: f64 = 0.15;
 /// Drawn skin is a light orange: these hues at this lightness or above. Pinks and salmons, and
 /// anything darker, are clothes, hair or light, and count in full.
 const SKIN_HUES: (f64, f64) = (18.0, 40.0);
 const SKIN_MIN_LIGHTNESS: f64 = 0.75;
 const SKIN_WEIGHT: f64 = 0.4;
-/// The part of an image (top and bottom, as fractions of its height) at the foot of the show
-/// page's banner, where the banner fades into the page: a banner's lower edge, or the middle of a
-/// poster, which the page crops to a wide band when it stands in for a banner.
-pub const BANNER_FADE: Fade = Fade(0.65, 1.0);
-pub const COVER_FADE: Fade = Fade(0.35, 0.65);
 
-/// A band of an image, by the fractions of its height where it starts and ends.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Fade(pub f64, pub f64);
-
-/// The colours that stand for an image.
+/// The colour that stands for an image.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Hues {
     pub accent_hue: u16,
     pub accent_saturation: f64,
-    pub secondary_hue: u16,
-    pub tint_hue: u16,
-    pub tint_saturation: f64,
 }
 
 /// What was read from a show's downloaded images, kept in the cache next to the media. An image is
@@ -59,35 +44,19 @@ pub struct Palette {
     pub banner_read: bool,
 }
 
-impl Palette {
-    /// The hues the page uses: the banner's when it has colour, else the poster's.
-    pub fn hues(&self) -> Option<Hues> {
-        self.banner.or(self.poster)
-    }
-}
-
 /// Lightness (HLS) of the seed colour built from the accent hue and saturation.
 const SEED_LIGHTNESS: f64 = 0.5;
-/// Lightness (HLS) of the colour built from the tint, for the banner fade.
-const TINT_LIGHTNESS: f64 = 0.4;
 
 impl crate::model::Media {
-    /// The hues extracted from the banner (preferred) or the poster.
-    pub fn hues(&self) -> Option<Hues> {
-        self.palette.hues()
-    }
-
-    /// RGB seed for the show page's scheme: the extracted accent (hue and saturation at a fixed
-    /// mid lightness), else AniList's `cover_color`, else `None` (the app seed).
+    /// RGB seed for the show page's scheme: the accent of the banner, or of the poster when the
+    /// banner has no colour (hue and saturation at a fixed mid lightness), else AniList's
+    /// `cover_color`, else `None` (the app seed).
     pub fn accent_seed(&self) -> Option<[u8; 3]> {
-        self.hues()
+        self.palette
+            .banner
+            .or(self.palette.poster)
             .map(|h| rgb_from_hls(h.accent_hue, h.accent_saturation, SEED_LIGHTNESS))
             .or_else(|| parse_hex(self.cover_color.as_deref()?))
-    }
-
-    /// RGB colour of the banner fade's tint (banner hues preferred), `None` without hues.
-    pub fn tint_seed(&self) -> Option<[u8; 3]> {
-        self.hues().map(|h| rgb_from_hls(h.tint_hue, h.tint_saturation, TINT_LIGHTNESS))
     }
 }
 
@@ -101,79 +70,33 @@ pub fn parse_hex(text: &str) -> Option<[u8; 3]> {
     Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
 }
 
-/// The colours that represent an image, or `None` when it has no real colour.
+/// The colour that represents an image, or `None` when it has no real colour.
 ///
-/// The accent comes from the hue family that stands out most in the whole image (how much of it
-/// the family covers, and how vivid it is, with skin counting for less). The tint comes from the
-/// family that covers most of the `fade` band, the part of the image the page's own colour takes
-/// over from, so the page carries on from it.
-pub fn hues_of(image: Raster, fade: Fade) -> Option<Hues> {
+/// The accent comes from the hue family that stands out most in the image (how much of it the
+/// family covers, and how vivid it is, with skin counting for less).
+pub fn hues_of(image: Raster) -> Option<Hues> {
     if image.width == 0 || image.height == 0 || image.rgb.len() < image.width * image.height * 3 {
         return None;
     }
-    let top = ((image.height as f64 * fade.0) as usize).min(image.height - 1);
-    let bottom = (top + 1).max((image.height as f64 * fade.1) as usize).min(image.height);
-    let band = image.rows(top, bottom).thumbnail(SAMPLE_SIZE);
-    let sample = image.thumbnail(SAMPLE_SIZE);
-    let (colourfulness, families) = families_of(&sample);
-    let (_, band_families) = families_of(&band);
-
-    let accent = first_greatest(&families, |family| family.score)?;
+    let (colourfulness, families) = families_of(&image.thumbnail(SAMPLE_SIZE));
+    // The first of the families with the greatest score.
+    let accent = families.into_iter().reduce(|best, family| if family.score > best.score { family } else { best })?;
     if accent.chroma < MIN_ACCENT_CHROMA
         || (colourfulness < MIN_COLOURFULNESS && accent.chroma < VIVID_ACCENT_CHROMA)
     {
         return None;
     }
-    let tinted: Vec<Family> = band_families
-        .iter()
-        .filter(|family| family.chroma >= MIN_TINT_CHROMA && !family.skin)
-        .copied()
-        .collect();
-    let tint = first_greatest(&tinted, |family| family.share).unwrap_or(accent);
-    let mut secondary: Option<Family> = None;
-    for family in &families {
-        let apart = (family.hue - accent.hue).abs();
-        let apart = apart.min(360.0 - apart);
-        if apart >= SECONDARY_MIN_DISTANCE
-            && family.score >= accent.score * SECONDARY_MIN_SCORE
-            && secondary.is_none_or(|best| family.score > best.score)
-        {
-            secondary = Some(*family);
-        }
-    }
-    let secondary_hue = secondary.map_or_else(|| (accent.hue + 35.0).rem_euclid(360.0), |f| f.hue);
     Some(Hues {
-        accent_hue: whole_degrees(accent.hue),
+        accent_hue: (accent.hue.round_ties_even() as i64).rem_euclid(360) as u16,
         accent_saturation: accent.saturation,
-        secondary_hue: whole_degrees(secondary_hue),
-        tint_hue: whole_degrees(tint.hue),
-        tint_saturation: tint.saturation,
     })
 }
 
-fn whole_degrees(hue: f64) -> u16 {
-    (hue.round_ties_even() as i64).rem_euclid(360) as u16
-}
-
-/// The first of `items` with the greatest `key`.
-fn first_greatest(items: &[Family], key: impl Fn(&Family) -> f64) -> Option<Family> {
-    let mut best: Option<Family> = None;
-    for item in items {
-        if best.is_none_or(|current| key(item) > key(&current)) {
-            best = Some(*item);
-        }
-    }
-    best
-}
-
 /// The colours of one hue, merged.
-#[derive(Debug, Clone, Copy)]
 struct Family {
-    share: f64,
     hue: f64,
     saturation: f64,
     chroma: f64,
-    skin: bool,
     score: f64,
 }
 
@@ -244,7 +167,7 @@ fn families_of(image: &Raster) -> (f64, Vec<Family>) {
             let skin = (SKIN_HUES.0..=SKIN_HUES.1).contains(&degrees) && lightness >= SKIN_MIN_LIGHTNESS;
             let chroma = chroma_sum / share;
             let weight = if skin { SKIN_WEIGHT } else { 1.0 };
-            Family { share, hue: degrees, saturation, chroma, skin, score: share.powf(0.6) * (chroma + 0.04) * weight }
+            Family { hue: degrees, saturation, chroma, score: share.powf(0.6) * (chroma + 0.04) * weight }
         })
         .collect();
     (colourfulness, families)
@@ -296,41 +219,31 @@ mod tests {
     fn a_two_colour_image_gives_the_larger_vivid_area_as_accent() {
         // 70% blue on top, 30% red at the bottom.
         let image = solid(120, 180, |_, y| if y < 126 { [30, 60, 220] } else { [220, 40, 40] });
-        let hues = hues_of(image, BANNER_FADE).expect("colourful image");
+        let hues = hues_of(image).expect("colourful image");
         assert!(apart(hues.accent_hue, 227) < 10, "accent {}", hues.accent_hue);
-        assert!(apart(hues.secondary_hue, 0) < 10, "secondary {}", hues.secondary_hue);
-        // The banner fade band is the bottom third, all red.
-        assert!(apart(hues.tint_hue, 0) < 10, "tint {}", hues.tint_hue);
         assert!(hues.accent_saturation > 0.5);
     }
 
     #[test]
-    fn the_cover_band_is_the_middle_of_the_image() {
-        let image = solid(60, 90, |_, y| if (30..60).contains(&y) { [20, 200, 60] } else { [220, 40, 40] });
-        let hues = hues_of(image, COVER_FADE).unwrap();
-        assert!(apart(hues.tint_hue, 133) < 10, "tint {}", hues.tint_hue);
-    }
-
-    #[test]
     fn grey_and_dark_images_have_no_colour() {
-        assert_eq!(hues_of(solid(64, 64, |x, _| [(x * 4) as u8; 3]), BANNER_FADE), None);
-        assert_eq!(hues_of(solid(64, 64, |_, _| [3, 3, 6]), COVER_FADE), None);
-        assert_eq!(hues_of(solid(64, 64, |_, _| [128, 128, 128]), COVER_FADE), None);
+        assert_eq!(hues_of(solid(64, 64, |x, _| [(x * 4) as u8; 3])), None);
+        assert_eq!(hues_of(solid(64, 64, |_, _| [3, 3, 6])), None);
+        assert_eq!(hues_of(solid(64, 64, |_, _| [128, 128, 128])), None);
     }
 
     #[test]
     fn a_skin_heavy_image_picks_the_other_accent() {
         // Mostly light skin, a smaller area of vivid blue.
         let image = solid(100, 100, |x, _| if x < 70 { [250, 215, 180] } else { [30, 70, 230] });
-        let hues = hues_of(image, BANNER_FADE).unwrap();
+        let hues = hues_of(image).unwrap();
         assert!(apart(hues.accent_hue, 225) < 15, "accent {}", hues.accent_hue);
     }
 
     #[test]
     fn degenerate_images_are_none_not_a_panic() {
-        assert_eq!(hues_of(Raster { width: 0, height: 0, rgb: Vec::new() }, BANNER_FADE), None);
-        assert_eq!(hues_of(Raster { width: 4, height: 4, rgb: vec![0; 5] }, BANNER_FADE), None);
-        assert_eq!(hues_of(solid(1, 1, |_, _| [200, 30, 30]), BANNER_FADE).map(|h| apart(h.accent_hue, 0) < 5), Some(true));
+        assert_eq!(hues_of(Raster { width: 0, height: 0, rgb: Vec::new() }), None);
+        assert_eq!(hues_of(Raster { width: 4, height: 4, rgb: vec![0; 5] }), None);
+        assert_eq!(hues_of(solid(1, 1, |_, _| [200, 30, 30])).map(|h| apart(h.accent_hue, 0) < 5), Some(true));
     }
 
     #[test]
@@ -355,18 +268,16 @@ mod media_tests {
     use crate::model::{Cache, Media};
 
     fn hues(accent: u16) -> Hues {
-        Hues { accent_hue: accent, accent_saturation: 0.8, secondary_hue: 10, tint_hue: 120, tint_saturation: 0.5 }
+        Hues { accent_hue: accent, accent_saturation: 0.8 }
     }
 
     #[test]
     fn the_seed_prefers_extracted_colours_then_cover_color_then_nothing() {
         let mut m = Media { cover_color: Some("#e4a15d".into()), ..Media::default() };
         assert_eq!(m.accent_seed(), Some([0xe4, 0xa1, 0x5d]));
-        assert_eq!(m.tint_seed(), None);
         m.palette.poster = Some(hues(240));
         let seed = m.accent_seed().unwrap();
         assert!(seed[2] > seed[0] && seed[2] > seed[1], "blue seed {seed:?}");
-        assert!(m.tint_seed().is_some());
         m.palette.banner = Some(hues(0));
         let seed = m.accent_seed().unwrap();
         assert!(seed[0] > seed[1] && seed[0] > seed[2], "the banner wins: {seed:?}");

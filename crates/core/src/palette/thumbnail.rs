@@ -10,16 +10,6 @@ pub struct Raster {
 }
 
 impl Raster {
-    /// The pixels of rows `top..bottom` as a raster of their own.
-    pub fn rows(&self, top: usize, bottom: usize) -> Raster {
-        let row_bytes = self.width * 3;
-        Raster {
-            width: self.width,
-            height: bottom - top,
-            rgb: self.rgb[top * row_bytes..bottom * row_bytes].to_vec(),
-        }
-    }
-
     /// The image shrunk to fit `max` (width, height), keeping its proportions; one already that
     /// small is returned as it is.
     pub fn thumbnail(self, max: (usize, usize)) -> Raster {
@@ -51,48 +41,29 @@ impl Raster {
     }
 
     fn resized(self, width: usize, height: usize) -> Raster {
-        let full = (0.0, 0.0, self.width as f64, self.height as f64);
-        let factor_x = ((full.2 - full.0) / width as f64 / REDUCING_GAP) as usize;
-        let factor_y = ((full.3 - full.1) / height as f64 / REDUCING_GAP) as usize;
-        let (factor_x, factor_y) = (factor_x.max(1), factor_y.max(1));
+        let (full_width, full_height) = (self.width as f64, self.height as f64);
+        let factor_x = ((full_width / width as f64 / REDUCING_GAP) as usize).max(1);
+        let factor_y = ((full_height / height as f64 / REDUCING_GAP) as usize).max(1);
         if factor_x == 1 && factor_y == 1 {
-            return resample(&self, (width, height), full);
+            return resample(&self, (width, height), (full_width, full_height));
         }
-        // The part of the image the resampling reads, widened by what its filter reaches.
-        let reach = BICUBIC_SUPPORT - 0.5;
-        let reach_x = reach * (full.2 - full.0) / width as f64;
-        let reach_y = reach * (full.3 - full.1) / height as f64;
-        let region = (
-            ((full.0 - reach_x) as i64).max(0) as usize,
-            ((full.1 - reach_y) as i64).max(0) as usize,
-            ((full.2 + reach_x).ceil() as usize).min(self.width),
-            ((full.3 + reach_y).ceil() as usize).min(self.height),
-        );
-        let reduced = self.reduced((factor_x, factor_y), region);
-        let (left, top) = (region.0 as f64, region.1 as f64);
-        let (factor_x, factor_y) = (factor_x as f64, factor_y as f64);
-        let sub = (
-            (full.0 - left) / factor_x,
-            (full.1 - top) / factor_y,
-            (full.2 - left) / factor_x,
-            (full.3 - top) / factor_y,
-        );
-        resample(&reduced, (width, height), sub)
+        let reduced = self.reduced((factor_x, factor_y));
+        // The last blocks may be cut short, so the image can end inside the last pixel.
+        resample(&reduced, (width, height), (full_width / factor_x as f64, full_height / factor_y as f64))
     }
 
-    /// Each `factor`-sized block of `region` (left, top, right, bottom) averaged into one pixel; a
-    /// block cut short by the region's edge averages what it has.
-    fn reduced(&self, factor: (usize, usize), region: (usize, usize, usize, usize)) -> Raster {
-        let (left, top, right, bottom) = region;
-        let width = (right - left).div_ceil(factor.0);
-        let height = (bottom - top).div_ceil(factor.1);
+    /// Each `factor`-sized block averaged into one pixel; a block cut short by the edge averages
+    /// what it has.
+    fn reduced(&self, factor: (usize, usize)) -> Raster {
+        let width = self.width.div_ceil(factor.0);
+        let height = self.height.div_ceil(factor.1);
         let mut rgb = Vec::with_capacity(width * height * 3);
         for block_y in 0..height {
-            let from_y = top + block_y * factor.1;
-            let to_y = bottom.min(from_y + factor.1);
+            let from_y = block_y * factor.1;
+            let to_y = self.height.min(from_y + factor.1);
             for block_x in 0..width {
-                let from_x = left + block_x * factor.0;
-                let to_x = right.min(from_x + factor.0);
+                let from_x = block_x * factor.0;
+                let to_x = self.width.min(from_x + factor.0);
                 let pixels = ((to_x - from_x) * (to_y - from_y)) as u32;
                 let multiplier = (1u32 << 24) / pixels;
                 let amend = pixels / 2;
@@ -151,10 +122,9 @@ fn bicubic(distance: f64) -> f64 {
     }
 }
 
-/// The weights that resample the span `from..to` of an axis of `size` inputs into `out` outputs.
-fn weights(size: usize, from: f64, to: f64, out: usize) -> Weights {
-    let (from, to) = (f64::from(from as f32), f64::from(to as f32));
-    let span = f64::from((to - from) as f32);
+/// The weights that resample the first `span` of an axis of `size` inputs into `out` outputs.
+fn weights(size: usize, span: f64, out: usize) -> Weights {
+    let span = f64::from(span as f32);
     let scale = span / out as f64;
     let filter_scale = scale.max(1.0);
     let support = BICUBIC_SUPPORT * filter_scale;
@@ -163,7 +133,7 @@ fn weights(size: usize, from: f64, to: f64, out: usize) -> Weights {
     let mut fixed = vec![0i32; out * kernel];
     let unit = f64::from(1u32 << PRECISION_BITS);
     for position in 0..out {
-        let center = from + (position as f64 + 0.5) * scale;
+        let center = (position as f64 + 0.5) * scale;
         let inverse = 1.0 / filter_scale;
         let first = ((center - support + 0.5) as i64).max(0) as usize;
         let last = (((center + support + 0.5) as i64).max(0) as usize).min(size);
@@ -171,10 +141,7 @@ fn weights(size: usize, from: f64, to: f64, out: usize) -> Weights {
         let mut weight: Vec<f64> = (0..count)
             .map(|x| bicubic(((x + first) as f64 - center + 0.5) * inverse))
             .collect();
-        let mut total = 0.0;
-        for value in &weight {
-            total += value;
-        }
+        let total: f64 = weight.iter().sum();
         if total != 0.0 {
             for value in &mut weight {
                 *value /= total;
@@ -200,16 +167,16 @@ fn clip(sum: i64) -> u8 {
     (sum >> PRECISION_BITS).clamp(0, 255) as u8
 }
 
-/// `source` resampled to `size` (width, height) from the span `span` (left, top, right, bottom).
-fn resample(source: &Raster, size: (usize, usize), span: (f64, f64, f64, f64)) -> Raster {
+/// `source`, up to `span` (right, bottom), resampled to `size` (width, height).
+fn resample(source: &Raster, size: (usize, usize), span: (f64, f64)) -> Raster {
     let (width, height) = size;
-    let horizontal = width != source.width || span.0 != 0.0 || span.2 != width as f64;
-    let vertical = height != source.height || span.1 != 0.0 || span.3 != height as f64;
+    let horizontal = width != source.width || span.0 != width as f64;
+    let vertical = height != source.height || span.1 != height as f64;
     let vertical_first = horizontal
         && vertical
         && (source.height as i64 - height as i64) > 2 * (source.width as i64 - width as i64);
-    let across = || weights(source.width, span.0, span.2, width);
-    let down = || weights(source.height, span.1, span.3, height);
+    let across = || weights(source.width, span.0, width);
+    let down = || weights(source.height, span.1, height);
     match (horizontal, vertical, vertical_first) {
         (true, true, true) => {
             let tall = resample_rows(source, &down(), height);

@@ -13,7 +13,7 @@ tana-core = { path = "crates/core" }
 tana-kit = { path = "crates/kit" }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.154"
-ureq = { version = "3.5.2", default-features = false, features = ["rustls", "json"] }
+ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
 strsim = "0.11"
 dirs = "6"
 notify = "8"
@@ -21,7 +21,7 @@ log = "0.4"
 anyhow = "1"
 regex-lite = "0.1"
 zune-jpeg = "0.5.15"
-zune-core = "0.5.3"
+zune-core = "0.5.4"
 jpeg-encoder = "0.7"
 zune-png = "0.5"
 libc = "0.2"

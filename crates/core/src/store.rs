@@ -12,8 +12,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::model::{Cache, UserData};
-
+use crate::model::Cache;
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name: OsString = path.file_name().map(OsString::from).unwrap_or_default();
@@ -24,7 +23,7 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 /// Reads a JSON file. Missing: the default. Corrupt: a warning, the file moved aside to
 /// `<file>.corrupt`, and the default. An error means the file is still there and may be good:
 /// it must not be overwritten (see [`move_unread_aside`]).
-fn try_load_json<T: DeserializeOwned + Default>(path: &Path) -> std::io::Result<T> {
+pub fn try_load_json<T: DeserializeOwned + Default>(path: &Path) -> std::io::Result<T> {
     let bytes = match retry_transient(|| std::fs::read(path)) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
@@ -72,6 +71,17 @@ pub fn save_json<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Writes `bytes` through a temp file and a rename, creating the folder. There is no flush to the
+/// disk: for files that can be made again, unlike [`save_json`]'s.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = with_suffix(path, ".tmp");
+    std::fs::write(&tmp, bytes)?;
+    replace_file(&tmp, path)
+}
+
 /// `rename` that replaces an existing target (on Windows, MoveFileEx with replace).
 pub fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
     retry_transient(|| std::fs::rename(from, to))
@@ -96,28 +106,6 @@ fn retry_transient<T>(mut f: impl FnMut() -> std::io::Result<T>) -> std::io::Res
 /// Windows codes: 5 access denied, 32 sharing violation, 33 lock violation.
 fn is_transient(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::PermissionDenied || matches!(e.raw_os_error(), Some(5 | 32 | 33))
-}
-
-#[cfg(test)]
-pub(crate) fn load_user_from(path: &Path) -> UserData {
-    load_json(path)
-}
-
-/// `user.json`, or why the file that is there cannot be read.
-pub fn try_load_user_from(path: &Path) -> std::io::Result<UserData> {
-    try_load_json(path)
-}
-
-pub fn save_user_to(path: &Path, user: &UserData) -> anyhow::Result<()> {
-    save_json(path, user)
-}
-
-pub fn load_cache_from(path: &Path) -> Cache {
-    load_json(path)
-}
-
-pub fn save_cache_to(path: &Path, cache: &Cache) -> anyhow::Result<()> {
-    save_json(path, cache)
 }
 
 /// How long after its last use the cache leaves the memory.
@@ -147,13 +135,13 @@ impl ParkedCache {
 
     pub fn get(&mut self) -> &Cache {
         self.used = Instant::now();
-        self.held.get_or_insert_with(|| load_cache_from(&self.file))
+        self.held.get_or_insert_with(|| load_json::<Cache>(&self.file))
     }
 
     /// The cache to change. It then stays in memory until [`Self::save`].
     pub fn edit(&mut self) -> &mut Cache {
         (self.used, self.saved) = (Instant::now(), false);
-        self.held.get_or_insert_with(|| load_cache_from(&self.file))
+        self.held.get_or_insert_with(|| load_json::<Cache>(&self.file))
     }
 
     pub fn list_synced_at(&self) -> i64 {
@@ -167,7 +155,7 @@ impl ParkedCache {
     /// Writes what changed. When it fails the cache stays in memory.
     pub fn save(&mut self) -> anyhow::Result<()> {
         if let Some(cache) = self.held.as_ref().filter(|_| !self.saved) {
-            save_cache_to(&self.file, cache)?;
+            save_json(&self.file, cache)?;
             self.saved = true;
         }
         Ok(())
@@ -229,7 +217,7 @@ pub(crate) mod testutil {
 mod tests {
     use super::testutil::TempDir;
     use super::*;
-    use crate::model::{FolderLink, LocalProgress, ListEntry, ListStatus};
+    use crate::model::{FolderLink, LocalProgress, ListEntry, ListStatus, UserData};
 
     #[test]
     fn a_parked_cache_comes_back_and_unsaved_changes_are_never_dropped() {
@@ -255,7 +243,7 @@ mod tests {
     #[test]
     fn missing_file_gives_default() {
         let dir = TempDir::new();
-        assert_eq!(load_user_from(&dir.0.join("user.json")), UserData::default());
+        assert_eq!(load_json::<UserData>(&dir.0.join("user.json")), UserData::default());
     }
 
     #[test]
@@ -263,7 +251,7 @@ mod tests {
         let dir = TempDir::new();
         let path = dir.0.join("user.json");
         std::fs::write(&path, r#"{"settings":{"anilist_user":"me","after_play":"Minimize"}}"#).unwrap();
-        let settings = load_user_from(&path).settings;
+        let settings = load_json::<UserData>(&path).settings;
         assert_eq!(settings.anilist_user, "me");
         assert_eq!(settings.after_play, crate::model::AfterPlay::Stay);
     }
@@ -274,7 +262,7 @@ mod tests {
         let path = dir.0.join("user.json");
         std::fs::write(&path, r#"{"links":{"/a/b":{"media_id":7,"manual":false,"offset":null,"auto_offset":-3}}}"#)
             .unwrap();
-        let link = &load_user_from(&path).links["/a/b"];
+        let link = &load_json::<UserData>(&path).links["/a/b"];
         assert_eq!((link.media_id, link.seen), (Some(7), None));
     }
 
@@ -289,9 +277,9 @@ mod tests {
             FolderLink { media_id: Some(7), manual: true, offset: Some(-24), ..Default::default() },
         );
         user.progress.insert("anilist:7".into(), LocalProgress { episode: 3, at: 99 });
-        save_user_to(&path, &user).unwrap();
+        save_json(&path, &user).unwrap();
         assert!(!with_suffix(&path, ".tmp").exists());
-        assert_eq!(load_user_from(&path), user);
+        assert_eq!(load_json::<UserData>(&path), user);
     }
 
     #[test]
@@ -300,10 +288,10 @@ mod tests {
         let path = dir.0.join("cache.json");
         let mut cache = Cache::default();
         cache.list.push(ListEntry { media_id: 1, status: ListStatus::Current, progress: 2, updated_at: 5 });
-        save_cache_to(&path, &cache).unwrap();
+        save_json(&path, &cache).unwrap();
         cache.list_user = "x".into();
-        save_cache_to(&path, &cache).unwrap();
-        let back = load_cache_from(&path);
+        save_json(&path, &cache).unwrap();
+        let back = load_json::<Cache>(&path);
         assert_eq!(back.list, cache.list);
         assert_eq!(back.list_user, "x");
     }
@@ -313,7 +301,7 @@ mod tests {
         let dir = TempDir::new();
         let path = dir.0.join("user.json");
         std::fs::write(&path, "{ not json").unwrap();
-        assert_eq!(load_user_from(&path), UserData::default());
+        assert_eq!(load_json::<UserData>(&path), UserData::default());
         assert!(!path.exists());
         assert_eq!(std::fs::read_to_string(dir.0.join("user.json.corrupt")).unwrap(), "{ not json");
     }
@@ -322,11 +310,11 @@ mod tests {
     fn a_file_that_cannot_be_read_is_an_error_and_is_kept() {
         let dir = TempDir::new();
         let path = dir.0.join("user.json");
-        assert_eq!(try_load_user_from(&path).unwrap(), UserData::default(), "missing is no error");
+        assert_eq!(try_load_json::<UserData>(&path).unwrap(), UserData::default(), "missing is no error");
         move_unread_aside(&path).unwrap();
         // A folder in its place: reading fails with something other than "not found".
         std::fs::create_dir(&path).unwrap();
-        assert!(try_load_user_from(&path).is_err());
+        assert!(try_load_json::<UserData>(&path).is_err());
         assert!(path.exists());
         move_unread_aside(&path).unwrap();
         assert!(!path.exists() && dir.0.join("user.json.unreadable").exists());
@@ -341,7 +329,7 @@ mod tests {
             r#"{"settings":{"library_dirs":["/tmp/Seasonal"],"anilist_user":"me"}}"#,
         )
         .unwrap();
-        let loaded = load_user_from(&path);
+        let loaded = load_json::<UserData>(&path);
         assert_eq!(loaded.settings.library_dirs, vec![PathBuf::from("/tmp/Seasonal")]);
         assert!(loaded.settings.search_roots.is_empty());
         assert_eq!(loaded.settings.anilist_user, "me");

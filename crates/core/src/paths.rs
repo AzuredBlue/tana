@@ -15,34 +15,3 @@ pub fn config_dir() -> PathBuf {
 pub fn cache_dir() -> PathBuf {
     dirs::cache_dir().unwrap_or_else(|| PathBuf::from(".")).join(APP_NAME)
 }
-
-pub fn posters_dir() -> PathBuf {
-    cache_dir().join("posters")
-}
-
-pub fn banners_dir() -> PathBuf {
-    cache_dir().join("banners")
-}
-
-/// `user.json`: settings, folder links and local progress.
-pub fn user_file() -> PathBuf {
-    config_dir().join("user.json")
-}
-
-/// `cache.json`: what AniList last told us.
-pub fn cache_file() -> PathBuf {
-    cache_dir().join("cache.json")
-}
-
-/// `boot.json`: the last shelf, for a first frame before any scan (see `boot.rs`).
-pub fn boot_file() -> PathBuf {
-    cache_dir().join("boot.json")
-}
-
-/// Creates every folder tana writes to.
-pub fn ensure_dirs() -> std::io::Result<()> {
-    for dir in [config_dir(), cache_dir(), posters_dir(), banners_dir()] {
-        std::fs::create_dir_all(dir)?;
-    }
-    Ok(())
-}

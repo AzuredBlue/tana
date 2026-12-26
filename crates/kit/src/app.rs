@@ -85,9 +85,7 @@ pub struct WindowOpts {
     /// Initial inner size, logical px.
     pub size: (f64, f64),
     pub min_size: (f64, f64),
-    /// OS decorations. Off by default: the app draws its own title bar.
-    pub decorations: bool,
-    /// Width of the invisible resize border (logical px) when there are no decorations.
+    /// Width of the invisible resize border (logical px); the window has no OS decorations.
     pub resize_border: f32,
     /// Window icon for X11 as square RGBA pixels and the side length. Wayland takes the icon
     /// from the desktop entry that matches `app_id`; Windows loads icon resource 1 of the
@@ -102,7 +100,6 @@ impl Default for WindowOpts {
             app_id: "tana".into(),
             size: (1280.0, 800.0),
             min_size: (640.0, 400.0),
-            decorations: false,
             resize_border: 6.0,
             icon_rgba: None,
         }
@@ -142,11 +139,8 @@ pub enum Key {
     Down,
     Home,
     End,
-    PageUp,
-    PageDown,
     /// The context menu key.
     Menu,
-    F(u8),
     Other,
 }
 
@@ -156,7 +150,6 @@ pub struct KeyEvent {
     /// Text this key press produces (with modifiers applied), if any.
     pub text: Option<String>,
     pub mods: Mods,
-    pub repeat: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -178,11 +171,10 @@ pub enum Cursor {
 }
 
 pub enum Event<M> {
-    /// Logical size changed.
-    Resized { w: f32, h: f32 },
+    /// Logical size changed (see [`Cx::size`]).
+    Resized,
     ScaleChanged(f32),
     KeyDown(KeyEvent),
-    KeyUp(KeyEvent),
     Ime(ImeEvent),
     MouseMove { x: f32, y: f32 },
     MouseLeave,
@@ -226,6 +218,16 @@ enum UserEvent<M> {
     Msg(M),
     Timer(u64),
     Wake,
+}
+
+impl<M> From<UserEvent<M>> for Event<M> {
+    fn from(e: UserEvent<M>) -> Event<M> {
+        match e {
+            UserEvent::Msg(m) => Event::User(m),
+            UserEvent::Timer(t) => Event::Timer(t),
+            UserEvent::Wake => Event::Wake,
+        }
+    }
 }
 
 enum ProxyInner<M: Send + 'static> {
@@ -335,6 +337,26 @@ pub struct Cx<M: Send + 'static> {
 }
 
 impl<M: Send + 'static> Cx<M> {
+    fn new(window: Option<Rc<Window>>, proxy: Proxy<M>, scale: f32, size: (f32, f32), script: bool) -> Cx<M> {
+        Cx {
+            window,
+            proxy,
+            text: Text::new(scale),
+            scale,
+            size,
+            redraw: true,
+            stop_wheel: false,
+            cursor: Cursor::Default,
+            mods: Mods::default(),
+            mouse: (-1.0, -1.0),
+            exit: false,
+            timer: None,
+            script,
+            vtimers: Vec::new(),
+            vticks: Vec::new(),
+            engine_on: false,
+        }
+    }
     /// Script mode: the script said `engine on`, so the app may start its engine thread even
     /// though there is no window.
     pub fn engine_on(&self) -> bool {
@@ -761,22 +783,8 @@ fn map_key(k: &WKey) -> Key {
             NamedKey::ArrowDown => Key::Down,
             NamedKey::Home => Key::Home,
             NamedKey::End => Key::End,
-            NamedKey::PageUp => Key::PageUp,
-            NamedKey::PageDown => Key::PageDown,
             NamedKey::Space => Key::Char(' '),
             NamedKey::ContextMenu => Key::Menu,
-            NamedKey::F1 => Key::F(1),
-            NamedKey::F2 => Key::F(2),
-            NamedKey::F3 => Key::F(3),
-            NamedKey::F4 => Key::F(4),
-            NamedKey::F5 => Key::F(5),
-            NamedKey::F6 => Key::F(6),
-            NamedKey::F7 => Key::F(7),
-            NamedKey::F8 => Key::F(8),
-            NamedKey::F9 => Key::F(9),
-            NamedKey::F10 => Key::F(10),
-            NamedKey::F11 => Key::F(11),
-            NamedKey::F12 => Key::F(12),
             _ => Key::Other,
         },
         WKey::Character(s) => s.chars().next().map(|c| Key::Char(c.to_lowercase().next().unwrap_or(c))).unwrap_or(Key::Other),
@@ -952,7 +960,7 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
             .with_title(o.title.clone())
             .with_inner_size(LogicalSize::new(o.size.0, o.size.1))
             .with_min_inner_size(LogicalSize::new(o.min_size.0, o.min_size.1))
-            .with_decorations(o.decorations);
+            .with_decorations(false);
         #[cfg(target_os = "linux")]
         {
             use winit::platform::wayland::WindowAttributesExtWayland;
@@ -1015,24 +1023,8 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
         let wayland = false;
         let scale = window.scale_factor() as f32;
         let ps = window.inner_size();
-        let mut cx = Cx {
-            window: Some(window.clone()),
-            proxy: self.proxy.clone(),
-            text: Text::new(scale),
-            scale,
-            size: (ps.width as f32 / scale, ps.height as f32 / scale),
-            redraw: true,
-            stop_wheel: false,
-            cursor: Cursor::Default,
-            mods: Mods::default(),
-            mouse: (-1.0, -1.0),
-            exit: false,
-            timer: None,
-            script: false,
-            vtimers: Vec::new(),
-            vticks: Vec::new(),
-            engine_on: false,
-        };
+        let size = (ps.width as f32 / scale, ps.height as f32 / scale);
+        let mut cx = Cx::new(Some(window.clone()), self.proxy.clone(), scale, size, false);
         trace("text ready");
         self.app.init(&mut cx);
         trace("app init done");
@@ -1107,11 +1099,7 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
             }
             return;
         }
-        self.dispatch(match ev {
-            UserEvent::Msg(m) => Event::User(m),
-            UserEvent::Timer(t) => Event::Timer(t),
-            UserEvent::Wake => Event::Wake,
-        });
+        self.dispatch(ev.into());
         self.flush(el);
     }
 
@@ -1136,12 +1124,11 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
             WindowEvent::Resized(s) => {
                 follow_monitor(st);
                 st.cx.size = (s.width as f32 / scale, s.height as f32 / scale);
-                let (w, h) = st.cx.size;
                 if (s.width, s.height) != st.painted {
                     if st.first_done {
                         st.cx.redraw = true;
                     }
-                    self.dispatch(Event::Resized { w, h });
+                    self.dispatch(Event::Resized);
                     self.flush(el);
                 }
             }
@@ -1168,14 +1155,13 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
                 let s = m.state();
                 st.cx.mods = Mods { shift: s.shift_key(), ctrl: s.control_key(), alt: s.alt_key(), logo: s.super_key() };
             }
-            WindowEvent::KeyboardInput { event, .. } => {
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 let ke = KeyEvent {
                     key: map_key(&event.key_without_modifiers()),
                     text: event.text.as_ref().map(|t| t.to_string()),
                     mods: st.cx.mods,
-                    repeat: event.repeat,
                 };
-                self.dispatch(if event.state == ElementState::Pressed { Event::KeyDown(ke) } else { Event::KeyUp(ke) });
+                self.dispatch(Event::KeyDown(ke));
                 self.flush(el);
             }
             WindowEvent::Ime(i) => {
@@ -1192,7 +1178,7 @@ impl<A: App> ApplicationHandler<UserEvent<A::Msg>> for Runner<A> {
                 st.cx.mouse = (x, y);
                 let (w, h) = st.cx.size;
                 // while the left button is held (a drag that may leave the window) there are no resize edges
-                let b = if self.opts.decorations || st.press.is_some() || st.cx.win().is_maximized() { 0.0 } else { self.opts.resize_border };
+                let b = if st.press.is_some() || st.cx.win().is_maximized() { 0.0 } else { self.opts.resize_border };
                 let edge = if b > 0.0 { edge_at(x, y, w, h, b) } else { None };
                 let was_edge = st.edge.is_some();
                 st.edge = edge;
@@ -1299,24 +1285,7 @@ fn run_headless<A: App>(mut app: A, opts: WindowOpts, out: String) {
     let scale: f32 = env("TANA_SCREENSHOT_SCALE").and_then(|s| s.parse().ok()).unwrap_or(1.0);
     let hover = env("TANA_SCREENSHOT_HOVER").and_then(|s| pair(&s, ','));
     let queue = Arc::new(Mutex::new(Vec::new()));
-    let mut cx = Cx {
-        window: None,
-        proxy: Proxy { inner: ProxyInner::Queue(queue.clone()) },
-        text: Text::new(scale),
-        scale,
-        size,
-        redraw: true,
-        stop_wheel: false,
-        cursor: Cursor::Default,
-        mods: Mods::default(),
-        mouse: (-1.0, -1.0),
-        exit: false,
-        timer: None,
-        script: false,
-        vtimers: Vec::new(),
-        vticks: Vec::new(),
-        engine_on: false,
-    };
+    let mut cx = Cx::new(None, Proxy { inner: ProxyInner::Queue(queue.clone()) }, scale, size, false);
     app.init(&mut cx);
     let (pw, ph) = ((size.0 * scale).round() as usize, (size.1 * scale).round() as usize);
     let mut buf = vec![0u32; pw * ph];
@@ -1329,14 +1298,7 @@ fn run_headless<A: App>(mut app: A, opts: WindowOpts, out: String) {
             last_event = Instant::now();
         }
         for e in events {
-            app.event(
-                &mut cx,
-                match e {
-                    UserEvent::Msg(m) => Event::User(m),
-                    UserEvent::Timer(t) => Event::Timer(t),
-                    UserEvent::Wake => Event::Wake,
-                },
-            );
+            app.event(&mut cx, e.into());
         }
         if cx.redraw {
             cx.redraw = false;

@@ -3,7 +3,7 @@
 //! cards near the visible area are drawn (and their posters decoded).
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use tana_core::library::{Shelf, Show};
 use tana_core::parse::parse_file_name;
@@ -324,19 +324,11 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
 
         if cache.shown == 0 {
             let top = y + 80.0;
-            if filter.is_empty() {
-                ui.text(Rect::new(0.0, top, w, 24.0), &format!("Nothing in {name} yet."), &BODY.s, on_surface_variant(), Align::Center);
-                let root = st.settings.library_dirs.iter().find(|r| r.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(&name))).cloned();
-                if let Some(root) = root {
-                    open_folder_button(ui, out, root, Rect::new(0.0, top + 44.0, w, 40.0));
-                }
-            } else {
-                ui.text(Rect::new(0.0, top, w, 24.0), &format!("No shows match \u{201c}{filter}\u{201d}."), &BODY.s, on_surface_variant(), Align::Center);
-                let btn = Button::new(id("clear-filter", 0), "Clear filter").variant(ButtonVariant::Filled).size(ButtonSize::S);
-                let bw = btn.width(ui);
-                if btn.show(ui, Rect::new((w - bw) / 2.0, top + 44.0, bw, 40.0)).clicked {
-                    st.filter.clear();
-                }
+            ui.text(Rect::new(0.0, top, w, 24.0), &format!("No shows match \u{201c}{filter}\u{201d}."), &BODY.s, on_surface_variant(), Align::Center);
+            let btn = Button::new(id("clear-filter", 0), "Clear filter").variant(ButtonVariant::Filled).size(ButtonSize::S);
+            let bw = btn.width(ui);
+            if btn.show(ui, Rect::new((w - bw) / 2.0, top + 44.0, bw, 40.0)).clicked {
+                st.filter.clear();
             }
             return top + 120.0 - y0;
         }
@@ -378,44 +370,18 @@ pub fn ui(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     st.library.cache = Some(cache);
 }
 
-fn open_folder_button(ui: &mut Ui, out: &mut Vec<Action>, path: impl AsRef<Path>, r: Rect) {
-    let btn = Button::new(id("open-folder", 0), "Open folder").icon(Icon::Folder).variant(ButtonVariant::Tonal).size(ButtonSize::S);
-    let w = btn.width(ui);
-    if btn.show(ui, Rect::new(r.x + (r.w - w) / 2.0, r.y, w, r.h)).clicked {
-        out.push(Action::OpenFolder(path.as_ref().to_path_buf()));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tana_core::library::{ProgressSource, ShowKey};
+    use crate::state::tests::blank_show;
+    use tana_core::library::ShowKey;
     use tana_core::model::Media;
-    use tana_core::scan::FolderScan;
 
     fn show(path: &str, category: &str, title: &str, matched: bool) -> Show {
         Show {
-            key: ShowKey::Folder(path.into()),
             title: title.into(),
             media: matched.then(|| Media { id: 1, ..Default::default() }.into()),
-            folder: Some(FolderScan { path: path.into(), name: title.into(), files: Vec::new(), modified: 0, category: category.into() }),
-            list_status: None,
-            episodes: Vec::new(),
-            extras: Vec::new(),
-            offset: 0,
-            offset_manual: false,
-            progress: 0,
-            progress_source: ProgressSource::None,
-            next_episode: None,
-            unwatched_downloaded: 0,
-            total_episodes: None,
-            last_file_at: 0,
-            last_watched_at: 0,
-            poster: None,
-            banner: None,
-            category: category.into(),
-            more_folders: Vec::new(),
-            shares_folder: false,
+            ..blank_show(ShowKey::Folder(path.into()), path, category)
         }
     }
 

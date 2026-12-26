@@ -360,27 +360,19 @@ fn hero_slot(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, shelf: &Shel
     let base = ui.pal;
     // the show's colours, crossfading if they are read while home is open (no fade when the
     // hero first appears or changes show)
-    let seed = card::show_seed(show);
+    let seed = show.accent_seed().map(rgb_u32);
     let target = hero_colours(seed, &base);
     let owner = card::poster_key(show).unwrap_or(idx as u64 | 1 << 40);
     let mut fade = HERO_FADE.take();
-    let hc = SeedFade::step(&mut fade, ui, "hero-colours", owner, fade_key(seed), target, target);
+    let hc = SeedFade::step(&mut fade, ui, "hero-colours", owner, fade_key(seed), target);
     HERO_FADE.set(fade);
     ui.p.fill_rounded_rect(r, 28.0, hc.surface_container_high);
     let banner = hero_banner(ui, st, out, shelf, show, r);
 
     // the poster (the card's decoded image: nothing extra is held for the hero)
     let poster = Rect::new(r.x + HERO_PAD, r.y + HERO_PAD, CARD_W, CARD_H);
-    let (pw, ph) = st.poster_px();
-    let image = match (card::poster_key(show), &show.poster, st.images.as_mut()) {
-        (Some(k), Some(path), Some(cache)) => {
-            if !cache.knows(k) {
-                cache.request(k, Source::Thumbed(path.clone()), pw, ph);
-            }
-            cache.get(k)
-        }
-        _ => None,
-    };
+    let px = st.poster_px();
+    let image = card::poster_image(&mut st.images, show, px);
     if !st.flight_target(&show.key, true, poster, 16.0) {
         match &image {
             Some(img) => ui.p.draw_image(img, poster, 16.0, 1.0, false),

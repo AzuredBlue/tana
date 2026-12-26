@@ -200,7 +200,7 @@ mod tests {
     #[test]
     fn a_minute_never_holds_more_than_the_budget() {
         let mut g = Governor::default();
-        // 25 requests, one second apart.
+        // 25 requests, 1.5 s apart.
         for i in 0..25 {
             assert!(g.acquire(i as f64 * 1.5).is_ok());
         }
@@ -272,7 +272,8 @@ mod tests {
     }
 
     #[test]
-    fn retry_after_is_obeyed_and_capped() {        let mut g = Governor::default();
+    fn retry_after_is_obeyed_and_capped() {
+        let mut g = Governor::default();
         let w = g.note_rate_limited(0.0, 1000.0, &RateHeaders { retry_after: Some(40.0), ..Default::default() });
         assert_eq!(w, 40.0);
         assert_eq!(g.acquire(10.0).unwrap_err().seconds, 30.0);

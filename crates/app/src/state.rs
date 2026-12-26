@@ -38,7 +38,6 @@ pub enum Sheet {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastKind {
     Info,
-    Warn,
     Error,
 }
 
@@ -88,7 +87,7 @@ impl AppState {
     }
 }
 
-/// The open gear menu of a card.
+/// The open menu of a card.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CardMenu {
     pub key: ShowKey,
@@ -115,7 +114,7 @@ pub struct AppState {
     pub status_known: bool,
     pub players: Vec<DetectedPlayer>,
     pub banners: HashMap<i32, PathBuf>,
-    /// Banners already asked for by hovering a card (asked once per run).
+    /// Banners already asked for (once per run).
     pub banners_asked: std::collections::HashSet<i32>,
     pub search_results: Option<(String, Vec<Media>)>,
 
@@ -521,17 +520,22 @@ fn migrated_key(old: &Shelf, new: &Shelf, key: &ShowKey) -> Option<ShowKey> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use tana_core::library::ProgressSource;
     use tana_core::scan::FolderScan;
 
     fn show(key: ShowKey, path: &str) -> Show {
+        blank_show(key, path, "")
+    }
+
+    /// A show named "T" with an empty folder and nothing else, for tests to fill in.
+    pub fn blank_show(key: ShowKey, path: &str, category: &str) -> Show {
         Show {
             key,
             title: "T".into(),
             media: None,
-            folder: Some(FolderScan { path: path.into(), name: "T".into(), files: Vec::new(), modified: 0, category: String::new() }),
+            folder: Some(FolderScan { path: path.into(), name: "T".into(), files: Vec::new(), modified: 0, category: category.into() }),
             list_status: None,
             episodes: Vec::new(),
             extras: Vec::new(),
@@ -546,7 +550,7 @@ mod tests {
             last_watched_at: 0,
             poster: None,
             banner: None,
-            category: String::new(),
+            category: category.into(),
             more_folders: Vec::new(),
             shares_folder: false,
         }

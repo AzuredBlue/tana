@@ -5,7 +5,7 @@ use tana_core::engine::Command;
 use tana_core::library::{Show, ShowKey};
 use tana_core::model::{Media, TitleLanguage};
 use tana_kit::ui::id;
-use tana_kit::{Align, ButtonVariant, Color, FieldAction, Icon, ListItem, Rect, Scroll, Source, TextField, Ui, shape};
+use tana_kit::{Align, ButtonVariant, Color, FieldAction, Icon, IconButton, IconVariant, ListItem, Rect, Scroll, Source, TextField, Ui, shape};
 
 use super::forms::{self, FIELD_H, ROW_H};
 use super::sheet_frame;
@@ -54,7 +54,7 @@ pub fn numbering_summary(offset: i32, manual: bool, raw: Option<u32>) -> String 
 /// The episode "Mark all watched" moves to: the show's episode count, else the highest known.
 pub fn mark_all_target(show: &Show) -> u32 {
     let known = show.episodes.iter().map(|e| e.number).max().unwrap_or(0);
-    mark_all_number(show.total_episodes.or(show.media.as_ref().and_then(|m| m.episodes)), known)
+    mark_all_number(show.total_episodes, known)
 }
 
 fn mark_all_number(total: Option<u32>, known: u32) -> u32 {
@@ -175,7 +175,8 @@ fn entry_section(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>, show: &S
         FieldAction::Escape => out.push(Action::CloseSheet),
         _ => {}
     }
-    if ui.tonal_icon_button(id("ss-search-go", 0), Rect::new(fr.right() + 8.0, fr.y + 8.0, 40.0, 40.0), Icon::Search, !search.text().trim().is_empty()).clicked {
+    let button = IconButton::new(id("ss-search-go", 0), Icon::Search).variant(IconVariant::Tonal).fit(40.0).enabled(!search.text().trim().is_empty());
+    if button.show(ui, Rect::new(fr.right() + 8.0, fr.y + 8.0, 40.0, 40.0)).clicked {
         go = true;
     }
     y += h + forms::ROW_GAP;

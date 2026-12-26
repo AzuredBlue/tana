@@ -224,12 +224,7 @@ impl Text {
     pub fn index_at(&mut self, s: &str, st: &TextStyle, x: f32) -> usize {
         let g = self.layout(s, st.size * self.scale, st);
         let xp = x * self.scale;
-        for (i, c) in g.iter().enumerate() {
-            if xp < c.x + c.adv / 2.0 {
-                return g[i].byte;
-            }
-        }
-        s.len()
+        g.iter().find(|c| xp < c.x + c.adv / 2.0).map_or(s.len(), |c| c.byte)
     }
 
     // ---- drawing --------------------------------------------------------------------------

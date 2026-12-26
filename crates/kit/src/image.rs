@@ -109,7 +109,7 @@ mod mapped {
     }
 }
 
-/// Decodes a JPEG to RGB bytes (always 3 channels), freeing nothing else; returns (rgb, w, h).
+/// Decodes a JPEG to RGB bytes (always 3 channels); returns (rgb, w, h).
 fn decode_rgb(data: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     let opts = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
     let mut dec = JpegDecoder::new_with_options(ZCursor::new(data), opts);
@@ -407,7 +407,7 @@ impl ImageCache {
 
     /// Queues a decode to `w` x `h` physical px (cover crop). No-op when cached, pending or failed.
     pub fn request(&mut self, key: u64, src: Source, w: u32, h: u32) {
-        if self.map.contains_key(&key) || self.pending.contains(&key) || self.failed.contains(&key) {
+        if self.knows(key) {
             return;
         }
         if self.tx.is_none() {
@@ -425,7 +425,9 @@ impl ImageCache {
     fn spawn_worker(&self, rx: Arc<Mutex<Receiver<Job>>>) {
         let done = self.done.clone();
         let wake = self.wake.clone();
-        let r = std::thread::Builder::new().name("kit-image".into()).stack_size(256 * 1024).spawn(move || {
+        // Without a worker nothing can decode: requests stay pending and the UI keeps showing
+        // placeholders.
+        let _ = std::thread::Builder::new().name("kit-image".into()).stack_size(256 * 1024).spawn(move || {
             loop {
                 let Ok(job) = rx.lock().unwrap().recv() else { break };
                 let (img, thumb) = load(job.src, job.w, job.h);
@@ -452,10 +454,6 @@ impl ImageCache {
                 }
             }
         });
-        if r.is_err() {
-            // Without a worker nothing can decode; requests stay pending forever, which is
-            // harmless for a UI that simply keeps showing placeholders.
-        }
     }
 
     /// Moves finished decodes into the cache; returns the keys that became available.
@@ -488,11 +486,12 @@ impl ImageCache {
                 }
             }
         }
-        self.evict();
+        self.trim();
         keys
     }
 
-    fn evict(&mut self) {
+    /// Drops least recently used images until the budget holds (after `set_budget` shrank it).
+    pub fn trim(&mut self) {
         while self.bytes > self.budget && self.map.len() > 1 {
             let Some((&k, _)) = self.map.iter().min_by_key(|(_, e)| e.tick) else { break };
             if let Some(e) = self.map.remove(&k) {
@@ -518,11 +517,6 @@ impl ImageCache {
     /// the next `poll`.
     pub fn set_budget(&mut self, bytes: usize) {
         self.budget = bytes;
-    }
-
-    /// Drops least recently used images until the budget holds (after `set_budget` shrank it).
-    pub fn trim(&mut self) {
-        self.evict();
     }
 }
 

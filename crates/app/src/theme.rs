@@ -162,12 +162,12 @@ pub struct SeedFade {
 
 impl SeedFade {
     /// This frame's scheme for `owner` (e.g. the show) seeded with `seed`: `target` is that
-    /// seed's scheme, `start` what a new owner fades in from (pass `target` for no fade).
-    pub fn step(slot: &mut Option<SeedFade>, ui: &mut Ui, key: &str, owner: u64, seed: Option<u32>, start: Palette, target: Palette) -> Palette {
+    /// seed's scheme. A new owner starts at it, with no fade.
+    pub fn step(slot: &mut Option<SeedFade>, ui: &mut Ui, key: &str, owner: u64, seed: Option<u32>, target: Palette) -> Palette {
         let generation = slot.map_or(0, |s| s.generation);
         let s = match slot {
             Some(s) if s.owner == owner => s,
-            _ => slot.insert(SeedFade { owner, seed, from: start, shown: start, generation: generation.wrapping_add(1) }),
+            _ => slot.insert(SeedFade { owner, seed, from: target, shown: target, generation: generation.wrapping_add(1) }),
         };
         if s.seed != seed {
             (s.from, s.seed, s.generation) = (s.shown, seed, s.generation.wrapping_add(1));
@@ -235,7 +235,6 @@ roles!(
     on_primary,
     primary_container,
     on_primary_container,
-    secondary,
     secondary_container,
     on_secondary_container,
     tertiary,
@@ -244,7 +243,6 @@ roles!(
     surface,
     on_surface,
     on_surface_variant,
-    surface_container_lowest,
     surface_container_low,
     surface_container,
     surface_container_high,
@@ -280,7 +278,6 @@ pub const POSTER_RADIUS: f32 = 16.0;
 // ---- type (the M3 scale, `Ty` = style + line height) ------------------------------------------
 
 pub const WORDMARK: Ty = ty::TITLE_LARGE;
-pub const NAV_TAB: Ty = ty::TITLE_SMALL;
 pub const PAGE_TITLE: Ty = ty::HEADLINE_SMALL;
 /// Section titles, drawn in `primary`.
 pub const ROW_HEADING: Ty = ty::TITLE_LARGE;
@@ -289,13 +286,11 @@ pub const CARD_TITLE: Ty = ty::TITLE_SMALL;
 pub const CARD_META: Ty = ty::BODY_SMALL;
 pub const POSTER_NAME: Ty = ty::TITLE_LARGE;
 pub const BODY: Ty = ty::BODY_LARGE;
-pub const UI_MED: Ty = ty::LABEL_LARGE;
 pub const UI: Ty = ty::BODY_MEDIUM;
 pub const HINT: Ty = ty::BODY_SMALL;
 pub const SHOW_TITLE: Ty = ty::DISPLAY_SMALL;
 pub const SHOW_ALT_TITLE: Ty = Ty::new(Weight::Medium, 16.0, 24.0);
 pub const LABEL_MEDIUM: Ty = ty::LABEL_MEDIUM;
-pub const LABEL_LARGE: Ty = ty::LABEL_LARGE;
 /// The continue hero's title.
 pub const HERO_TITLE: Ty = ty::HEADLINE_LARGE;
 

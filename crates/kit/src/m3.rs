@@ -1,7 +1,6 @@
 //! More Material 3 components on top of `Ui`: switch, radio, lists with leading icons and
 //! supporting text, and the filled text field with a floating label. Colours come
-//! from the palette roles. Shapes stay in the square Expressive family: switch tracks and
-//! handles are rounded squares, not pills.
+//! from the palette roles.
 
 use crate::app::Cursor;
 use crate::icons::Icon;
@@ -198,7 +197,7 @@ pub fn fill_burst(p: &mut crate::paint::Painter, cx: f32, cy: f32, r: f32, lobes
 
 impl Ui<'_, '_> {
     /// An M3 switch whose track is `r` (52 x 32 is the M3 size). The handle grows from 16 to 24
-    /// when on and to 28 while pressed; track and handle are rounded squares. Returns the click.
+    /// when on and to 28 while pressed. Returns the click.
     pub fn switch(&mut self, id: Id, r: Rect, on: bool) -> Response {
         let pal = self.pal;
         let resp = self.control(id, r);
@@ -390,10 +389,6 @@ impl Ui<'_, '_> {
             placeholder: if labeled && !floated { Color::TRANSPARENT } else { pal.on_surface_variant },
             selection: pal.primary.fade(0.38),
             caret: pal.primary,
-            bg: Color::TRANSPARENT,
-            border: Color::TRANSPARENT,
-            border_focus: Color::TRANSPARENT,
-            radius: rad,
             pad: lead_pad.max(trail_pad),
         };
         // the whole container is the hit area

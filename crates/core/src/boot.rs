@@ -62,25 +62,9 @@ pub fn encode(shelf: &Shelf, settings: &Settings) -> Option<Vec<u8>> {
     serde_json::to_vec(&out).ok()
 }
 
-/// Writes through a temp file and a rename, without `fsync`: losing the file in a crash only
-/// costs a slower first frame.
-pub fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, bytes)?;
-    crate::store::replace_file(&tmp, path)
-}
-
 /// Reads the boot file. One read and one parse; nothing else touches the disk.
 pub fn load(path: &Path) -> Option<Boot> {
     let bytes = std::fs::read(path).ok()?;
-    let built_at = std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs() as i64);
     let file: In = serde_json::from_slice(&bytes).ok()?;
     if file.version != VERSION {
         return None;
@@ -89,7 +73,6 @@ pub fn load(path: &Path) -> Option<Boot> {
         shows: file.shows,
         unlinked_folders: file.unlinked_folders,
         missing_dirs: file.missing_dirs,
-        built_at,
         provisional: true,
         ..Default::default()
     };
@@ -140,9 +123,9 @@ mod tests {
     fn a_shelf_comes_back_provisional_without_the_heavy_parts() {
         let dir = TempDir::new();
         let file = dir.0.join("boot.json");
-        let shelf = Shelf { shows: vec![show()], built_at: 99, ..Default::default() };
+        let shelf = Shelf { shows: vec![show()], ..Default::default() };
         let settings = Settings { anilist_user: "someone".into(), ..Default::default() };
-        write(&file, &encode(&shelf, &settings).unwrap()).unwrap();
+        std::fs::write(&file, encode(&shelf, &settings).unwrap()).unwrap();
 
         let boot = load(&file).unwrap();
         assert_eq!(boot.settings, settings);

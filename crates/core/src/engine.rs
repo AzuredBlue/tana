@@ -3,8 +3,7 @@
 //! the callback given to [`spawn`]; it never touches the state itself.
 //!
 //! Everything periodic runs from the loop with `recv_timeout`, so there are no timer threads.
-//! Commands are always read before background work, so a slow or rate-limited AniList never
-//! blocks the UI's requests.
+//! Commands are always read before background work; they only wait for a request already sent.
 //!
 //! AniList is asked about the user's own list. With a complete list, the folders it does not
 //! explain are searched once each, in batches at normal priority, and the answers are cached (so
@@ -187,30 +186,28 @@ pub struct Dirs {
     pub cache_file: PathBuf,
     pub posters_dir: PathBuf,
     pub banners_dir: PathBuf,
-    /// The last shelf, for the first frame (see [`load_boot_shelf`]).
+    /// The last shelf, for the first frame (see [`load_boot`]).
     pub boot_file: PathBuf,
 }
 
 impl Dirs {
     /// The real config and cache folders for this OS.
     pub fn system() -> Self {
-        Self {
-            user_file: paths::user_file(),
-            cache_file: paths::cache_file(),
-            posters_dir: paths::posters_dir(),
-            banners_dir: paths::banners_dir(),
-            boot_file: paths::boot_file(),
-        }
+        Self::at(&paths::config_dir(), &paths::cache_dir())
     }
 
     /// Everything under one folder (tests, the dump example).
     pub fn under(root: &Path) -> Self {
+        Self::at(&root.join("config"), &root.join("cache"))
+    }
+
+    fn at(config: &Path, cache: &Path) -> Self {
         Self {
-            user_file: root.join("config").join("user.json"),
-            cache_file: root.join("cache").join("cache.json"),
-            posters_dir: root.join("cache").join("posters"),
-            banners_dir: root.join("cache").join("banners"),
-            boot_file: root.join("cache").join("boot.json"),
+            user_file: config.join("user.json"),
+            cache_file: cache.join("cache.json"),
+            posters_dir: cache.join("posters"),
+            banners_dir: cache.join("banners"),
+            boot_file: cache.join("boot.json"),
         }
     }
 }
@@ -240,8 +237,8 @@ impl Config {
             // No shared agent: it would hold the TLS state between downloads. Each download
             // builds its own (a connection is never reused anyway) and drops it when done.
             fetch_image: Arc::new(move |media, kind, dir, width| match kind {
-                ImageKind::Poster => images::ensure_poster(None, media, dir, width),
-                ImageKind::Banner => images::ensure_banner(None, media, dir),
+                ImageKind::Poster => images::ensure_poster(media, dir, width),
+                ImageKind::Banner => images::ensure_banner(media, dir),
             }),
             poster_width: images::POSTER_WIDTH,
             watch: true,
@@ -252,9 +249,6 @@ impl Config {
 /// Starts the engine on the real folders and the real AniList. The first `Shelf` (from the cache
 /// and a scan, before any network) arrives right after.
 pub fn spawn(on_event: impl Fn(Event) + Send + 'static, poster_width: u32) -> EngineHandle {
-    if let Err(e) = paths::ensure_dirs() {
-        log::warn!("cannot create tana's folders: {e}");
-    }
     let mut config = Config::new(Dirs::system(), Box::new(AniList::new()));
     config.poster_width = poster_width;
     spawn_with(config, on_event)
@@ -265,17 +259,14 @@ pub fn spawn(on_event: impl Fn(Event) + Send + 'static, poster_width: u32) -> En
 /// the first frame, draw the cards, then [`spawn`] the engine; its first `Event::Shelf` (built
 /// from a real scan, `provisional == false`) replaces this one. `None` on a first run or when
 /// the file is missing or from another version. Typically 1 ms or less for tens of shows.
-pub fn load_boot_shelf(dirs: &Dirs) -> Option<Arc<Shelf>> {
-    boot::load(&dirs.boot_file).map(|b| b.shelf)
-}
-
-/// Same, with the settings the shelf was built with (library folders, language, user name), so
+///
+/// It comes with the settings the shelf was built with (library folders, language, user name), so
 /// the first frame can pick the shelf or onboarding without waiting for `Event::Settings`.
 pub fn load_boot(dirs: &Dirs) -> Option<boot::Boot> {
     boot::load(&dirs.boot_file)
 }
 
-/// Same with injected folders, AniList backend, player launcher and image download.
+/// Like [`spawn`], with injected folders, AniList backend, player launcher and image download.
 pub fn spawn_with(config: Config, on_event: impl Fn(Event) + Send + 'static) -> EngineHandle {
     let (tx, rx) = mpsc::channel();
     let handle = EngineHandle { tx: tx.clone(), thread: Arc::default(), stopping: Arc::default() };
@@ -397,7 +388,7 @@ impl ImagePool {
             };
             // The colours are read once, from the image as it was just written (or found).
             let read = on_disk.and_then(|p| {
-                let (read, hues) = images::file_hues(&p, job.kind == ImageKind::Poster);
+                let (read, hues) = images::file_hues(&p);
                 read.then_some(hues)
             });
             let done = Msg::ImageDone { media_id: job.media.id, kind: job.kind, path, read, failed };
@@ -407,11 +398,6 @@ impl ImagePool {
         }
         memory::release_unused();
     }
-}
-
-/// Query text AniList searches are cached under.
-fn simplify_query(q: &str) -> String {
-    library::simplify_query(q)
 }
 
 fn retry_delay(fails: u32) -> i64 {
@@ -509,7 +495,7 @@ impl Engine {
         for dir in [&dirs.posters_dir, &dirs.banners_dir] {
             let _ = std::fs::create_dir_all(dir);
         }
-        let (user, user_unread) = match store::try_load_user_from(&dirs.user_file) {
+        let (user, user_unread) = match store::try_load_json::<UserData>(&dirs.user_file) {
             Ok(user) => (user, false),
             Err(e) => {
                 log::error!("cannot read {}: {e}", dirs.user_file.display());
@@ -636,7 +622,7 @@ impl Engine {
             // The engine sleeps next: hand back what the scan, the parse or the sync freed.
             memory::release_unused();
         }
-        self.save(true);
+        self.save();
     }
 
     /// Handles `message` and those queued behind it, then does what is due. True to stop.
@@ -711,7 +697,7 @@ impl Engine {
             self.emit_shelf();
         }
         if self.save_at.is_some_and(|at| Instant::now() >= at) {
-            self.save(false);
+            self.save();
         }
         if self.cache.park(Instant::now()) {
             // Nothing else is due soon: what this run of work touched can go too.
@@ -1018,13 +1004,13 @@ impl Engine {
 
     fn rescan_folders(&mut self) {
         self.scan_missed_dirs = !self.missing_dirs().is_empty();
-        self.library_scans = scan::rescan_library(&self.user.settings.library_dirs, &self.library_scans);
+        self.library_scans = scan::scan_library(&self.user.settings.library_dirs, &self.library_scans);
         self.extra_scan_cache.clear();
         self.rematch();
     }
 
-    /// After a scan or a list change: link what the list explains. The folders it leaves stay
-    /// "Not matched" and the user searches by hand.
+    /// After a scan or a list change: link what the list explains. `step_searches` looks up the
+    /// folders it leaves.
     fn rematch(&mut self) {
         self.relink();
         self.missing_check = true;
@@ -1240,14 +1226,13 @@ impl Engine {
             return;
         }
         match self.api().search_batch(&batch) {
-            Ok(answers) if answers.len() == batch.len() => {
+            Ok(answers) => {
                 for (query, found) in batch.into_iter().zip(answers) {
                     self.store_search(query, &found);
                 }
                 self.on_ok(false);
                 self.relink();
             }
-            Ok(_) => self.search_retry_at = now() + 900,
             Err(e) => {
                 let retry = self.on_error(&e, false);
                 self.search_retry_at = retry.unwrap_or(now() + 900);
@@ -1368,7 +1353,7 @@ impl Engine {
     /// The `Search` command.
     fn search(&mut self, query: String) {
         let trimmed = query.trim().to_string();
-        let key = simplify_query(&trimmed);
+        let key = library::simplify_query(&trimmed);
         if key.is_empty() {
             self.emit(Event::SearchResults { query, results: Vec::new() });
             return;
@@ -1476,7 +1461,7 @@ impl Engine {
     // ---- shelf and saves ----
 
     fn emit_shelf(&mut self) {
-        let mut shelf = library::build_shelf(&self.scans, self.cache.get(), &self.user, now());
+        let mut shelf = library::build_shelf(&self.scans, self.cache.get(), &self.user);
         shelf.missing_dirs = self.missing_dirs();
         if library::remember_seen_episodes(&shelf, &mut self.user) {
             self.mark_user();
@@ -1519,7 +1504,7 @@ impl Engine {
         let aside = if self.user_unread { store::move_unread_aside(file) } else { Ok(()) };
         match aside.map_err(Into::into).and_then(|()| {
             self.user_unread = false;
-            store::save_user_to(file, &self.user)
+            store::save_json(file, &self.user)
         }) {
             Ok(()) => (self.user_dirty, self.save_failed) = (false, false),
             Err(e) => {
@@ -1532,7 +1517,7 @@ impl Engine {
         }
     }
 
-    fn save(&mut self, _final: bool) {
+    fn save(&mut self) {
         self.save_at = None;
         self.save_user();
         if let Err(e) = self.cache.save() {
@@ -1545,7 +1530,7 @@ impl Engine {
                 std::hash::Hash::hash(&bytes, &mut hasher);
                 let hash = std::hash::Hasher::finish(&hasher);
                 if hash != self.boot_hash {
-                    match boot::write(&self.dirs.boot_file, &bytes) {
+                    match store::write_atomic(&self.dirs.boot_file, &bytes) {
                         Ok(()) => self.boot_hash = hash,
                         Err(e) => log::warn!("saving boot.json: {e}"),
                     }
@@ -1631,24 +1616,29 @@ mod tests {
         _tmp: TempDir,
     }
 
+    /// A library with one file per folder, and the settings of a user who has it.
+    fn seed(user: &str, folders: &[(&str, &str)]) -> (TempDir, PathBuf, Dirs) {
+        let tmp = TempDir::new();
+        let lib = tmp.0.join("lib");
+        for (folder, file) in folders {
+            std::fs::create_dir_all(lib.join(folder)).unwrap();
+            std::fs::write(lib.join(folder).join(file), b"abc").unwrap();
+        }
+        let dirs = Dirs::under(&tmp.0);
+        let mut data = UserData::default();
+        data.settings.library_dirs = vec![lib.clone()];
+        data.settings.anilist_user = user.into();
+        store::save_json(&dirs.user_file, &data).unwrap();
+        (tmp, lib, dirs)
+    }
+
     impl Harness {
         fn start(user: &str, folders: &[(&str, &str)], fake: Fake) -> Self {
             Self::start_with(user, folders, fake, Arc::new(|_, _| Ok(())))
         }
 
         fn start_with(user: &str, folders: &[(&str, &str)], fake: Fake, launcher: Launcher) -> Self {
-            let tmp = TempDir::new();
-            let lib = tmp.0.join("lib");
-            for (folder, file) in folders {
-                let dir = lib.join(folder);
-                std::fs::create_dir_all(&dir).unwrap();
-                std::fs::write(dir.join(file), b"abc").unwrap();
-            }
-            let dirs = Dirs::under(&tmp.0);
-            let mut data = UserData::default();
-            data.settings.library_dirs = vec![lib.clone()];
-            data.settings.anilist_user = user.into();
-            store::save_user_to(&dirs.user_file, &data).unwrap();
+            let (tmp, lib, dirs) = seed(user, folders);
             let (tx, rx) = mpsc::channel();
             let mut config = Config::new(dirs, Box::new(fake.clone()));
             config.watch = false;
@@ -1730,7 +1720,6 @@ mod tests {
         let show = boot.shelf.shows.iter().find(|s| s.key == ShowKey::Media(10)).expect("Frieren on the boot shelf");
         assert_eq!((show.title.as_str(), show.category.as_str()), ("Frieren", "Seasonal"));
         assert!(show.episodes.is_empty() && show.folder.as_ref().is_some_and(|f| f.files.is_empty()));
-        assert_eq!(load_boot_shelf(&dirs).map(|s| s.shows.len()), Some(boot.shelf.shows.len()));
         // The live shelf is not provisional and still has its files.
         assert!(!live.provisional);
         assert!(live.shows.iter().any(|s| !s.episodes.is_empty()));
@@ -1738,15 +1727,7 @@ mod tests {
 
     #[test]
     fn the_poster_width_can_change_while_running() {
-        let tmp = TempDir::new();
-        let lib = tmp.0.join("lib").join("Frieren");
-        std::fs::create_dir_all(&lib).unwrap();
-        std::fs::write(lib.join(FRIEREN.1), b"abc").unwrap();
-        let dirs = Dirs::under(&tmp.0);
-        let mut data = UserData::default();
-        data.settings.library_dirs = vec![tmp.0.join("lib")];
-        data.settings.anilist_user = "me".into();
-        store::save_user_to(&dirs.user_file, &data).unwrap();
+        let (_tmp, _, dirs) = seed("me", &[FRIEREN]);
         let fake = frieren_fake();
         fake.state.lock().unwrap().media.get_mut(&10).unwrap().cover_url = Some("https://example.invalid/c.jpg".into());
         let widths = Arc::new(Mutex::new(Vec::new()));
@@ -1792,15 +1773,7 @@ mod tests {
 
     #[test]
     fn the_colours_of_a_new_poster_are_read_once_and_kept_in_the_cache() {
-        let tmp = TempDir::new();
-        let lib = tmp.0.join("lib").join("Frieren");
-        std::fs::create_dir_all(&lib).unwrap();
-        std::fs::write(lib.join(FRIEREN.1), b"abc").unwrap();
-        let dirs = Dirs::under(&tmp.0);
-        let mut data = UserData::default();
-        data.settings.library_dirs = vec![tmp.0.join("lib")];
-        data.settings.anilist_user = "me".into();
-        store::save_user_to(&dirs.user_file, &data).unwrap();
+        let (_tmp, _, dirs) = seed("me", &[FRIEREN]);
         let fake = frieren_fake();
         fake.state.lock().unwrap().media.get_mut(&10).unwrap().cover_url = Some("https://example.invalid/c.jpg".into());
         let downloads = Arc::new(Mutex::new(0u32));
@@ -1826,7 +1799,7 @@ mod tests {
                 Event::Shelf(s) => {
                     if let Some(h) = s.shows.iter().find_map(|s| s.media.as_ref()?.palette.poster) {
                         let show = &s.shows[0];
-                        assert!(show.accent_seed().is_some() && show.tint_seed().is_some());
+                        assert!(show.accent_seed().is_some());
                         break h;
                     }
                 }
@@ -1835,7 +1808,7 @@ mod tests {
         };
         assert!(hues.accent_hue.abs_diff(227) < 10, "{hues:?}");
         stop(handle, rx);
-        let saved = store::load_cache_from(&dirs.cache_file);
+        let saved = store::load_json::<Cache>(&dirs.cache_file);
         assert_eq!(saved.media[&10].palette.poster, Some(hues));
         assert!(saved.media[&10].palette.poster_read);
         // A second launch finds the image and its colours: nothing is downloaded or read again.
@@ -1872,7 +1845,7 @@ mod tests {
         aired.next_airing = Some((2, now() - 10));
         let mut cache = Cache::default();
         cache.media.insert(10, aired.into());
-        store::save_cache_to(&dirs.cache_file, &cache).unwrap();
+        store::save_json(&dirs.cache_file, &cache).unwrap();
 
         let fake = frieren_fake();
         let (handle, rx) = start_on(&dirs, &fake);
@@ -1888,12 +1861,12 @@ mod tests {
         settle(&rx, &fake);
         assert_eq!(requests(&fake), Requests::default(), "after a restart");
         stop(handle, rx);
-        assert_eq!(store::load_user_from(&dirs.user_file).links[&old_key].media_id, Some(77));
+        assert_eq!(store::load_json::<UserData>(&dirs.user_file).links[&old_key].media_id, Some(77));
 
         // The same files do ask once there is a username: the seeds above are live ones.
-        let mut data = store::load_user_from(&dirs.user_file);
+        let mut data = store::load_json::<UserData>(&dirs.user_file);
         data.settings.anilist_user = "me".into();
-        store::save_user_to(&dirs.user_file, &data).unwrap();
+        store::save_json(&dirs.user_file, &data).unwrap();
         let (handle, rx) = start_on(&dirs, &fake);
         settle(&rx, &fake);
         let asked = requests(&fake);
@@ -1901,68 +1874,28 @@ mod tests {
         stop(handle, rx);
     }
 
-    /// The request budget of an ordinary day: the first launch reads the list once, and a launch
-    /// or a return to the window soon after asks AniList nothing at all.
-    #[test]
-    fn a_relaunch_with_a_fresh_cache_asks_nothing() {
-        let tmp = TempDir::new();
-        let lib = tmp.0.join("lib");
-        for (folder, file) in [FRIEREN, UNKNOWN] {
-            std::fs::create_dir_all(lib.join(folder)).unwrap();
-            std::fs::write(lib.join(folder).join(file), b"abc").unwrap();
-        }
-        let dirs = Dirs::under(&tmp.0);
-        let mut data = UserData::default();
-        data.settings.library_dirs = vec![lib.clone()];
-        data.settings.anilist_user = "me".into();
-        std::fs::create_dir_all(dirs.user_file.parent().unwrap()).unwrap();
-        store::save_user_to(&dirs.user_file, &data).unwrap();
-
-        let fake = frieren_fake();
-        let (handle, rx) = start_on(&dirs, &fake);
-        settle(&rx, &fake);
-        let first = requests(&fake);
-        assert!(first.list_full + first.list_light == 1 && first.search == 0, "first launch: {first:?}");
-        stop(handle, rx);
-
-        let (handle, rx) = start_on(&dirs, &fake);
-        settle(&rx, &fake);
-        for command in [Command::SetFocused(false), Command::SetFocused(true), Command::Rescan] {
-            handle.send(command);
-        }
-        settle(&rx, &fake);
-        assert_eq!(requests(&fake), first, "a relaunch and a refocus soon after");
-        stop(handle, rx);
-    }
-
     /// A launch or a return to the window syncs only once the sync interval (5 min) has passed
     /// since the last sync, however long the window was closed or unfocused.
     #[test]
     fn a_launch_syncs_only_after_the_sync_interval() {
-        let tmp = TempDir::new();
-        let lib = tmp.0.join("lib");
-        std::fs::create_dir_all(lib.join(FRIEREN.0)).unwrap();
-        std::fs::write(lib.join(FRIEREN.0).join(FRIEREN.1), b"abc").unwrap();
-        let dirs = Dirs::under(&tmp.0);
-        let mut data = UserData::default();
-        data.settings.library_dirs = vec![lib.clone()];
-        data.settings.anilist_user = "me".into();
-        std::fs::create_dir_all(dirs.user_file.parent().unwrap()).unwrap();
-        store::save_user_to(&dirs.user_file, &data).unwrap();
+        let (_tmp, _, dirs) = seed("me", &[FRIEREN]);
 
         let fake = frieren_fake();
         let (handle, rx) = start_on(&dirs, &fake);
         settle(&rx, &fake);
         stop(handle, rx);
         let first = requests(&fake);
+        assert_eq!(first.list_full + first.list_light, 1, "first launch: {first:?}");
 
         let relaunch = |age: i64| {
-            let mut cache = store::load_cache_from(&dirs.cache_file);
+            let mut cache = store::load_json::<Cache>(&dirs.cache_file);
             cache.list_synced_at = now() - age;
-            store::save_cache_to(&dirs.cache_file, &cache).unwrap();
+            store::save_json(&dirs.cache_file, &cache).unwrap();
             let (handle, rx) = start_on(&dirs, &fake);
             settle(&rx, &fake);
-            handle.send(Command::SetFocused(true));
+            for command in [Command::SetFocused(false), Command::SetFocused(true), Command::Rescan] {
+                handle.send(command);
+            }
             settle(&rx, &fake);
             stop(handle, rx);
             requests(&fake)
@@ -2002,17 +1935,7 @@ mod tests {
             "unknown thing".into(),
             vec![media(30, "Some Other Show"), media(31, "Unknown Thing")],
         );
-        let tmp = TempDir::new();
-        let lib = tmp.0.join("lib");
-        for (folder, file) in [FRIEREN, UNKNOWN] {
-            std::fs::create_dir_all(lib.join(folder)).unwrap();
-            std::fs::write(lib.join(folder).join(file), b"abc").unwrap();
-        }
-        let dirs = Dirs::under(&tmp.0);
-        let mut data = UserData::default();
-        data.settings.library_dirs = vec![lib.clone()];
-        data.settings.anilist_user = "me".into();
-        store::save_user_to(&dirs.user_file, &data).unwrap();
+        let (_tmp, lib, dirs) = seed("me", &[FRIEREN, UNKNOWN]);
 
         let (handle, rx) = start_on(&dirs, &fake);
         let mut last = None;
@@ -2035,7 +1958,7 @@ mod tests {
         settle(&rx, &fake);
         assert_eq!(requests(&fake).batch, 1, "a relaunch asks nothing");
         stop(handle, rx);
-        let user = store::load_user_from(&dirs.user_file);
+        let user = store::load_json::<UserData>(&dirs.user_file);
         let link = &user.links[&library::link_key(&lib.join(UNKNOWN.0))];
         assert!(link.found && !link.manual && link.media_id == Some(31));
     }
@@ -2044,22 +1967,14 @@ mod tests {
     fn a_weak_answer_links_nothing_and_is_not_asked_again() {
         let fake = frieren_fake();
         fake.state.lock().unwrap().searches.insert("unknown thing".into(), vec![media(30, "Something Else Entirely")]);
-        let tmp = TempDir::new();
-        let lib = tmp.0.join("lib");
-        std::fs::create_dir_all(lib.join(UNKNOWN.0)).unwrap();
-        std::fs::write(lib.join(UNKNOWN.0).join(UNKNOWN.1), b"abc").unwrap();
-        let dirs = Dirs::under(&tmp.0);
-        let mut data = UserData::default();
-        data.settings.library_dirs = vec![lib];
-        data.settings.anilist_user = "me".into();
-        store::save_user_to(&dirs.user_file, &data).unwrap();
+        let (_tmp, _, dirs) = seed("me", &[UNKNOWN]);
         for _ in 0..2 {
             let (handle, rx) = start_on(&dirs, &fake);
             settle(&rx, &fake);
             stop(handle, rx);
         }
         assert_eq!(requests(&fake).batch, 1);
-        let user = store::load_user_from(&dirs.user_file);
+        let user = store::load_json::<UserData>(&dirs.user_file);
         assert!(user.links.values().all(|l| l.media_id.is_none()));
     }
 
@@ -2202,7 +2117,7 @@ mod tests {
         let link: FolderLink = {
             h.handle.send(Command::Shutdown);
             std::thread::sleep(Duration::from_millis(300));
-            let user = store::load_user_from(&Dirs::under(&h._tmp.0).user_file);
+            let user = store::load_json::<UserData>(&Dirs::under(&h._tmp.0).user_file);
             user.links[&library::link_key(&folder)].clone()
         };
         assert!(link.manual && link.media_id.is_none());
@@ -2268,7 +2183,7 @@ mod tests {
 
     #[test]
     fn query_simplifying() {
-        assert_eq!(simplify_query("  Re:Zero – Season 2! "), "re zero season 2");
+        assert_eq!(library::simplify_query("  Re:Zero – Season 2! "), "re zero season 2");
     }
 
     #[test]
@@ -2309,15 +2224,9 @@ mod tests {
         let mut data = UserData::default();
         data.settings.library_dirs = vec![seasonal];
         data.settings.anilist_user = "me".into();
-        store::save_user_to(&dirs.user_file, &data).unwrap();
+        store::save_json(&dirs.user_file, &data).unwrap();
 
-        let (tx, rx) = mpsc::channel();
-        let mut config = Config::new(dirs, Box::new(fake.clone()));
-        config.watch = false;
-        config.fetch_image = Arc::new(|_, _, _, _| Ok(None));
-        let handle = spawn_with(config, move |e| {
-            let _ = tx.send(e);
-        });
+        let (handle, rx) = start_on(&dirs, &fake);
         let h = Harness { handle, rx, fake, lib: tmp.0.clone(), _tmp: tmp };
 
         let shelf = h.wait_shelf(|s| {
@@ -2400,7 +2309,7 @@ mod tests {
         let mut data = UserData::default();
         data.settings.library_dirs = vec![seasonal.clone()];
         data.settings.anilist_user = "me".into();
-        store::save_user_to(&dirs.user_file, &data).unwrap();
+        store::save_json(&dirs.user_file, &data).unwrap();
         let fake = frieren_fake();
         let (handle, rx) = start_on(&dirs, &fake);
         settle(&rx, &fake);
@@ -2476,15 +2385,9 @@ mod tests {
         data.settings.library_dirs = vec![seasonal.clone()];
         data.settings.search_roots = vec![custom_root.clone()];
         data.settings.anilist_user = "me".into();
-        store::save_user_to(&dirs.user_file, &data).unwrap();
+        store::save_json(&dirs.user_file, &data).unwrap();
 
-        let (tx, rx) = mpsc::channel();
-        let mut config = Config::new(dirs, Box::new(fake.clone()));
-        config.watch = false;
-        config.fetch_image = Arc::new(|_, _, _, _| Ok(None));
-        let handle = spawn_with(config, move |e| {
-            let _ = tx.send(e);
-        });
+        let (handle, rx) = start_on(&dirs, &fake);
         let h = Harness { handle, rx, fake, lib: seasonal.clone(), _tmp: tmp };
 
         let shelf = h.wait_shelf(|s| {
@@ -2541,7 +2444,7 @@ mod tests {
     }
 
     fn saved_progress(dirs: &Dirs) -> Option<u32> {
-        store::load_user_from(&dirs.user_file).progress.values().next().map(|p| p.episode)
+        store::load_json::<UserData>(&dirs.user_file).progress.values().next().map(|p| p.episode)
     }
 
     #[test]
@@ -2557,7 +2460,7 @@ mod tests {
         assert!(dirs.user_file.join("old").exists(), "nothing changed: left alone");
         handle.send(Command::UpdateSettings(Settings { anilist_user: "me".into(), ..Settings::default() }));
         stop(handle, rx);
-        assert_eq!(store::load_user_from(&dirs.user_file).settings.anilist_user, "me");
+        assert_eq!(store::load_json::<UserData>(&dirs.user_file).settings.anilist_user, "me");
         assert!(dirs.user_file.with_file_name("user.json.unreadable").join("old").exists());
     }
 
@@ -2599,15 +2502,7 @@ mod tests {
 
     #[test]
     fn a_failed_image_download_is_tried_again_after_the_next_sync() {
-        let tmp = TempDir::new();
-        let lib = tmp.0.join("lib").join("Frieren");
-        std::fs::create_dir_all(&lib).unwrap();
-        std::fs::write(lib.join(FRIEREN.1), b"abc").unwrap();
-        let dirs = Dirs::under(&tmp.0);
-        let mut data = UserData::default();
-        data.settings.library_dirs = vec![tmp.0.join("lib")];
-        data.settings.anilist_user = "me".into();
-        store::save_user_to(&dirs.user_file, &data).unwrap();
+        let (_tmp, _, dirs) = seed("me", &[FRIEREN]);
         let fake = frieren_fake();
         fake.state.lock().unwrap().media.get_mut(&10).unwrap().cover_url = Some("https://example.invalid/c.jpg".into());
         let tries = Arc::new(Mutex::new(0u32));

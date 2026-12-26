@@ -54,6 +54,7 @@ impl State {
 }
 
 /// One command line to try: program and arguments.
+#[cfg_attr(windows, allow(dead_code))]
 #[derive(Debug, Clone, PartialEq)]
 pub struct Cmd {
     pub program: &'static str,
@@ -61,6 +62,7 @@ pub struct Cmd {
 }
 
 /// The tools to try, best first: kdialog first on KDE, zenity first elsewhere.
+#[cfg_attr(windows, allow(dead_code))]
 pub fn candidates(folder: bool, kde: bool, start: Option<&str>) -> Vec<Cmd> {
     let start = start.map(str::to_string);
     let kdialog = {
@@ -70,34 +72,25 @@ pub fn candidates(folder: bool, kde: bool, start: Option<&str>) -> Vec<Cmd> {
         }
         Cmd { program: "kdialog", args }
     };
-    let zenity = {
-        let mut args = vec!["--file-selection".to_string()];
+    let gtk = |program, flag: &str| {
+        let mut args = vec![flag.to_string()];
         if folder {
             args.push("--directory".into());
         }
         if let Some(s) = &start {
             args.push(format!("--filename={s}/"));
         }
-        Cmd { program: "zenity", args }
+        Cmd { program, args }
     };
-    let yad = {
-        let mut args = vec!["--file".to_string()];
-        if folder {
-            args.push("--directory".into());
-        }
-        if let Some(s) = &start {
-            args.push(format!("--filename={s}/"));
-        }
-        Cmd { program: "yad", args }
-    };
+    let (zenity, yad) = (gtk("zenity", "--file-selection"), gtk("yad", "--file"));
     if kde { vec![kdialog, zenity, yad] } else { vec![zenity, yad, kdialog] }
 }
 
 /// What a dialog printed: the first line, when there is one.
+#[cfg_attr(windows, allow(dead_code))]
 pub fn parse_output(stdout: &[u8]) -> Option<PathBuf> {
     let text = String::from_utf8_lossy(stdout);
-    let line = text.lines().next()?.trim_end_matches(['\r', '\n']);
-    let line = line.trim();
+    let line = text.lines().next()?.trim();
     if line.is_empty() { None } else { Some(PathBuf::from(line)) }
 }
 
@@ -159,7 +152,7 @@ pub fn spawn(target: Target, proxy: Proxy<Msg>, scripted: bool) {
     }
 }
 
-/// A typed path made absolute-looking and checked: `~` is the home folder, quotes are dropped.
+/// A typed path: `~` is the home folder, quotes are dropped.
 pub fn clean_typed(text: &str) -> Option<PathBuf> {
     let t = text.trim().trim_matches(['"', '\'']).trim();
     if t.is_empty() {

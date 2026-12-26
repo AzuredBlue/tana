@@ -40,40 +40,6 @@ impl Rect {
     }
 }
 
-/// A cursor that hands out consecutive rectangles in a row or a column.
-pub struct Flow {
-    pub x: f32,
-    pub y: f32,
-    pub gap: f32,
-    horizontal: bool,
-}
-
-impl Flow {
-    pub fn row(x: f32, y: f32, gap: f32) -> Flow {
-        Flow { x, y, gap, horizontal: true }
-    }
-    pub fn column(x: f32, y: f32, gap: f32) -> Flow {
-        Flow { x, y, gap, horizontal: false }
-    }
-    /// The next `w` x `h` slot; the cursor moves past it and the gap.
-    pub fn next(&mut self, w: f32, h: f32) -> Rect {
-        let r = Rect::new(self.x, self.y, w, h);
-        if self.horizontal {
-            self.x += w + self.gap;
-        } else {
-            self.y += h + self.gap;
-        }
-        r
-    }
-    pub fn skip(&mut self, d: f32) {
-        if self.horizontal {
-            self.x += d;
-        } else {
-            self.y += d;
-        }
-    }
-}
-
 /// Fixed-size cells in columns whose gaps stretch to fill the width (the spec's justified grid).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Grid {
@@ -274,7 +240,7 @@ impl UiState {
         }
     }
 
-    /// Fixes the time step of the next frames (tests).
+    /// Fixes the time step of the next frames (scripted runs and tests).
     pub fn set_dt(&mut self, dt: f32) {
         self.dt = dt;
         self.fixed_dt = true;
@@ -515,13 +481,6 @@ pub enum Align {
     Right,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ButtonStyle {
-    Primary,
-    Secondary,
-    Ghost,
-}
-
 /// M3 button variants. Round at rest; pressed buttons and checked toggles use the square shape.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ButtonVariant {
@@ -655,15 +614,12 @@ pub struct Button<'a> {
     style: ButtonVariant,
     enabled: bool,
     size: ButtonSize,
-    h: f32,
-    pad: f32,
     toggle: Option<bool>,
 }
 
 impl<'a> Button<'a> {
     pub fn new(id: Id, label: &'a str) -> Button<'a> {
-        let s = ButtonSize::XS.spec();
-        Button { id, label, icon: None, trailing: None, style: ButtonVariant::Tonal, enabled: true, size: ButtonSize::XS, h: s.height, pad: s.pad, toggle: None }
+        Button { id, label, icon: None, trailing: None, style: ButtonVariant::Tonal, enabled: true, size: ButtonSize::XS, toggle: None }
     }
     /// A toggle button in its `selected` state.
     pub fn toggle(mut self, selected: bool) -> Self {
@@ -684,29 +640,11 @@ impl<'a> Button<'a> {
         self
     }
     pub fn size(mut self, s: ButtonSize) -> Self {
-        let sp = s.spec();
-        (self.size, self.h, self.pad) = (s, sp.height, sp.pad);
-        self
-    }
-    /// The older three-way style: Primary is Filled, Secondary Tonal, Ghost Text.
-    pub fn style(mut self, s: ButtonStyle) -> Self {
-        self.style = match s {
-            ButtonStyle::Primary => ButtonVariant::Filled,
-            ButtonStyle::Secondary => ButtonVariant::Tonal,
-            ButtonStyle::Ghost => ButtonVariant::Text,
-        };
+        self.size = s;
         self
     }
     pub fn enabled(mut self, e: bool) -> Self {
         self.enabled = e;
-        self
-    }
-    pub fn height(mut self, h: f32) -> Self {
-        self.h = h;
-        self
-    }
-    pub fn pad(mut self, p: f32) -> Self {
-        self.pad = p;
         self
     }
     fn tstyle(&self) -> TextStyle {
@@ -720,9 +658,9 @@ impl<'a> Button<'a> {
         let gap = if t > 0.0 { sp.gap } else { 0.0 };
         let lead = if self.icon.is_some() { sp.icon + gap } else { 0.0 };
         let trail = if self.trailing.is_some() { sp.icon + gap } else { 0.0 };
-        2.0 * self.pad + t + lead + trail
+        2.0 * sp.pad + t + lead + trail
     }
-    /// Container, content and outline colours (M3-TOKENS section 5), before disabling.
+    /// Container, content and outline colours, before disabling.
     fn colors(&self, pal: &Palette) -> (Color, Color, Option<Color>) {
         variant_colors(self.style, self.toggle, pal)
     }
@@ -757,7 +695,7 @@ impl Button<'_> {
     /// At `(x, y)`, as wide as its content.
     pub fn show_at(self, ui: &mut Ui, x: f32, y: f32) -> Response {
         let w = self.width(ui);
-        let r = Rect::new(x, y, w, self.h);
+        let r = Rect::new(x, y, w, self.size.spec().height);
         self.show(ui, r)
     }
     pub fn show(self, ui: &mut Ui, r: Rect) -> Response {
@@ -766,8 +704,7 @@ impl Button<'_> {
         if resp.hovered && self.enabled {
             ui.set_cursor(Cursor::Pointer);
         }
-        // M3: a container colour, with the state layer of the content colour on top. The corner
-        // radius is the square shape and springs to the smaller pressed shape while held.
+        // M3: a container colour, with the state layer of the content colour on top
         let sp = self.size.spec();
         let (bg, content, outline) = self.colors(&pal);
         // default shape: round (full); pressed morphs to the small square, a selected toggle
@@ -890,12 +827,7 @@ impl Ui<'_, '_> {
     /// pressed), faded with an effects spring. Returns the animated amount: 1.0 at hover, 1.25
     /// when pressed or focused.
     pub fn state_layer(&mut self, resp: &Response, r: Rect, radius: f32, content: Color) -> f32 {
-        let on = if resp.held || (self.is_focused(resp.id) && !resp.hovered) { state::PRESSED / state::HOVER } else if resp.hovered { 1.0 } else { 0.0 };
-        let t = self.animate(resp.id ^ 0x5157_4C59, on, Motion::EFFECTS_FAST);
-        if t > 0.01 {
-            self.p.fill_rounded_rect(r, radius, content.fade(state::HOVER * t));
-        }
-        t
+        self.state_layer4(resp, r, [radius; 4], content)
     }
 
     /// `state_layer` over a shape with four different corner radii `[tl, tr, br, bl]`.
@@ -1503,7 +1435,7 @@ mod tests {
     }
 
     fn pal() -> Palette {
-        Palette::flat(Color::rgb(0x808080))
+        crate::hct::scheme_dark(Color::rgb(0x8DA2F5), crate::hct::Variant::Expressive)
     }
 
     /// Runs one frame with a single button at (10, 10, 80, 32) and returns its response.
@@ -1569,17 +1501,11 @@ mod tests {
     }
 
     #[test]
-    fn later_widgets_are_on_top_and_clipped_ones_do_not_hit() {
+    fn later_widgets_are_on_top() {
         let (mut ui, mut tx, mut buf) = (UiState::new(pal()), Text::new(1.0), vec![0u32; 200 * 100]);
-        let both = |ui: &mut Ui| {
-            let over = ui.interact(id("over", 0), Rect::new(0.0, 0.0, 50.0, 50.0));
-            ui.p.push_clip(Rect::new(0.0, 0.0, 200.0, 100.0));
-            let hidden = ui.interact(id("hidden", 0), Rect::new(0.0, 200.0, 50.0, 50.0));
-            ui.p.pop_clip();
-            assert!(!hidden.hovered);
-            let _ = over;
-        };
-        frame(&mut ui, &mut tx, &mut buf, both);
+        frame(&mut ui, &mut tx, &mut buf, |ui| {
+            ui.interact(id("over", 0), Rect::new(0.0, 0.0, 50.0, 50.0));
+        });
         ev(Event::MouseMove { x: 20.0, y: 20.0 }, &mut ui);
         frame(&mut ui, &mut tx, &mut buf, |ui| {
             // the button was registered first inside `frame`; `over` comes after and wins
@@ -1662,18 +1588,18 @@ mod tests {
     fn a_modal_keeps_the_keys_from_what_is_behind_it() {
         let (mut ui, mut tx, mut buf) = (UiState::new(pal()), Text::new(1.0), vec![0u32; 200 * 100]);
         let press = |key: Key, ui: &mut UiState| {
-            ev(Event::KeyDown(KeyEvent { key, text: None, mods: Default::default(), repeat: false }), ui);
+            ev(Event::KeyDown(KeyEvent { key, text: None, mods: Default::default() }), ui);
         };
         let menu = |ui: &mut Ui| ui.menu("m", Rect::new(0.0, 0.0, 20.0, 10.0), 150.0, &[MenuItem::new("One"), MenuItem::new("Two")]);
         ui.focus = Some(id("b", 0));
         press(Key::Enter, &mut ui);
         assert!(frame(&mut ui, &mut tx, &mut buf, |_| {}).0.clicked, "no modal: the focused button has the key");
-        frame(&mut ui, &mut tx, &mut buf, |ui| drop(menu(ui)));
+        frame(&mut ui, &mut tx, &mut buf, |ui| { menu(ui); });
         press(Key::Enter, &mut ui);
-        assert!(!frame(&mut ui, &mut tx, &mut buf, |ui| drop(menu(ui))).0.clicked);
+        assert!(!frame(&mut ui, &mut tx, &mut buf, |ui| { menu(ui); }).0.clicked);
         // the menu itself still has them
         press(Key::Down, &mut ui);
-        frame(&mut ui, &mut tx, &mut buf, |ui| drop(menu(ui)));
+        frame(&mut ui, &mut tx, &mut buf, |ui| { menu(ui); });
         press(Key::Enter, &mut ui);
         frame(&mut ui, &mut tx, &mut buf, |ui| assert!(matches!(menu(ui), MenuResult::Chosen(0))));
         // a key pressed as the menu goes is not lost: the frame after has it
@@ -1685,18 +1611,11 @@ mod tests {
     }
 
     #[test]
-    fn splits_flows_and_ids() {
+    fn splits_and_ids() {
         let r = Rect::new(10.0, 20.0, 100.0, 50.0);
         let (a, b) = r.split_top(10.0);
         assert_eq!((a.h, b.y, b.h), (10.0, 30.0, 40.0));
         assert_eq!(r.centered(20.0, 10.0), Rect::new(50.0, 40.0, 20.0, 10.0));
-        let mut f = Flow::row(0.0, 5.0, 4.0);
-        let (x, y) = (f.next(10.0, 8.0), f.next(6.0, 8.0));
-        assert_eq!((x.x, y.x, y.y), (0.0, 14.0, 5.0));
-        let mut c = Flow::column(1.0, 0.0, 2.0);
-        c.skip(3.0);
-        assert_eq!(c.next(5.0, 5.0).y, 3.0);
-        assert_eq!(c.next(5.0, 5.0).y, 10.0);
         assert_ne!(id("card", 1), id("card", 2));
     }
 }

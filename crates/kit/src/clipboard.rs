@@ -52,10 +52,4 @@ mod imp {
     }
 }
 
-pub fn get() -> Option<String> {
-    imp::get()
-}
-
-pub fn set(s: &str) -> bool {
-    imp::set(s)
-}
+pub use imp::{get, set};
