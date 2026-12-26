@@ -14,11 +14,19 @@ jobs:
       # winit and softbuffer load the Wayland/X11 libraries at run time, so the build needs none.
       - run: cargo test --workspace
 
-  windows:
+  windows-test:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p tana-core
+
+  # The release build shares nothing with the test build, so it runs beside it.
+  windows-release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - run: cargo build --release -p tana
