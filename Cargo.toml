@@ -97,6 +97,15 @@ opt-level = 2
 [profile.test.package.tana-core]
 opt-level = 2
 
+# Tests spend their time in tana-core and the two crates it parses names with. Leaving the other
+# dependencies unoptimised almost halves a clean test build.
+[profile.test.package."*"]
+opt-level = 0
+[profile.test.package.nafuda]
+opt-level = 2
+[profile.test.package.regex-lite]
+opt-level = 2
+
 # tiny-xlib (softbuffer's X11 backend) loads libX11, libxcb, libXau, libXdmcp and libX11-xcb from a
 # constructor before `main`, even on Wayland: 2 to 4 ms of every cold launch. The vendored copy is
 # upstream 0.2.5 with that constructor replaced by a LazyLock, so the libraries load only when an
