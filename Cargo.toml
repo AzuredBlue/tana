@@ -92,6 +92,11 @@ opt-level = "s"
 [profile.dev.package."*"]
 opt-level = 2
 
+# The naming corpus test matches thousands of folders against 500 entries: about 7 times faster
+# optimised, with overflow checks and debug assertions still on.
+[profile.test.package.tana-core]
+opt-level = 2
+
 # tiny-xlib (softbuffer's X11 backend) loads libX11, libxcb, libXau, libXdmcp and libX11-xcb from a
 # constructor before `main`, even on Wayland: 2 to 4 ms of every cold launch. The vendored copy is
 # upstream 0.2.5 with that constructor replaced by a LazyLock, so the libraries load only when an
