@@ -25,7 +25,7 @@ zune-core = "0.5.4"
 jpeg-encoder = "0.7"
 zune-png = "0.5"
 libc = "0.2"
-nafuda = { git = "https://github.com/AzuredBlue/nafuda", tag = "v0.2.0" }
+nafuda = { git = "https://github.com/AzuredBlue/nafuda", tag = "v0.2.1" }
 
 # Measured 2026-12-05 (spike): opt-level 3 + fat LTO launched in 30 ms against 56 ms for "s",
 # for 0.4 MB more binary. Launch time and memory outrank binary size.
