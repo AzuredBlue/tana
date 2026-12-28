@@ -844,8 +844,8 @@ dependencies = [
 
 [[package]]
 name = "nafuda"
-version = "0.2.1"
-source = "git+https://github.com/AzuredBlue/nafuda?tag=v0.2.1#34535382850be7c92de39fc6de8e01bf2a5ac879"
+version = "0.2.3"
+source = "git+https://github.com/AzuredBlue/nafuda?tag=v0.2.3#268bf29d579b1d5e4c2c929eee4cda92c51b0e45"
 dependencies = [
  "unicode-normalization",
 ]
