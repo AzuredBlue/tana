@@ -137,6 +137,9 @@ pub enum PlayerChoice {
 #[serde(default)]
 pub struct Settings {
     pub library_dirs: Vec<PathBuf>,
+    /// Library folders on a disk that should stay asleep: they show what the last scan found, and
+    /// are read again only when something in them is opened.
+    pub resting_dirs: Box<[PathBuf]>,
     /// Extra folders walked by name only for AniList list entries that have no folder in
     /// `library_dirs`. When empty, the parent directory of each library folder is used (never a
     /// whole drive).
@@ -163,6 +166,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             library_dirs: Vec::new(),
+            resting_dirs: Box::default(),
             search_roots: Vec::new(),
             anilist_user: String::new(),
             player: PlayerChoice::SystemDefault,

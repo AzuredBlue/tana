@@ -9,7 +9,7 @@
 //! explain are searched once each, in batches at normal priority, and the answers are cached (so
 //! a relaunch costs nothing). Without a username nothing is requested in the background.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self,Receiver, RecvTimeoutError, Sender};
@@ -61,6 +61,8 @@ pub enum Command {
     /// again.
     SyncNow,
     Rescan,
+    /// Something in one of `Settings::resting_dirs` was opened: read those folders again too.
+    ReadResting,
     UpdateSettings(Settings),
     /// Manual: tie this folder to the show's media (`key` must be `ShowKey::Media`).
     LinkFolder { key: ShowKey, folder: PathBuf },
@@ -188,6 +190,8 @@ pub struct Dirs {
     pub banners_dir: PathBuf,
     /// The last shelf, for the first frame (see [`load_boot`]).
     pub boot_file: PathBuf,
+    /// The last scan of each of `Settings::resting_dirs`.
+    pub resting_file: PathBuf,
 }
 
 impl Dirs {
@@ -208,6 +212,7 @@ impl Dirs {
             posters_dir: cache.join("posters"),
             banners_dir: cache.join("banners"),
             boot_file: cache.join("boot.json"),
+            resting_file: cache.join("resting.json"),
         }
     }
 }
@@ -433,6 +438,8 @@ struct Engine {
     user: UserData,
     cache: store::ParkedCache,
     library_scans: Vec<FolderScan>,
+    /// The last scan of each of `Settings::resting_dirs`, used in place of reading it.
+    resting: BTreeMap<PathBuf, Vec<FolderScan>>,
     scans: Vec<FolderScan>,
     /// The last file launched, and when: see `PLAY_DEBOUNCE`.
     last_play: Option<(PathBuf, Instant)>,
@@ -470,6 +477,8 @@ struct Engine {
     save_failed: bool,
     /// The shelf changed since `boot.json` was written.
     boot_dirty: bool,
+    /// `resting` changed since `resting.json` was written.
+    resting_dirty: bool,
     /// Hash of the bytes last written to `boot.json`: an unchanged shelf is not rewritten.
     boot_hash: u64,
     /// The last scan found a library folder missing (an unmounted drive).
@@ -501,6 +510,11 @@ impl Engine {
                 log::error!("cannot read {}: {e}", dirs.user_file.display());
                 (UserData::default(), true)
             }
+        };
+        let resting = if user.settings.resting_dirs.is_empty() {
+            BTreeMap::new()
+        } else {
+            store::load_json(&dirs.resting_file)
         };
         let mut parked = store::ParkedCache::load(&dirs.cache_file);
         if parked.get().list_user != user.settings.anilist_user.trim() {
@@ -534,6 +548,7 @@ impl Engine {
             user,
             cache: parked,
             library_scans: Vec::new(),
+            resting,
             scans: Vec::new(),
             last_play: None,
             search_dirs_cache: None,
@@ -559,6 +574,7 @@ impl Engine {
             user_unread,
             save_failed: false,
             boot_dirty: false,
+            resting_dirty: false,
             boot_hash: 0,
             scan_missed_dirs: false,
             missing_check: false,
@@ -590,7 +606,7 @@ impl Engine {
     fn first_shelf(&mut self) {
         // The first shelf comes from the cache and the folders only: no network yet, and the
         // watcher (which walks every folder to add its watches) starts after it.
-        self.rescan_folders();
+        self.rescan_folders(false);
         // The status first: the UI picks onboarding or shelf from both once it has the settings.
         self.emit_status();
         self.emit(Event::Settings(self.user.settings.clone()));
@@ -774,7 +790,7 @@ impl Engine {
                     // A drive that was not mounted may be now: scan again and watch it.
                     self.search_dirs_cache = None;
                     self.start_watcher();
-                    self.rescan_folders();
+                    self.rescan_folders(false);
                 }
             }
             Command::SyncNow => {
@@ -786,8 +802,10 @@ impl Engine {
                 self.search_retry_at = 0;
                 self.rematch();
             }
-            Command::Rescan => {
-                self.rescan_folders();
+            Command::Rescan => self.rescan_folders(false),
+            Command::ReadResting => {
+                self.search_dirs_cache = None;
+                self.rescan_folders(true);
             }
             Command::UpdateSettings(settings) => self.update_settings(settings),
             Command::LinkFolder { key, folder } => match key {
@@ -924,10 +942,10 @@ impl Engine {
         let old = std::mem::replace(&mut self.user.settings, settings);
         let new = self.user.settings.clone();
         self.mark_user();
-        if old.library_dirs != new.library_dirs {
+        if old.library_dirs != new.library_dirs || old.resting_dirs != new.resting_dirs {
             self.search_dirs_cache = None;
             self.start_watcher();
-            self.rescan_folders();
+            self.rescan_folders(true);
         } else if old.search_roots != new.search_roots {
             self.search_dirs_cache = None;
             self.extra_scan_cache.clear();
@@ -960,7 +978,13 @@ impl Engine {
 
     /// Library folders that are not there right now.
     fn missing_dirs(&self) -> Vec<PathBuf> {
-        self.user.settings.library_dirs.iter().filter(|d| !d.is_dir()).cloned().collect()
+        // Even looking for a resting folder can wake its disk.
+        self.user.settings.library_dirs.iter().filter(|&d| !self.is_resting(d) && !d.is_dir()).cloned().collect()
+    }
+
+    /// Whether the last scan of this folder stands in for reading it.
+    fn is_resting(&self, dir: &Path) -> bool {
+        self.resting.contains_key(dir) && self.user.settings.resting_dirs.iter().any(|d| d == dir)
     }
 
     /// Once per run, after startup: deletes cached posters and banners of shows that are not on
@@ -986,11 +1010,15 @@ impl Engine {
 
     fn start_watcher(&mut self) {
         self.watcher = None;
-        if !self.watch_enabled || self.user.settings.library_dirs.is_empty() {
+        // Adding the watches reads every folder.
+        let resting = &self.user.settings.resting_dirs;
+        let dirs: Vec<PathBuf> =
+            self.user.settings.library_dirs.iter().filter(|d| !resting.contains(d)).cloned().collect();
+        if !self.watch_enabled || dirs.is_empty() {
             return;
         }
         let tx = self.tx.clone();
-        let made = LibraryWatcher::new(&self.user.settings.library_dirs, move || {
+        let made = LibraryWatcher::new(&dirs, move || {
             let _ = tx.send(Msg::Cmd(Command::Rescan));
         });
         match made {
@@ -1002,9 +1030,29 @@ impl Engine {
         }
     }
 
-    fn rescan_folders(&mut self) {
+    /// Scans the library folders. Those that rest keep their last scan unless `read_resting`.
+    fn rescan_folders(&mut self, read_resting: bool) {
+        let mut scans = Vec::new();
+        for dir in self.user.settings.library_dirs.clone() {
+            if !read_resting && self.is_resting(&dir) {
+                scans.extend(self.resting[&dir].iter().cloned());
+                continue;
+            }
+            let found = scan::scan_library(std::slice::from_ref(&dir), &self.library_scans);
+            if self.user.settings.resting_dirs.contains(&dir) {
+                if !dir.is_dir() {
+                    // Not mounted: reported as missing, and read when it is back.
+                    self.resting.remove(&dir);
+                } else if self.resting.get(&dir) != Some(&found) {
+                    self.resting.insert(dir, found.clone());
+                    self.resting_dirty = true;
+                    self.save_at.get_or_insert(Instant::now() + SAVE_DELAY);
+                }
+            }
+            scans.extend(found);
+        }
+        self.library_scans = scans;
         self.scan_missed_dirs = !self.missing_dirs().is_empty();
-        self.library_scans = scan::scan_library(&self.user.settings.library_dirs, &self.library_scans);
         self.extra_scan_cache.clear();
         self.rematch();
     }
@@ -1060,7 +1108,10 @@ impl Engine {
         // For watching list entries still missing a folder, walk the wider search roots by name.
         let missing = library::missing_watching_media(&scans, cache, &self.user);
         if !missing.is_empty() {
-            let roots = library::effective_search_roots(&self.user.settings);
+            let mut roots = library::effective_search_roots(&self.user.settings);
+            // Walking a folder around or inside a resting one would wake its disk.
+            let resting = &self.user.settings.resting_dirs;
+            roots.retain(|root| !resting.iter().any(|d| d.starts_with(root) || root.starts_with(d)));
             if !roots.is_empty() {
                 if self.search_dirs_cache.as_ref().is_some_and(|(at, _)| at.elapsed() > SEARCH_WALK_TTL) {
                     self.search_dirs_cache = None;
@@ -1522,6 +1573,15 @@ impl Engine {
         self.save_user();
         if let Err(e) = self.cache.save() {
             log::error!("saving cache.json: {e:#}");
+        }
+        if self.resting_dirty {
+            self.resting_dirty = false;
+            let saved = serde_json::to_vec(&self.resting)
+                .map_err(std::io::Error::from)
+                .and_then(|bytes| store::write_atomic(&self.dirs.resting_file, &bytes));
+            if let Err(e) = saved {
+                log::warn!("saving resting.json: {e}");
+            }
         }
         if self.boot_dirty {
             self.boot_dirty = false;
@@ -2003,6 +2063,67 @@ mod tests {
         std::fs::write(dir.join(FRIEREN.1), b"abc").unwrap();
         h.handle.send(Command::SetFocused(true));
         h.wait_shelf(|s| s.missing_dirs.is_empty() && s.shows.iter().any(|s| s.folder.is_some()));
+    }
+
+    #[test]
+    fn a_resting_folder_is_read_only_when_asked() {
+        let (tmp, awake, dirs) = seed("me", &[FRIEREN]);
+        let slow = tmp.0.join("disk/slow");
+        let add = |folder: &str, file: &str| {
+            std::fs::create_dir_all(slow.join(folder)).unwrap();
+            std::fs::write(slow.join(folder).join(file), b"abc").unwrap();
+        };
+        add("Series/Unknown Thing", UNKNOWN.1);
+        let mut data: UserData = store::load_json(&dirs.user_file);
+        data.settings.library_dirs = vec![slow.clone(), awake.clone()];
+        data.settings.resting_dirs = [slow.clone()].into();
+        store::save_json(&dirs.user_file, &data).unwrap();
+        let start = || {
+            let (tx, rx) = mpsc::channel();
+            let mut config = Config::new(Dirs::under(&tmp.0), Box::new(frieren_fake()));
+            config.watch = false;
+            config.fetch_image = Arc::new(|_, _, _, _| Ok(None));
+            let handle = spawn_with(config, move |e| {
+                let _ = tx.send(e);
+            });
+            (handle, rx)
+        };
+        let shelf = |rx: &Receiver<Event>, ok: &dyn Fn(&Shelf) -> bool| loop {
+            match rx.recv_timeout(Duration::from_secs(10)).expect("a shelf") {
+                Event::Shelf(s) if ok(&s) => return s,
+                _ => {}
+            }
+        };
+        let files = |s: &Shelf| s.shows.iter().filter_map(|s| s.folder.as_ref()).map(|f| f.files.len()).sum::<usize>();
+
+        // Never scanned: read once, and kept.
+        let (handle, rx) = start();
+        assert_eq!(files(&shelf(&rx, &|_| true)), 2);
+        assert!(handle.shutdown_and_join(Duration::from_secs(10)));
+
+        // The next run shows the kept scan: neither the new file nor the disk is looked at.
+        add("Series/Unknown Thing", "[G] Unknown Thing - 02 [1080p].mkv");
+        let (handle, rx) = start();
+        let first = shelf(&rx, &|_| true);
+        assert_eq!((files(&first), first.missing_dirs.len()), (2, 0));
+        assert!(first.shows.iter().any(|s| s.category == "Series"));
+
+        // Changes elsewhere do not read it either; opening something in it does.
+        std::fs::write(awake.join(FRIEREN.0).join("[SubsPlease] Frieren - 02 (1080p) [AB12CD35].mkv"), b"abc").unwrap();
+        handle.send(Command::Rescan);
+        assert_eq!(files(&shelf(&rx, &|s| files(s) > 2)), 3);
+        handle.send(Command::ReadResting);
+        assert_eq!(files(&shelf(&rx, &|s| files(s) > 3)), 4);
+
+        // Its drive is gone: reported, and found again on focus.
+        let away = tmp.0.join("away");
+        std::fs::rename(&slow, &away).unwrap();
+        handle.send(Command::ReadResting);
+        shelf(&rx, &|s| s.missing_dirs.iter().eq([&slow]) && files(s) == 2);
+        std::fs::rename(&away, &slow).unwrap();
+        handle.send(Command::SetFocused(true));
+        shelf(&rx, &|s| s.missing_dirs.is_empty() && files(s) == 4);
+        assert!(handle.shutdown_and_join(Duration::from_secs(10)));
     }
 
     #[test]

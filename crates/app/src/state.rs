@@ -267,6 +267,22 @@ impl AppState {
         }
     }
 
+    /// The open library or show has files in one of `Settings::resting_dirs`.
+    pub fn route_rests(&self) -> bool {
+        let rests = |show: &Show| {
+            let folder = show.folder.as_ref();
+            folder.is_some_and(|f| self.settings.resting_dirs.iter().any(|d| f.path.starts_with(d)))
+        };
+        match &self.route {
+            Route::Library(name) => {
+                let library = self.libs.iter().position(|l| &l.name == name);
+                library.is_some() && self.shelf.shows.iter().zip(&self.assign).any(|(s, a)| *a == library && rests(s))
+            }
+            Route::Show(key) => self.show(key).is_some_and(rests),
+            _ => false,
+        }
+    }
+
     /// Opens onboarding when the settings need it. True when it did.
     fn check_onboarding(&mut self) -> bool {
         // Both a library folder and an AniList username are required. The onboarding screen
@@ -653,6 +669,32 @@ pub mod tests {
         st.on_engine(Event::Shelf(shelf(vec![show(kept.clone(), "/lib/B")])));
         assert_eq!(st.back, [Route::Home, Route::Show(kept)]);
         assert_eq!(st.route, Route::Settings);
+    }
+
+    #[test]
+    fn only_pages_with_files_in_a_resting_folder_read_it() {
+        let (slow, fast) = (ShowKey::Folder("/slow/Series/A".into()), ShowKey::Folder("/fast/B".into()));
+        let mut st = AppState::new(None);
+        st.on_engine(Event::Settings(Settings {
+            library_dirs: vec!["/slow/".into(), "/fast".into()],
+            resting_dirs: ["/slow/".into()].into(),
+            anilist_user: "me".into(),
+            ..Settings::default()
+        }));
+        let mut a = show(slow.clone(), "/slow/Series/A");
+        a.category = "Series".into();
+        st.on_engine(Event::Shelf(shelf(vec![a, show(fast.clone(), "/fast/B")])));
+        for (route, rests) in [
+            (Route::Home, false),
+            (Route::Library("Series".into()), true),
+            (Route::Library("fast".into()), false),
+            (Route::Library("gone".into()), false),
+            (Route::Show(slow), true),
+            (Route::Show(fast), false),
+        ] {
+            st.route = route.clone();
+            assert_eq!(st.route_rests(), rests, "{route:?}");
+        }
     }
 
     #[test]

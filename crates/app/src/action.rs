@@ -59,6 +59,9 @@ pub fn apply(st: &mut AppState, cx: &mut Cx<Msg>, a: Action) {
     if st.route == Route::Settings {
         st.link.send(Command::DetectPlayers);
     }
+    if st.route_rests() {
+        st.link.send(Command::ReadResting);
+    }
     // Leaving Home drops the hero's decoded banner.
     if before == Route::Home {
         st.home.drop_banner(st.images.as_mut());
