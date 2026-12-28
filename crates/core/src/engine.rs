@@ -43,6 +43,8 @@ const MEDIA_REFRESH_EVERY: i64 = 3600;
 const SEARCH_WALK_TTL: Duration = Duration::from_secs(600);
 /// A second Play of the same file within this is a double click or a key repeat: ignored.
 const PLAY_DEBOUNCE: Duration = Duration::from_millis(1500);
+/// How long a player has the disk to itself before the resting folder it plays from is read.
+const PLAY_HEAD_START: Duration = if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(10) };
 
 // ---------------------------------------------------------------------------------------------
 // Public API
@@ -61,7 +63,8 @@ pub enum Command {
     /// again.
     SyncNow,
     Rescan,
-    /// Something in one of `Settings::resting_dirs` was opened: read those folders again too.
+    /// Something in one of `Settings::resting_dirs` was opened: read those folders again too,
+    /// unless they just were.
     ReadResting,
     UpdateSettings(Settings),
     /// Manual: tie this folder to the show's media (`key` must be `ShowKey::Media`).
@@ -231,6 +234,8 @@ pub struct Config {
     pub poster_width: u32,
     /// Watch the library folders for changes.
     pub watch: bool,
+    /// How long after a read of the resting folders opening something in them does not read again.
+    pub resting_fresh: Duration,
 }
 
 impl Config {
@@ -247,6 +252,7 @@ impl Config {
             }),
             poster_width: images::POSTER_WIDTH,
             watch: true,
+            resting_fresh: Duration::from_secs(60),
         }
     }
 }
@@ -440,6 +446,11 @@ struct Engine {
     library_scans: Vec<FolderScan>,
     /// The last scan of each of `Settings::resting_dirs`, used in place of reading it.
     resting: BTreeMap<PathBuf, Vec<FolderScan>>,
+    /// When each of them was last read in this run.
+    resting_read: HashMap<PathBuf, Instant>,
+    resting_fresh: Duration,
+    /// When to read them after a file in one was played.
+    resting_due: Option<Instant>,
     scans: Vec<FolderScan>,
     /// The last file launched, and when: see `PLAY_DEBOUNCE`.
     last_play: Option<(PathBuf, Instant)>,
@@ -500,7 +511,7 @@ struct Engine {
 
 impl Engine {
     fn new(config: Config, on_event: Box<dyn Fn(Event) + Send>, tx: Sender<Msg>, stopping: Arc<AtomicBool>) -> Self {
-        let Config { dirs, api, launcher, fetch_image, poster_width, watch } = config;
+        let Config { dirs, api, launcher, fetch_image, poster_width, watch, resting_fresh } = config;
         for dir in [&dirs.posters_dir, &dirs.banners_dir] {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -549,6 +560,9 @@ impl Engine {
             cache: parked,
             library_scans: Vec::new(),
             resting,
+            resting_read: HashMap::new(),
+            resting_fresh,
+            resting_due: None,
             scans: Vec::new(),
             last_play: None,
             search_dirs_cache: None,
@@ -677,7 +691,7 @@ impl Engine {
             let at = self.last_emit.map_or(Instant::now(), |t| t + EMIT_GAP);
             best = min_opt(best, at.saturating_duration_since(Instant::now()));
         }
-        for at in [self.save_at, self.cache.park_due()].into_iter().flatten() {
+        for at in [self.save_at, self.resting_due, self.cache.park_due()].into_iter().flatten() {
             best = min_opt(best, at.saturating_duration_since(Instant::now()));
         }
         best
@@ -692,6 +706,9 @@ impl Engine {
             self.start_watcher();
             memory::release_unused();
             memory::release_code();
+        }
+        if self.resting_due.is_some_and(|at| Instant::now() >= at) {
+            self.read_resting();
         }
         let now_s = now();
         self.sweep_images();
@@ -803,10 +820,7 @@ impl Engine {
                 self.rematch();
             }
             Command::Rescan => self.rescan_folders(false),
-            Command::ReadResting => {
-                self.search_dirs_cache = None;
-                self.rescan_folders(true);
-            }
+            Command::ReadResting => self.read_resting(),
             Command::UpdateSettings(settings) => self.update_settings(settings),
             Command::LinkFolder { key, folder } => match key {
                 ShowKey::Media(id) => self.link_manual(folder, Some(id)),
@@ -907,6 +921,10 @@ impl Engine {
                     (Some(ep), None) => self.toast(format!("Playing episode {ep}")),
                 }
                 self.emit(Event::Playing);
+                // The disk is awake now: a good time to look for new episodes.
+                if self.user.settings.resting_dirs.iter().any(|d| path.starts_with(d)) {
+                    self.resting_due = Some(Instant::now() + PLAY_HEAD_START);
+                }
             }
             Err(e) => {
                 // A failed launch must not block the retry.
@@ -982,9 +1000,10 @@ impl Engine {
         self.user.settings.library_dirs.iter().filter(|&d| !self.is_resting(d) && !d.is_dir()).cloned().collect()
     }
 
-    /// Whether the last scan of this folder stands in for reading it.
+    /// Whether the last scan of this folder stands in for reading it. An empty one does not: the
+    /// drive may not have been mounted, and there would be nothing to open to read it again.
     fn is_resting(&self, dir: &Path) -> bool {
-        self.resting.contains_key(dir) && self.user.settings.resting_dirs.iter().any(|d| d == dir)
+        self.resting.get(dir).is_some_and(|scans| !scans.is_empty()) && self.user.settings.resting_dirs.iter().any(|d| d == dir)
     }
 
     /// Once per run, after startup: deletes cached posters and banners of shows that are not on
@@ -1030,6 +1049,16 @@ impl Engine {
         }
     }
 
+    /// Reads the resting folders, unless all of them were read a moment ago.
+    fn read_resting(&mut self) {
+        self.resting_due = None;
+        let Settings { library_dirs, resting_dirs, .. } = &self.user.settings;
+        let fresh = |d: &PathBuf| self.resting_read.get(d).is_some_and(|at| at.elapsed() < self.resting_fresh);
+        if library_dirs.iter().any(|d| resting_dirs.contains(d) && !fresh(d)) {
+            self.rescan_folders(true);
+        }
+    }
+
     /// Scans the library folders. Those that rest keep their last scan unless `read_resting`.
     fn rescan_folders(&mut self, read_resting: bool) {
         let mut scans = Vec::new();
@@ -1038,15 +1067,24 @@ impl Engine {
                 scans.extend(self.resting[&dir].iter().cloned());
                 continue;
             }
-            let found = scan::scan_library(std::slice::from_ref(&dir), &self.library_scans);
-            if self.user.settings.resting_dirs.contains(&dir) {
+            let rests = self.user.settings.resting_dirs.contains(&dir);
+            // The kept scan may hold names as an older version parsed them, so the first read of a
+            // run parses them all again.
+            let last: &[FolderScan] =
+                if rests && !self.resting_read.contains_key(&dir) { &[] } else { &self.library_scans };
+            let found = scan::scan_library(std::slice::from_ref(&dir), last);
+            if rests {
                 if !dir.is_dir() {
                     // Not mounted: reported as missing, and read when it is back.
                     self.resting.remove(&dir);
-                } else if self.resting.get(&dir) != Some(&found) {
-                    self.resting.insert(dir, found.clone());
-                    self.resting_dirty = true;
-                    self.save_at.get_or_insert(Instant::now() + SAVE_DELAY);
+                    self.resting_read.remove(&dir);
+                } else {
+                    self.resting_read.insert(dir.clone(), Instant::now());
+                    if self.resting.get(&dir) != Some(&found) {
+                        self.resting.insert(dir, found.clone());
+                        self.resting_dirty = true;
+                        self.save_at.get_or_insert(Instant::now() + SAVE_DELAY);
+                    }
                 }
             }
             scans.extend(found);
@@ -2065,36 +2103,68 @@ mod tests {
         h.wait_shelf(|s| s.missing_dirs.is_empty() && s.shows.iter().any(|s| s.folder.is_some()));
     }
 
-    #[test]
-    fn a_resting_folder_is_read_only_when_asked() {
-        let (tmp, awake, dirs) = seed("me", &[FRIEREN]);
-        let slow = tmp.0.join("disk/slow");
-        let add = |folder: &str, file: &str| {
-            std::fs::create_dir_all(slow.join(folder)).unwrap();
-            std::fs::write(slow.join(folder).join(file), b"abc").unwrap();
-        };
-        add("Series/Unknown Thing", UNKNOWN.1);
-        let mut data: UserData = store::load_json(&dirs.user_file);
-        data.settings.library_dirs = vec![slow.clone(), awake.clone()];
-        data.settings.resting_dirs = [slow.clone()].into();
-        store::save_json(&dirs.user_file, &data).unwrap();
-        let start = || {
+    /// A library folder that rests, beside the awake one of [`seed`].
+    struct Resting {
+        tmp: TempDir,
+        awake: PathBuf,
+        slow: PathBuf,
+        dirs: Dirs,
+    }
+
+    impl Resting {
+        fn new() -> Self {
+            let (tmp, awake, dirs) = seed("me", &[FRIEREN]);
+            let slow = tmp.0.join("disk/slow");
+            let mut data: UserData = store::load_json(&dirs.user_file);
+            data.settings.library_dirs = vec![slow.clone(), awake.clone()];
+            data.settings.resting_dirs = [slow.clone()].into();
+            store::save_json(&dirs.user_file, &data).unwrap();
+            let resting = Self { tmp, awake, slow, dirs };
+            resting.add(UNKNOWN.1);
+            resting
+        }
+
+        fn add(&self, file: &str) {
+            let folder = self.slow.join("Series/Unknown Thing");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join(file), b"abc").unwrap();
+        }
+
+        fn start(&self, fresh: Duration) -> (EngineHandle, Receiver<Event>) {
             let (tx, rx) = mpsc::channel();
-            let mut config = Config::new(Dirs::under(&tmp.0), Box::new(frieren_fake()));
+            let mut config = Config::new(Dirs::under(&self.tmp.0), Box::new(frieren_fake()));
             config.watch = false;
+            config.resting_fresh = fresh;
+            config.launcher = Arc::new(|_, _| Ok(()));
             config.fetch_image = Arc::new(|_, _, _, _| Ok(None));
             let handle = spawn_with(config, move |e| {
                 let _ = tx.send(e);
             });
             (handle, rx)
-        };
-        let shelf = |rx: &Receiver<Event>, ok: &dyn Fn(&Shelf) -> bool| loop {
+        }
+    }
+
+    fn next_shelf(rx: &Receiver<Event>, ok: &dyn Fn(&Shelf) -> bool) -> Arc<Shelf> {
+        loop {
             match rx.recv_timeout(Duration::from_secs(10)).expect("a shelf") {
                 Event::Shelf(s) if ok(&s) => return s,
                 _ => {}
             }
-        };
-        let files = |s: &Shelf| s.shows.iter().filter_map(|s| s.folder.as_ref()).map(|f| f.files.len()).sum::<usize>();
+        }
+    }
+
+    fn file_count(s: &Shelf) -> usize {
+        s.shows.iter().filter_map(|s| s.folder.as_ref()).map(|f| f.files.len()).sum()
+    }
+
+    const UNKNOWN_EP2: &str = "[G] Unknown Thing - 02 [1080p].mkv";
+    const FRIEREN_EP2: &str = "[SubsPlease] Frieren - 02 (1080p) [AB12CD35].mkv";
+
+    #[test]
+    fn a_resting_folder_is_read_only_when_asked() {
+        let lib = Resting::new();
+        let (tmp, awake, slow) = (&lib.tmp, &lib.awake, &lib.slow);
+        let (start, shelf, files) = (|| lib.start(Duration::ZERO), next_shelf, file_count);
 
         // Never scanned: read once, and kept.
         let (handle, rx) = start();
@@ -2102,14 +2172,14 @@ mod tests {
         assert!(handle.shutdown_and_join(Duration::from_secs(10)));
 
         // The next run shows the kept scan: neither the new file nor the disk is looked at.
-        add("Series/Unknown Thing", "[G] Unknown Thing - 02 [1080p].mkv");
+        lib.add(UNKNOWN_EP2);
         let (handle, rx) = start();
         let first = shelf(&rx, &|_| true);
         assert_eq!((files(&first), first.missing_dirs.len()), (2, 0));
         assert!(first.shows.iter().any(|s| s.category == "Series"));
 
         // Changes elsewhere do not read it either; opening something in it does.
-        std::fs::write(awake.join(FRIEREN.0).join("[SubsPlease] Frieren - 02 (1080p) [AB12CD35].mkv"), b"abc").unwrap();
+        std::fs::write(awake.join(FRIEREN.0).join(FRIEREN_EP2), b"abc").unwrap();
         handle.send(Command::Rescan);
         assert_eq!(files(&shelf(&rx, &|s| files(s) > 2)), 3);
         handle.send(Command::ReadResting);
@@ -2117,13 +2187,75 @@ mod tests {
 
         // Its drive is gone: reported, and found again on focus.
         let away = tmp.0.join("away");
-        std::fs::rename(&slow, &away).unwrap();
+        std::fs::rename(slow, &away).unwrap();
         handle.send(Command::ReadResting);
-        shelf(&rx, &|s| s.missing_dirs.iter().eq([&slow]) && files(s) == 2);
-        std::fs::rename(&away, &slow).unwrap();
+        shelf(&rx, &|s| s.missing_dirs.iter().eq([slow]) && files(s) == 2);
+        std::fs::rename(&away, slow).unwrap();
         handle.send(Command::SetFocused(true));
         shelf(&rx, &|s| s.missing_dirs.is_empty() && files(s) == 4);
         assert!(handle.shutdown_and_join(Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn reading_a_resting_folder_parses_the_kept_names_again() {
+        let lib = Resting::new();
+        let (handle, rx) = lib.start(Duration::ZERO);
+        next_shelf(&rx, &|_| true);
+        assert!(handle.shutdown_and_join(Duration::from_secs(10)));
+        // As if an older version had read another number in the name.
+        let mut kept: BTreeMap<PathBuf, Vec<FolderScan>> = store::load_json(&lib.dirs.resting_file);
+        Arc::make_mut(&mut kept.get_mut(&lib.slow).unwrap()[0].files[0]).parsed.episode = Some(77);
+        store::save_json(&lib.dirs.resting_file, &kept).unwrap();
+
+        let has = |s: &Shelf, episode| {
+            s.shows.iter().filter_map(|s| s.folder.as_ref()).flat_map(|f| &f.files).any(|f| f.parsed.episode == Some(episode))
+        };
+        let (handle, rx) = lib.start(Duration::ZERO);
+        assert!(has(&next_shelf(&rx, &|_| true), 77));
+        handle.send(Command::ReadResting);
+        next_shelf(&rx, &|s| !has(s, 77));
+    }
+
+    #[test]
+    fn an_empty_scan_of_a_resting_folder_is_not_kept() {
+        let lib = Resting::new();
+        let away = lib.tmp.0.join("away");
+        // The mount point is there, the drive is not.
+        std::fs::rename(lib.slow.join("Series"), &away).unwrap();
+        let (handle, rx) = lib.start(Duration::ZERO);
+        assert_eq!(file_count(&next_shelf(&rx, &|_| true)), 1);
+        assert!(handle.shutdown_and_join(Duration::from_secs(10)));
+
+        std::fs::rename(&away, lib.slow.join("Series")).unwrap();
+        let (_handle, rx) = lib.start(Duration::ZERO);
+        assert_eq!(file_count(&next_shelf(&rx, &|_| true)), 2);
+    }
+
+    #[test]
+    fn a_resting_folder_just_read_is_not_read_again() {
+        let lib = Resting::new();
+        // Never scanned, so the start reads it.
+        let (handle, rx) = lib.start(Duration::from_secs(600));
+        next_shelf(&rx, &|_| true);
+        lib.add(UNKNOWN_EP2);
+        handle.send(Command::ReadResting);
+        std::fs::write(lib.awake.join(FRIEREN.0).join(FRIEREN_EP2), b"abc").unwrap();
+        handle.send(Command::Rescan);
+        assert_eq!(file_count(&next_shelf(&rx, &|s| file_count(s) > 2)), 3);
+    }
+
+    #[test]
+    fn playing_from_a_resting_folder_reads_it() {
+        let lib = Resting::new();
+        let (handle, rx) = lib.start(Duration::ZERO);
+        next_shelf(&rx, &|_| true);
+        lib.add(UNKNOWN_EP2);
+        let play = |path: PathBuf| handle.send(Command::PlayFile { key: ShowKey::Folder(path.clone()), path, episode: Some(1) });
+        play(lib.awake.join(FRIEREN.0).join(FRIEREN.1));
+        std::thread::sleep(PLAY_HEAD_START * 4);
+        assert!(!rx.try_iter().any(|e| matches!(e, Event::Shelf(s) if file_count(&s) > 2)), "played from the awake folder");
+        play(lib.slow.join("Series/Unknown Thing").join(UNKNOWN.1));
+        next_shelf(&rx, &|s| file_count(s) == 3);
     }
 
     #[test]
