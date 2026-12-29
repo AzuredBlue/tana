@@ -109,6 +109,8 @@ pub struct SyncStatus {
 
 #[derive(Debug, Clone)]
 pub enum Event {
+    /// Another window already owns this settings file.
+    AlreadyRunning,
     Shelf(Arc<Shelf>),
     Status(SyncStatus),
     Toast(String),
@@ -286,6 +288,20 @@ pub fn spawn_with(config: Config, on_event: impl Fn(Event) + Send + 'static) -> 
         .name("tana-engine".into())
         .stack_size(memory::THREAD_STACK)
         .spawn(move || {
+            // Hold the lock from before the first read through the final save. The settings
+            // file itself is replaced on each save, so lock a stable neighbour instead.
+            let lock = match store::lock_user(&config.dirs.user_file) {
+                Ok(Some(file)) => Some(file),
+                Ok(None) => {
+                    on_event(Event::AlreadyRunning);
+                    return;
+                }
+                Err(e) => {
+                    // A read-only profile should still open.
+                    log::warn!("cannot lock user.json: {e}");
+                    None
+                }
+            };
             let mut engine = memory::burst(|| {
                 let mut engine = Engine::new(config, Box::new(on_event), tx, stopping);
                 engine.first_shelf();
@@ -293,6 +309,7 @@ pub fn spawn_with(config: Config, on_event: impl Fn(Event) + Send + 'static) -> 
             });
             memory::release_unused();
             engine.run(rx);
+            drop(lock);
         });
     match result {
         Ok(thread) => *handle.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread),
@@ -2698,6 +2715,27 @@ mod tests {
 
     fn saved_progress(dirs: &Dirs) -> Option<u32> {
         store::load_json::<UserData>(&dirs.user_file).progress.values().next().map(|p| p.episode)
+    }
+
+    #[test]
+    fn a_second_window_cannot_overwrite_saved_progress() {
+        let (_tmp, _, dirs) = seed("", &[FRIEREN]);
+        let (first, rx) = start_on(&dirs, &Fake::default());
+        let key = std::iter::from_fn(|| rx.recv().ok()).find_map(|e| match e {
+            Event::Shelf(s) => Some(s.shows[0].key.clone()),
+            _ => None,
+        }).unwrap();
+        let (second, events) = start_on(&dirs, &Fake::default());
+        assert!(matches!(events.recv_timeout(Duration::from_secs(5)), Ok(Event::AlreadyRunning)));
+        first.send(Command::SetProgress { key, episode: 3 });
+        stop(first, rx);
+        assert_eq!(saved_progress(&dirs), Some(3));
+        second.send(Command::UpdateSettings(Settings { reduce_motion: true, ..Default::default() }));
+        stop(second, events);
+        let (next, events) = start_on(&dirs, &Fake::default());
+        assert!(matches!(events.recv_timeout(Duration::from_secs(5)), Ok(Event::Status(_))));
+        stop(next, events);
+        assert_eq!(saved_progress(&dirs), Some(3));
     }
 
     #[test]

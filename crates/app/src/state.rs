@@ -482,7 +482,7 @@ impl AppState {
                 self.rebuild();
                 self.check_onboarding();
             }
-            Event::Playing => {}
+            Event::Playing | Event::AlreadyRunning => {}
         }
         redraw
     }

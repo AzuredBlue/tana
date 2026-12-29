@@ -89,6 +89,10 @@ impl App for Tana {
                 cx.request_redraw();
             }
             Event::User(Msg::Engine(e)) => {
+                if matches!(e, EngineEvent::AlreadyRunning) {
+                    cx.exit();
+                    return;
+                }
                 if matches!(e, EngineEvent::Playing) && self.st.settings.after_play == AfterPlay::Close {
                     // The player runs on its own: nothing is left to wait for.
                     self.st.link.shutdown();
