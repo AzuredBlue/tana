@@ -173,7 +173,11 @@ pub fn match_locally(scans: &[FolderScan], cache: &Cache, user: &mut UserData) {
     for scan in scans {
         let key = link_key(&scan.path);
         let link = user.links.get(&key);
-        if link.is_some_and(|l| l.manual) {
+        if let Some(link) = link.filter(|l| l.manual) {
+            // Older versions used the folder key while the linked media was missing.
+            if let Some(id) = link.media_id {
+                migrate_folder_progress(user, &scan.path, id);
+            }
             continue;
         }
         let names = folder_name_keys(scan);
@@ -1402,9 +1406,10 @@ fn lengths_before(own: &TitleKey, media: &Media, earlier: &[(TitleKey, &Media)])
 
 /// The entries a folder holds and the files of each: one for a plain folder, several when the link
 /// says the numbers run on across entries (`FolderLink::also`).
-fn parts_of<'a>(scan: &'a FolderScan, link: Option<&'a FolderLink>, cache: &'a Cache) -> Vec<(&'a Arc<Media>, Source<'a>)> {
-    let plain = |media: &'a Arc<Media>| vec![(media, Source { scan, link, range: None, offset: None, first_part: true })];
-    let Some(first) = link.and_then(|l| l.media_id).and_then(|id| cache.media.get(&id)) else { return Vec::new() };
+fn parts_of<'a>(scan: &'a FolderScan, link: Option<&'a FolderLink>, cache: &Cache) -> Vec<(i32, Source<'a>)> {
+    // The link still identifies the show and its progress when the media cache is empty.
+    let plain = |id| vec![(id, Source { scan, link, range: None, offset: None, first_part: true })];
+    let Some(first) = link.and_then(|l| l.media_id) else { return Vec::new() };
     let Some(link) = link.filter(|l| !l.manual && l.offset.is_none() && !l.also.is_empty()) else {
         return plain(first);
     };
@@ -1418,7 +1423,7 @@ fn parts_of<'a>(scan: &'a FolderScan, link: Option<&'a FolderLink>, cache: &'a C
             // The length of an entry in the middle is unknown: the rest cannot be told apart.
             (Some(_), None) => return plain(first),
         };
-        out.push((*media, Source { scan, link: Some(link), range: Some((before + 1, end)), offset: Some(-(before as i32)), first_part: i == 0 }));
+        out.push((media.id, Source { scan, link: Some(link), range: Some((before + 1, end)), offset: Some(-(before as i32)), first_part: i == 0 }));
         before = end;
     }
     if out.len() < 2 { plain(first) } else { out }
@@ -1439,7 +1444,7 @@ pub fn build_shelf(scans: &[FolderScan], cache: &Cache, user: &UserData) -> Shel
     /// A show in the order its first folder comes: ready, or a group of folders still filling.
     enum Slot<'a> {
         Ready(Box<Show>),
-        Group(&'a Arc<Media>, Vec<Source<'a>>),
+        Group(i32, Vec<Source<'a>>),
     }
     let mut slots: Vec<Slot> = Vec::new();
     let mut place: HashMap<i32, usize> = HashMap::new();
@@ -1458,9 +1463,9 @@ pub fn build_shelf(scans: &[FolderScan], cache: &Cache, user: &UserData) -> Shel
             slots.push(Slot::Ready(Box::new(make_show(ShowKey::Folder(scan.path.clone()), None, &[own], None))));
             continue;
         }
-        for (media, source) in parts {
-            let at = *place.entry(media.id).or_insert_with(|| {
-                slots.push(Slot::Group(media, Vec::new()));
+        for (id, source) in parts {
+            let at = *place.entry(id).or_insert_with(|| {
+                slots.push(Slot::Group(id, Vec::new()));
                 slots.len() - 1
             });
             if let Slot::Group(_, sources) = &mut slots[at] {
@@ -1472,8 +1477,8 @@ pub fn build_shelf(scans: &[FolderScan], cache: &Cache, user: &UserData) -> Shel
         .into_iter()
         .map(|slot| match slot {
             Slot::Ready(show) => *show,
-            Slot::Group(media, sources) => {
-                make_show(ShowKey::Media(media.id), Some(media), &sources, entries.get(&media.id).copied())
+            Slot::Group(id, sources) => {
+                make_show(ShowKey::Media(id), cache.media.get(&id), &sources, entries.get(&id).copied())
             }
         })
         .collect();
@@ -3117,6 +3122,29 @@ mod tests {
         // Manual unlink blocks search-root matching.
         user.links.insert(link_key(&ao_s2), FolderLink { manual: true, ..Default::default() });
         assert!(rank_search_candidates(&candidates, &missing, &user).is_empty());
+    }
+
+    #[test]
+    fn a_manual_link_keeps_progress_marked_while_its_media_was_missing() {
+        let scan = folder("My show", &[("Show - 01.mkv", 1), ("Show - 02.mkv", 2)]);
+        let scans = std::slice::from_ref(&scan);
+        let mut user = UserData::default();
+        let link = FolderLink { manual: true, media_id: Some(7), ..Default::default() };
+        user.links.insert(link_key(&scan.path), link.clone());
+        let offline = build_shelf(scans, &Cache::default(), &user);
+        assert_eq!(offline.shows[0].key, ShowKey::Media(7));
+        set_progress(&mut user, &offline.shows[0].key, 1, 100);
+
+        let cache = cache_with(vec![media(7, "Show", None)], vec![]);
+        match_locally(scans, &cache, &mut user);
+        let shelf = build_shelf(scans, &cache, &user);
+        assert_eq!(user.links[&link_key(&scan.path)], link);
+        assert_eq!(shelf.shows[0].key, ShowKey::Media(7));
+        assert_eq!(shelf.shows[0].next_episode, Some(2));
+        // A mark saved under the old folder key also survives the next match.
+        set_progress(&mut user, &ShowKey::Folder(scan.path.clone()), 2, 101);
+        match_locally(scans, &cache, &mut user);
+        assert_eq!(build_shelf(scans, &cache, &user).shows[0].progress, 2);
     }
 
     #[test]
