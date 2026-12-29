@@ -48,7 +48,7 @@ pub fn try_load_json<T: DeserializeOwned + Default>(path: &Path) -> std::io::Res
     match serde_json::from_slice(&bytes) {
         Ok(v) => Ok(v),
         Err(e) => {
-            let aside = with_suffix(path, ".corrupt");
+            let aside = recovery_path(path, ".corrupt")?;
             log::warn!("{} is corrupt ({e}); moving it to {}", path.display(), aside.display());
             replace_file(path, &aside)?;
             Ok(T::default())
@@ -64,9 +64,26 @@ pub fn load_json<T: DeserializeOwned + Default>(path: &Path) -> T {
     })
 }
 
+/// A previous recovery copy may be the only copy of the user's choices.
+fn recovery_path(path: &Path, suffix: &str) -> std::io::Result<PathBuf> {
+    let base = with_suffix(path, suffix);
+    let mut candidate = base.clone();
+    let mut n = 0;
+    loop {
+        match candidate.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
+            Err(e) => return Err(e),
+            Ok(_) => {
+                n += 1;
+                candidate = with_suffix(&base, &format!(".{n}"));
+            }
+        }
+    }
+}
+
 /// Moves a file that could not be read to `<file>.unreadable`, before a new one takes its place.
 pub fn move_unread_aside(path: &Path) -> std::io::Result<()> {
-    match replace_file(path, &with_suffix(path, ".unreadable")) {
+    match replace_file(path, &recovery_path(path, ".unreadable")?) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         other => other,
     }
@@ -320,6 +337,24 @@ mod tests {
         assert_eq!(load_json::<UserData>(&path), UserData::default());
         assert!(!path.exists());
         assert_eq!(std::fs::read_to_string(dir.0.join("user.json.corrupt")).unwrap(), "{ not json");
+    }
+
+    #[test]
+    fn a_second_bad_read_keeps_the_first_recovery_copy() {
+        let dir = TempDir::new();
+        let path = dir.0.join("user.json");
+        for suffix in [".corrupt", ".unreadable"] {
+            for bytes in [r#"{"progress":{"anilist:1":{"episode":7,"at":4}}"#, "{"] {
+                std::fs::write(&path, bytes).unwrap();
+                if suffix == ".corrupt" {
+                    try_load_json::<UserData>(&path).unwrap();
+                } else {
+                    move_unread_aside(&path).unwrap();
+                }
+            }
+            assert!(std::fs::read_to_string(with_suffix(&path, suffix)).unwrap().contains("anilist:1"));
+            assert_eq!(std::fs::read_to_string(with_suffix(&path, &format!("{suffix}.1"))).unwrap(), "{");
+        }
     }
 
     #[test]
