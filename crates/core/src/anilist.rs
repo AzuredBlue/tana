@@ -401,8 +401,12 @@ fn parse_list_chunk(data: &Value, with_media: bool) -> Result<(Vec<ListEntry>, V
             had_rows = true;
             let Some(media_id) = e["mediaId"].as_i64().and_then(|n| i32::try_from(n).ok()) else { continue };
             let Some(status) = e["status"].as_str().and_then(ListStatus::parse) else { continue };
-            let Some(progress) = e["progress"].as_u64().and_then(|n| u32::try_from(n).ok()) else { continue };
-            let Some(updated_at) = e["updatedAt"].as_i64() else { continue };
+            // Without both, the show stays on the list, but 0 never replaces a newer local mark.
+            let progress = e["progress"].as_u64().and_then(|n| u32::try_from(n).ok());
+            let (progress, updated_at) = match (progress, e["updatedAt"].as_i64()) {
+                (Some(progress), at) => (progress, at.unwrap_or(0)),
+                (None, _) => (0, 0),
+            };
             entries.push(ListEntry { media_id, status, progress, updated_at });
             if with_media && let Some(m) = parse_media(&e["media"]) {
                 media.push(m);
@@ -573,8 +577,9 @@ mod tests {
             {"mediaId": 2, "status": "CURRENT", "updatedAt": 100, "progress": 3}
         ]}]}});
         let entries = parse_list_chunk(&data, false).unwrap().0;
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].media_id, 2);
+        assert_eq!(entries.len(), 2, "the show stays on the list");
+        assert_eq!((entries[0].progress, entries[0].updated_at), (0, 0));
+        assert_eq!((entries[1].progress, entries[1].updated_at), (3, 100));
     }
 
     #[test]
