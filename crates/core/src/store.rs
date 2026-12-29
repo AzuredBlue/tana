@@ -14,7 +14,34 @@ use serde::de::DeserializeOwned;
 
 use crate::model::Cache;
 
-pub(crate) fn lock_user(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+/// How long a new window waits for one that is just closing (its window stays up to 2 s).
+const LOCK_GRACE: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_millis(2500) };
+/// How long it waits for one marked by [`mark_closing`]: as long as that process may go on.
+const LOCK_CLOSING: Duration = Duration::from_secs(32);
+
+/// [`lock_user`], waiting for a window that is closing. `None` when another one stays open.
+pub(crate) fn wait_lock_user(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    let closing = with_suffix(path, ".closing");
+    let start = Instant::now();
+    loop {
+        if let Some(file) = lock_user(path)? {
+            let _ = std::fs::remove_file(&closing);
+            return Ok(Some(file));
+        }
+        let wait = if closing.exists() { LOCK_CLOSING } else { LOCK_GRACE };
+        if start.elapsed() >= wait {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Says that the window holding the lock is closed and only its last save is left.
+pub(crate) fn mark_closing(path: &Path) {
+    let _ = std::fs::write(with_suffix(path, ".closing"), "");
+}
+
+fn lock_user(path: &Path) -> std::io::Result<Option<std::fs::File>> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }

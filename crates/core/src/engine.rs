@@ -128,6 +128,7 @@ pub struct EngineHandle {
     thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
     /// Set when the engine should stop: it starts no further background request.
     stopping: Arc<AtomicBool>,
+    user_file: PathBuf,
 }
 
 impl EngineHandle {
@@ -141,6 +142,8 @@ impl EngineHandle {
         let end = Instant::now() + timeout;
         while slot.as_ref().is_some_and(|t| !t.is_finished()) {
             if Instant::now() >= end {
+                // A new window waits for this one instead of taking it for an open one.
+                store::mark_closing(&self.user_file);
                 return false;
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -282,7 +285,8 @@ pub fn load_boot(dirs: &Dirs) -> Option<boot::Boot> {
 /// Like [`spawn`], with injected folders, AniList backend, player launcher and image download.
 pub fn spawn_with(config: Config, on_event: impl Fn(Event) + Send + 'static) -> EngineHandle {
     let (tx, rx) = mpsc::channel();
-    let handle = EngineHandle { tx: tx.clone(), thread: Arc::default(), stopping: Arc::default() };
+    let user_file = config.dirs.user_file.clone();
+    let handle = EngineHandle { tx: tx.clone(), thread: Arc::default(), stopping: Arc::default(), user_file };
     let stopping = Arc::clone(&handle.stopping);
     let result = std::thread::Builder::new()
         .name("tana-engine".into())
@@ -290,7 +294,7 @@ pub fn spawn_with(config: Config, on_event: impl Fn(Event) + Send + 'static) -> 
         .spawn(move || {
             // Hold the lock from before the first read through the final save. The settings
             // file itself is replaced on each save, so lock a stable neighbour instead.
-            let lock = match store::lock_user(&config.dirs.user_file) {
+            let lock = match store::wait_lock_user(&config.dirs.user_file) {
                 Ok(Some(file)) => Some(file),
                 Ok(None) => {
                     on_event(Event::AlreadyRunning);
@@ -2736,6 +2740,29 @@ mod tests {
         assert!(matches!(events.recv_timeout(Duration::from_secs(5)), Ok(Event::Status(_))));
         stop(next, events);
         assert_eq!(saved_progress(&dirs), Some(3));
+    }
+
+    #[test]
+    fn a_new_window_waits_for_a_closed_one_that_is_still_saving() {
+        let mut fake = frieren_fake();
+        fake.hold = Arc::new(AtomicBool::new(true));
+        let (_tmp, _, dirs) = seed("me", &[FRIEREN]);
+        let (first, rx) = start_on(&dirs, &fake);
+        let key = std::iter::from_fn(|| rx.recv().ok()).find_map(|e| match e {
+            Event::Shelf(s) => Some(s.shows[0].key.clone()),
+            _ => None,
+        }).unwrap();
+        while !matches!(rx.recv().unwrap(), Event::Status(s) if s.syncing) {}
+        first.send(Command::SetProgress { key, episode: 4 });
+        assert!(!first.shutdown_and_join(Duration::from_millis(50)));
+
+        let (second, events) = start_on(&dirs, &Fake::default());
+        assert!(events.recv_timeout(Duration::from_millis(600)).is_err(), "it waits");
+        fake.hold.store(false, Ordering::SeqCst);
+        assert!(!matches!(events.recv_timeout(Duration::from_secs(5)), Ok(Event::AlreadyRunning) | Err(_)));
+        assert!(first.shutdown_and_join(Duration::from_secs(10)));
+        stop(second, events);
+        assert_eq!(saved_progress(&dirs), Some(4));
     }
 
     #[test]
