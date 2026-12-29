@@ -172,10 +172,10 @@ impl AniList {
                 }
             }
             if !more {
-                break;
+                return Ok((entries, media));
             }
         }
-        Ok((entries, media))
+        Err(AniListError::Api("AniList sent too many list chunks".into()))
     }
 
     /// Media by id, 50 per request.
@@ -391,27 +391,28 @@ fn parse_answer(status: u16, text: &str) -> Result<Value> {
 
 fn parse_list_chunk(data: &Value, with_media: bool) -> Result<(Vec<ListEntry>, Vec<Media>, bool)> {
     let coll = &data["MediaListCollection"];
-    if coll.is_null() {
-        return Err(AniListError::Api("AniList sent no list".into()));
-    }
+    let incomplete = || AniListError::Api("AniList sent an incomplete list".into());
+    let more = coll["hasNextChunk"].as_bool().ok_or_else(incomplete)?;
     let mut entries = Vec::new();
     let mut media = Vec::new();
-    for list in coll["lists"].as_array().into_iter().flatten() {
-        for e in list["entries"].as_array().into_iter().flatten() {
-            let Some(media_id) = e["mediaId"].as_i64().map(|n| n as i32) else { continue };
+    let mut had_rows = false;
+    for list in coll["lists"].as_array().ok_or_else(incomplete)? {
+        for e in list["entries"].as_array().ok_or_else(incomplete)? {
+            had_rows = true;
+            let Some(media_id) = e["mediaId"].as_i64().and_then(|n| i32::try_from(n).ok()) else { continue };
             let Some(status) = e["status"].as_str().and_then(ListStatus::parse) else { continue };
-            entries.push(ListEntry {
-                media_id,
-                status,
-                progress: e["progress"].as_u64().unwrap_or(0) as u32,
-                updated_at: e["updatedAt"].as_i64().unwrap_or(0),
-            });
+            let Some(progress) = e["progress"].as_u64().and_then(|n| u32::try_from(n).ok()) else { continue };
+            let Some(updated_at) = e["updatedAt"].as_i64() else { continue };
+            entries.push(ListEntry { media_id, status, progress, updated_at });
             if with_media && let Some(m) = parse_media(&e["media"]) {
                 media.push(m);
             }
         }
     }
-    Ok((entries, media, coll["hasNextChunk"].as_bool().unwrap_or(false)))
+    if had_rows && entries.is_empty() {
+        return Err(incomplete());
+    }
+    Ok((entries, media, more))
 }
 
 fn parse_media_array(v: &Value) -> Vec<Media> {
@@ -549,6 +550,31 @@ mod tests {
         assert_eq!(clean_description("a<br>b<br><br><br><br>c"), "a\nb\n\nc");
         assert_eq!(clean_description("<i>x</i> &amp;&amp; &lt;y&gt;"), "x && <y>");
         assert_eq!(clean_description("  hi \n"), "hi");
+    }
+
+    #[test]
+    fn an_incomplete_list_is_not_an_empty_list() {
+        for collection in [
+            json!({"hasNextChunk": false, "lists": null}),
+            json!({"hasNextChunk": false, "lists": [{"entries": null}]}),
+            json!({"lists": []}),
+            json!({"hasNextChunk": false, "lists": [{"entries": [null]}]}),
+        ] {
+            assert!(parse_list_chunk(&json!({"MediaListCollection": collection}), false).is_err(), "{collection}");
+        }
+        let empty = json!({"MediaListCollection": {"hasNextChunk": false, "lists": []}});
+        assert!(parse_list_chunk(&empty, false).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn a_missing_progress_is_not_an_episode_reset() {
+        let data = json!({"MediaListCollection": {"hasNextChunk": false, "lists": [{"entries": [
+            {"mediaId": 1, "status": "CURRENT", "updatedAt": 100},
+            {"mediaId": 2, "status": "CURRENT", "updatedAt": 100, "progress": 3}
+        ]}]}});
+        let entries = parse_list_chunk(&data, false).unwrap().0;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].media_id, 2);
     }
 
     #[test]
